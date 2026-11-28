@@ -84,7 +84,7 @@ jobs:
       - name: Resolve
         id: resolve
         env:
-          REF: ${{ inputs.unsloth_zoo_ref || 'main' }}
+          REF: ${{ inputs.unsloth_zoo_ref || '142b752e8fbdae03827a2cad66490b497dfd4650' }}
         run: |
           set -euo pipefail
           if printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -2286,7 +2286,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      UNSLOTH_ZOO_REF: ${{ inputs.unsloth_zoo_ref || 'main' }}
+      UNSLOTH_ZOO_REF: ${{ inputs.unsloth_zoo_ref || '142b752e8fbdae03827a2cad66490b497dfd4650' }}
       PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: python
       PYTHONPATH: ${{ github.workspace }}/studio
       UNSLOTH_COMPILE_DISABLE: '1'
