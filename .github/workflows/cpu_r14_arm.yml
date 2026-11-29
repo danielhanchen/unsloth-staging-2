@@ -1,0 +1,58 @@
+name: cpu-r14-arm-vae
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm-vae:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            studio/backend
+            scripts/cpu_r14_arm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python deps
+        run: |
+          python -m pip install -q --upgrade pip
+          python -m pip install -q torch diffusers safetensors accelerate huggingface_hub pillow numpy
+          python -c "import torch, diffusers; print(torch.__version__, diffusers.__version__, torch.get_num_threads())"
+      - name: Build sd-server (pin b6ed0ee4 + fork output-latent commit 9fe99733)
+        run: |
+          set -eux
+          git clone -q https://github.com/unslothai/stable-diffusion.cpp sdcpp
+          cd sdcpp
+          git checkout -q b6ed0ee40b655e8abb0d3d295bd8195b1554637c
+          git fetch -q origin output-latent
+          git -c user.name=ci -c user.email=ci@example.com cherry-pick 9fe99733
+          git submodule update --init --depth 1 ggml thirdparty/libwebp thirdparty/libwebm
+          git log --oneline -2
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=ON -DSD_SERVER_BUILD_FRONTEND=OFF -DGGML_NATIVE=ON > cmake.log 2>&1 || (tail -50 cmake.log; exit 1)
+          cmake --build build -j4 --target sd-server > build.log 2>&1 || (tail -80 build.log; exit 1)
+          ls -la build/bin
+      - name: Smoke (256px)
+        continue-on-error: true
+        env:
+          MODE: smoke
+          OUT: out/smoke
+          OL_SERVER: ${{ github.workspace }}/sdcpp/build/bin/sd-server
+        run: python -u scripts/cpu_r14_arm/arm_job.py
+      - name: Full (1024px, 1 step)
+        env:
+          MODE: full
+          OUT: out/full
+          OL_SERVER: ${{ github.workspace }}/sdcpp/build/bin/sd-server
+        run: python -u scripts/cpu_r14_arm/arm_job.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-r14-arm
+          path: |
+            out/**/*.json
+            out/**/*.log
+            out/**/*.png
