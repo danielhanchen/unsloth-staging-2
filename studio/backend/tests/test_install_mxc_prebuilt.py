@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
 import io
@@ -947,3 +948,149 @@ def test_prepare_host_reads_the_pin_beside_a_custom_install_dir(tmp_path, monkey
     assert installer.main(["--prepare-host", "--install-dir", str(install_dir)]) == 0
     # The demotion marker that picked 1.0.1 there is read from that Studio home, not the default one.
     assert seen == [tmp_path / "custom" / "studio"]
+
+
+_REGISTRY_ENVS = ("UNSLOTH_NPM_REGISTRY", "NPM_CONFIG_REGISTRY", "npm_config_registry")
+_PUBLIC = "https://registry.npmjs.org/"
+
+
+@pytest.fixture
+def no_registry_env(monkeypatch):
+    for name in _REGISTRY_ENVS:
+        monkeypatch.delenv(name, raising = False)
+
+
+def _tarball(registry, pin):
+    return f"{registry}@microsoft/mxc-sdk/-/mxc-sdk-{pin.version}.tgz"
+
+
+def test_pin_url_defaults_to_the_public_npm_registry(no_registry_env):
+    pin = installer.mxc_runtime.PRIMARY_PIN
+    assert pin.url == _tarball(_PUBLIC, pin)
+    assert pin.urls == (pin.url,)
+
+
+@pytest.mark.parametrize("name", _REGISTRY_ENVS)
+@pytest.mark.parametrize(
+    "registry",
+    ["https://artifactory.example.com/api/npm/npm/", "https://artifactory.example.com/api/npm/npm"],
+)
+def test_pin_url_honors_a_configured_npm_mirror(monkeypatch, no_registry_env, name, registry):
+    monkeypatch.setenv(name, registry)
+    pin = installer.mxc_runtime.PRIMARY_PIN
+    mirror = _tarball("https://artifactory.example.com/api/npm/npm/", pin)
+    assert pin.url == mirror
+    assert pin.urls == (mirror, _tarball(_PUBLIC, pin))
+
+
+def test_unsloth_npm_registry_takes_precedence(monkeypatch, no_registry_env):
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", "https://ambient.example/")
+    monkeypatch.setenv("UNSLOTH_NPM_REGISTRY", "https://explicit.example/")
+    assert installer.mxc_runtime.PRIMARY_PIN.url.startswith("https://explicit.example/@microsoft/")
+
+
+@pytest.mark.parametrize("value", ["", "  ", "undefined", "null", "https://registry.npmjs.org"])
+def test_blank_or_public_registry_values_try_the_public_registry_once(
+    monkeypatch, no_registry_env, value
+):
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", value)
+    pin = installer.mxc_runtime.PRIMARY_PIN
+    assert pin.urls == (_tarball(_PUBLIC, pin),)
+
+
+def _served_pin(payload):
+    return dataclasses.replace(
+        installer.mxc_runtime.PRIMARY_PIN,
+        archive_size = len(payload),
+        archive_sha256 = hashlib.sha256(payload).hexdigest(),
+    )
+
+
+def _fake_registry(monkeypatch, responses):
+    requested = []
+
+    def fake_urlopen(request, timeout):
+        requested.append(request.full_url)
+        reply = responses[request.full_url.split("@microsoft/")[0]]
+        if isinstance(reply, Exception):
+            raise reply
+        return io.BytesIO(reply)
+
+    monkeypatch.setattr(installer.urllib.request, "urlopen", fake_urlopen)
+    return requested
+
+
+def test_download_uses_the_mirror_alone_when_it_serves_the_pinned_archive(
+    tmp_path, monkeypatch, no_registry_env
+):
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", "https://mirror.example/npm/")
+    pin = _served_pin(b"archive")
+    requested = _fake_registry(monkeypatch, {"https://mirror.example/npm/": b"archive"})
+    destination = tmp_path / "mxc.tgz"
+    installer._download(destination, pin)
+    assert destination.read_bytes() == b"archive"
+    assert requested == [_tarball("https://mirror.example/npm/", pin)]
+
+
+@pytest.mark.parametrize(
+    "mirror_reply",
+    [
+        installer.urllib.error.URLError("blocked"),
+        installer.urllib.error.HTTPError("x", 404, "Not Found", None, None),
+        b"<html>proxy login</html>",
+    ],
+    ids = ["unreachable", "missing", "wrong_bytes"],
+)
+def test_download_falls_back_to_the_public_registry(
+    tmp_path, monkeypatch, no_registry_env, mirror_reply
+):
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", "https://mirror.example/npm/")
+    pin = _served_pin(b"archive")
+    requested = _fake_registry(
+        monkeypatch, {"https://mirror.example/npm/": mirror_reply, _PUBLIC: b"archive"}
+    )
+    destination = tmp_path / "mxc.tgz"
+    installer._download(destination, pin)
+    assert destination.read_bytes() == b"archive"
+    assert requested == [_tarball("https://mirror.example/npm/", pin), _tarball(_PUBLIC, pin)]
+
+
+@pytest.mark.parametrize(
+    "registry", ["mirror.example/npm", "http://mirror.example:port/", "https://[::1"]
+)
+def test_a_malformed_mirror_falls_back_and_reports_every_failed_source(
+    tmp_path, monkeypatch, no_registry_env, registry
+):
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", registry)
+    real_urlopen = installer.urllib.request.urlopen
+
+    def fake_urlopen(request, timeout):
+        if request.full_url.startswith(_PUBLIC):
+            raise installer.urllib.error.URLError("blocked")
+        return real_urlopen(request, timeout = timeout)
+
+    monkeypatch.setattr(installer.urllib.request, "urlopen", fake_urlopen)
+    destination = tmp_path / "mxc.tgz"
+    with pytest.raises(installer.MxcInstallError) as raised:
+        installer._download(destination, _served_pin(b"archive"))
+    assert registry.rstrip("/") + "/: " in str(raised.value)
+    assert "https://registry.npmjs.org/: <urlopen error blocked>" in str(raised.value)
+    assert not destination.exists()
+
+
+def test_download_failures_never_echo_mirror_credentials(tmp_path, monkeypatch, no_registry_env):
+    monkeypatch.setenv("NPM_CONFIG_REGISTRY", "https://deploy:s3cr3t-token@mirror.example/npm/")
+    real_urlopen = installer.urllib.request.urlopen
+
+    def fake_urlopen(request, timeout):
+        if request.full_url.startswith(_PUBLIC):
+            raise installer.urllib.error.URLError("blocked")
+        return real_urlopen(request, timeout = timeout)
+
+    monkeypatch.setattr(installer.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(installer.MxcInstallError) as raised:
+        installer._download(tmp_path / "mxc.tgz", _served_pin(b"archive"))
+    message = str(raised.value)
+    assert "s3cr3t-token" not in message
+    assert "https://***@mirror.example/npm/: " in message
+    assert "https://registry.npmjs.org/: <urlopen error blocked>" in message
