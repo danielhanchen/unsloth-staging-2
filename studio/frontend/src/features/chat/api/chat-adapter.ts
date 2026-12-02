@@ -25,7 +25,8 @@ import {
   committedMlxServerTuningState,
   committedServerTuningState,
 } from "../lib/server-tuning-fields";
-import { authFetch, getAuthToken } from "@/features/auth";
+import { authFetch, getAuthSessionEpoch, getAuthToken } from "@/features/auth";
+import { applyRememberedToolApproval } from "../tool-approval";
 import { isNpuModelId } from "@/features/npu";
 import { withSandboxAttachmentPaths } from "../sandbox-attachments";
 import { prepareHfTokenForUse } from "@/features/hf-auth";
@@ -4781,6 +4782,7 @@ export function createOpenAIStreamAdapter(
       unstable_threadId,
       unstable_assistantMessageId,
     }) {
+      const authEpoch = getAuthSessionEpoch();
       // Read before the first await: later awaits make the store unreliable for the project.
       const creationClaim = unstable_threadId
         ? readThreadCreationClaim(unstable_threadId)
@@ -8203,6 +8205,9 @@ export function createOpenAIStreamAdapter(
                         toolEvent.tool_name as string,
                         sandboxPathsFrom(toolEvent.sandbox_paths),
                       );
+                    if (!runSignal.aborted && getAuthSessionEpoch() === authEpoch) {
+                      void applyRememberedToolApproval(id);
+                    }
                   }
                 } else if (toolEvent.type === "tool_end") {
                   // The round boundary: the last pass's prompt and decode figures must not stand in for the next one's.
