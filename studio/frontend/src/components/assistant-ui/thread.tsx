@@ -253,6 +253,7 @@ import {
   useResearchRunStore,
 } from "@/features/chat/stores/research-run-store";
 import { researchReplyOwnsRun } from "@/features/chat/utils/research-run-binding";
+import { persistChatModelSelection } from "@/features/chat/utils/chat-model-selection-persistence";
 import {
   isExternalModelId,
   parseExternalModelId,
@@ -4749,7 +4750,11 @@ const Composer: FC<{
       ) === null;
     const runSettingsAtQueueStart = snapshotQueuedChatRunSettings(
       chatStateAtQueueStart,
-      { deferModelResolution, chatOwnedSamplingKeys: chatOwnedSamplingKeys() },
+      {
+        deferModelResolution,
+        chatOwnedSamplingKeys: chatOwnedSamplingKeys(),
+        modelIntent: persistChatModelSelection.intent(),
+      },
     );
     const getThreadListItemState = () => {
       const runtime =
@@ -4905,6 +4910,17 @@ const Composer: FC<{
             ...getQueueThreadIds(),
             remoteId,
           ]);
+          // A pick made after this turn was queued is newer than the turn's model: never write over it.
+          if (
+            shouldCorrectPersistedModel &&
+            runSettingsAtQueueStart.modelIntent !== undefined &&
+            persistChatModelSelection.isSuperseded(
+              remoteId,
+              runSettingsAtQueueStart.modelIntent,
+            )
+          ) {
+            shouldCorrectPersistedModel = false;
+          }
           if (shouldCorrectPersistedModel) {
             // initialize() persisted the live global model; correct it to this run's captured model.
             await updateStoredChatThread(remoteId, {
