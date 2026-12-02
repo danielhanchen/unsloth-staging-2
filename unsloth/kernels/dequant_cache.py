@@ -530,6 +530,7 @@ def _lookup(
     rows = 0,
     absmax2 = None,
     offset = None,
+    need = None,
 ):
     """Dense [N, K] for the packed W (or its .t() view), from the cache or decode(); decode(fresh) returns the
     oriented result of fast_dequantize. Returns the oriented tensor like fast_dequantize. rows: the matmul's
@@ -551,7 +552,7 @@ def _lookup(
         return decode(False)  # no version counter to tell an in place reload: never cached
     # Hit path kept short: it runs for every frozen linear, three times per micro-batch.
     entry = _CACHE.get((W.data_ptr(), dtype))
-    scales = _scales_key(absmax, absmax2, offset)
+    scales = None if absmax is None else _scales_key(absmax, absmax2, offset)
     if entry is not None:
         _guard(index)
         # New quant state or in-place scales (absmax, absmax2, offset) mean another weight.
@@ -563,12 +564,20 @@ def _lookup(
         ):
             STATS["hits"] += 1
             dense = entry[4]
-            return dense.t() if W.shape[0] == 1 else dense
-    return _miss(W, scales, decode, dtype, index)
+            return dense.t() if need is None and W.shape[0] == 1 else dense
+    return _miss(W, scales, decode, dtype, index, need)
 
 
-def _miss(W, scales, decode, dtype, index):
+def _miss(
+    W,
+    scales,
+    decode,
+    dtype,
+    index,
+    need = None,
+):
     global _DISABLED
+    nf4 = need is None
     _SEEN.add(index)
     key = (W.data_ptr(), dtype)
     stream = _raw_stream(index)
@@ -595,8 +604,9 @@ def _miss(W, scales, decode, dtype, index):
             reserve = int(TRANSIENT_SLACK * _TRANSIENT.get(index, 0)) + _margin(total)
             budget = max(min(budget, _cached_bytes(index) + usable - reserve), 0)
             _BUDGET[index] = budget
-        # Two NF4 values per packed byte; float quant storage (FSDP2 QLoRA) packs several bytes per element.
-        need = W.numel() * W.element_size() * 2 * (torch.finfo(dtype).bits // 8)
+        if need is None:
+            # Two NF4 values per packed byte; float quant storage (FSDP2 QLoRA) packs several bytes per element.
+            need = W.numel() * W.element_size() * 2 * (torch.finfo(dtype).bits // 8)
         ref = _storage_ref(W) if _cached_bytes(index) + need <= budget else None
         if ref is None:
             STATS["declined"] += 1
@@ -610,7 +620,7 @@ def _miss(W, scales, decode, dtype, index):
             clear_dequant_cache(oom = True)
             torch.cuda.empty_cache()
             return decode(False)
-        _put(key, [ref, W._version, scales, stream, out.t() if W.shape[0] == 1 else out])
+        _put(key, [ref, W._version, scales, stream, out.t() if nf4 and W.shape[0] == 1 else out])
         STATS["admits"] += 1
         STATS["bytes"] = _cached_bytes()
         return out
@@ -852,9 +862,105 @@ def nf4_lora_first(X, W, quant_state, XA, Bt, alpha):
     return nf4_matmul(X, W, quant_state, XA, Bt, alpha)
 
 
-# ----------------------------------------------------------------------------------------------------------
-# Budget only from on_train_begin to training end (cache freed); eval and predict run uncached; a
-# default callback keeps wrappers from bypassing it; train() also ends it on raise.
+# Opaque ops: a compiled block's graph is the same whether or not a weight is cached.
+
+
+def _gguf_bytes(shape, dtype):
+    return int(shape[0]) * int(shape[1]) * (torch.finfo(dtype).bits // 8)
+
+
+def _gguf_cacheable(packed, dtype):
+    if _MODE is None or _DISABLED or not _eligible(packed, dtype):
+        return False
+    return (packed.data_ptr(), dtype) in _CACHE or _BUDGET.get(packed.device.index, 0) > 0
+
+
+def _gguf_note(packed, dtype, rows):
+    if _MODE is None or _DISABLED or not _eligible(packed, dtype):
+        return
+    index = packed.device.index
+    if rows > _ROWS_NEW.get(index, 0) and not _EVALUATING[0]:
+        _ROWS_NEW[index] = rows
+        if rows > _ROWS_SEEN.get(index, 0) and index in _SHRINK_PEAK:
+            _mark_growth(index)
+    _SEEN.add(index)
+
+
+def _gguf_lookup(packed, ggml_type, shape, dtype, inverse, rows):
+    from ..models.gguf_packed import _effective_weight, gguf_eager_ops
+    return _lookup(
+        packed,
+        None,
+        # None when not admitted: the caller keeps the packed kernels instead of a dense decode per call.
+        lambda fresh: (
+            _effective_weight(packed, ggml_type, shape, dtype, inverse, gguf_eager_ops())
+            if fresh
+            else None
+        ),
+        dtype,
+        rows,
+        need = _gguf_bytes(shape, dtype),
+    )
+
+
+def _gguf_mm_impl(x, packed, ggml_type, shape, inverse, bias, transposed):
+    if _gguf_cacheable(packed, x.dtype):
+        W = _gguf_lookup(packed, ggml_type, shape, x.dtype, inverse, x.shape[0])
+        if W is not None:
+            if transposed:
+                return torch.matmul(x, W)
+            return torch.nn.functional.linear(x, W, bias)
+    else:
+        _gguf_note(packed, x.dtype, x.shape[0])
+    from ..models.gguf_packed import _packed_matmul, gguf_eager_ops
+    return _packed_matmul(x, packed, ggml_type, shape, inverse, bias, transposed, gguf_eager_ops())
+
+
+def _gguf_dense_impl(packed, ggml_type, shape, dtype, inverse, rows):
+    if _gguf_cacheable(packed, dtype):
+        W = _gguf_lookup(packed, ggml_type, shape, dtype, inverse, rows)
+        if W is not None:
+            return W
+    else:
+        _gguf_note(packed, dtype, rows)
+    from ..models.gguf_packed import _effective_weight, gguf_eager_ops
+    return _effective_weight(packed, ggml_type, shape, dtype, inverse, gguf_eager_ops())
+
+
+_HAS_GGUF_OPS = False
+try:
+    if hasattr(torch.ops.unsloth, "gguf_cached_mm") and hasattr(
+        torch.ops.unsloth, "gguf_cached_dense"
+    ):
+        _HAS_GGUF_OPS = True
+    else:
+        _GGUF_LIB = torch.library.Library("unsloth", "FRAGMENT")
+        _GGUF_LIB.define(
+            "gguf_cached_mm(Tensor x, Tensor packed, int ggml_type, int[] shape, Tensor? inverse, Tensor? bias, "
+            "bool transposed) -> Tensor"
+        )
+        _GGUF_LIB.define(
+            "gguf_cached_dense(Tensor packed, int ggml_type, int[] shape, ScalarType dtype, Tensor? inverse, "
+            "SymInt rows) -> Tensor"
+        )
+        _GGUF_LIB.impl("gguf_cached_mm", _gguf_mm_impl, "CUDA")
+        _GGUF_LIB.impl("gguf_cached_dense", _gguf_dense_impl, "CUDA")
+
+        @torch.library.register_fake("unsloth::gguf_cached_mm", lib = _GGUF_LIB)
+        def _(x, packed, ggml_type, shape, inverse, bias, transposed):
+            return x.new_empty((x.shape[0], shape[1] if transposed else shape[0]))
+
+        @torch.library.register_fake("unsloth::gguf_cached_dense", lib = _GGUF_LIB)
+        def _(packed, ggml_type, shape, dtype, inverse, rows):
+            return packed.new_empty((shape[0], shape[1]), dtype = dtype)
+
+        _HAS_GGUF_OPS = True
+except Exception:
+    _HAS_GGUF_OPS = False
+
+
+def gguf_route(packed):
+    return _HAS_GGUF_OPS and _MODE is not None and packed.is_cuda
 
 
 def _end_train():
@@ -944,10 +1050,11 @@ def _user_callbacks(callbacks):
 
 
 def _has_nf4_weights(model):
-    """True if a module keeps an NF4 quant_state (FSDP2 Parameters lack it); once per train()."""
     try:
         for module in model.modules():
             if _is_bnb_nf4(module.__dict__.get("quant_state")):
+                return True
+            if getattr(type(module), "_unsloth_gguf_packed_linear", False):
                 return True
             for param in module._parameters.values():
                 if _is_bnb_nf4(getattr(param, "quant_state", None)):
