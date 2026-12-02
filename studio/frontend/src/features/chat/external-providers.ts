@@ -483,6 +483,8 @@ export function connectionPickerValue(providerType: string): string {
   return isOpenCodeProviderType(providerType) ? "opencode" : providerType;
 }
 
+export const REMOTE_UNSLOTH_PROVIDER_TYPE = "unsloth_studio";
+
 export const CUSTOM_PROVIDER_PRESETS = [
   {
     providerType: "llama_cpp",
@@ -508,6 +510,12 @@ export const CUSTOM_PROVIDER_PRESETS = [
     displayName: "Ollama",
     baseUrlPlaceholder: "http://localhost:11434/v1",
     modelIdsPlaceholder: "gpt-oss:20b\nqwen3:14b",
+  },
+  {
+    providerType: REMOTE_UNSLOTH_PROVIDER_TYPE,
+    displayName: "Remote Unsloth",
+    baseUrlPlaceholder: "https://studio.example.com/v1",
+    modelIdsPlaceholder: "unsloth/Qwen3.5-9B-GGUF",
   },
   // Cloud platforms that need an endpoint and typed model IDs, so they use the same form as a custom server.
   {
@@ -634,6 +642,7 @@ const REMOTE_MODEL_CATALOG_CUSTOM_PROVIDER_TYPES = new Set([
   "vllm",
   "sglang",
   "llama_cpp",
+  REMOTE_UNSLOTH_PROVIDER_TYPE,
 ]);
 
 export function supportsRemoteModelCatalog(
@@ -699,6 +708,8 @@ export function toExternalBackendProviderType(
   if (providerType === "vllm") return "vllm";
   if (providerType === "ollama") return "ollama";
   if (providerType === "llama_cpp") return "llama_cpp";
+  // Own backend type: the backend relays tools to the remote instead of running them.
+  if (providerType === REMOTE_UNSLOTH_PROVIDER_TYPE) return providerType;
   if (providerType === "azure" || providerType === "bedrock") return providerType;
   // A plain OpenAI-compatible server: "openai" would send it to /v1/responses.
   if (providerType === "sglang") return LEGACY_CUSTOM_PROVIDER_TYPE;

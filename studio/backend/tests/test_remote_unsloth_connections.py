@@ -1,0 +1,347 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+import httpx
+from starlette.requests import Request
+
+import routes.inference as ri
+from core.inference import remote_unsloth
+from core.inference.browser_agent import BROWSER_TOOL_NAMES
+from models.inference import ChatCompletionRequest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_external_provider_sampling_over_the_wire import _run, _Server  # noqa: E402
+
+_BROWSER_TOOL = sorted(BROWSER_TOOL_NAMES)[0]
+_last_cancel: dict = {}
+_PNG = b"\x89PNG\r\n\x1a\nremote-plot"
+_HANDSHAKE = remote_unsloth.build_handshake(studio_version = "test", tools = True)
+_FRAMES = [
+    {
+        "type": "tool_start",
+        "tool_name": "python",
+        "approval_id": "appr-1",
+        "awaiting_confirmation": True,
+    },
+    {
+        "type": "tool_output",
+        "tool_name": "python",
+        "output": "4\n",
+        "browser_action": {"kind": "open"},
+    },
+    {"type": "tool_end", "tool_name": "python", "result": "4"},
+    {"choices": [{"index": 0, "delta": {"content": "The answer\u2028is 4."}}]},
+    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+]
+
+
+def _remote_handler(handshake):
+    class _Remote(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args, **kwargs) -> None:
+            return
+
+        def _send(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == remote_unsloth.CAPABILITIES_PATH and handshake is not None:
+                self._send(200, json.dumps(handshake).encode(), "application/json")
+            elif self.path in (
+                "/api/inference/sandbox/sess-1/plot.png",
+                "/api/inference/sandbox/sess-1/plots/a%20b.png",
+            ):
+                self._send(200, _PNG, "image/png")
+            else:
+                self._send(404, b'{"detail":"Not Found"}', "application/json")
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            body["_headers"] = {k.lower(): v for k, v in self.headers.items()}
+            body["_path"] = self.path
+            self.server.recorded.append(body)  # type: ignore[attr-defined]
+            if self.path == "/api/inference/cancel":
+                global _last_cancel
+                _last_cancel = {k: v for k, v in body.items() if not k.startswith("_")}
+                self._send(200, b'{"cancelled":1}', "application/json")
+                return
+            if body.get("cancel_id") == "cut-short":
+                self._send(
+                    200,
+                    b'data: {"type":"tool_start","tool_name":"python"}\n\n',
+                    "text/event-stream",
+                )
+                return
+            if self.path == "/api/inference/tool-confirm":
+                self._send(200, b'{"resolved":true}', "application/json")
+                return
+            frames = _FRAMES if body.get("enable_tools") else _FRAMES[3:]
+            # Raw U+2028 in the stream: a splitlines-style reader would break the frame there.
+            sse = ": tool-heartbeat\n\n" + "".join(
+                f"data: {json.dumps(f, ensure_ascii = False)}\n\n" for f in frames
+            )
+            sse += "data: [DONE]\n\n"
+            self._send(200, sse.encode(), "text/event-stream")
+
+    return _Remote
+
+
+def _request(ui_events: bool = True) -> Request:
+    async def receive() -> dict:
+        return {"type": "http.disconnect"}
+
+    headers = [(b"content-type", b"application/json")]
+    if ui_events:
+        headers.append((b"x-unsloth-events", b"1"))
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/inference/chat/completions",
+            "headers": headers,
+            "query_string": b"",
+        },
+        receive,
+    )
+
+
+def _chat(
+    provider_type: str,
+    handshake = _HANDSHAKE,
+    ui_events: bool = True,
+    **fields,
+):
+    remote_unsloth._probe_cache.clear()
+    frames: list[dict] = []
+    raw: list[str] = []
+    with _Server(handler = _remote_handler(handshake)) as server:
+        payload = ChatCompletionRequest(
+            provider_type = provider_type,
+            provider_base_url = server.base_url,
+            messages = [{"role": "user", "content": "what is 2+2? use python"}],
+            model = "unsloth/Qwen3-0.6B-GGUF",
+            stream = True,
+            enable_tools = True,
+            enabled_tools = ["python", "web_search", _BROWSER_TOOL],
+            session_id = "sess-1",
+            **fields,
+        )
+
+        async def go() -> None:
+            response = await ri._proxy_to_external_provider(payload, _request(ui_events))
+            async for part in response.body_iterator:
+                text = part.decode() if isinstance(part, bytes) else part
+                raw.append(text)
+                for line in text.split("\n"):
+                    data = line[len("data:") :].strip() if line.startswith("data:") else ""
+                    if data and data != "[DONE]":
+                        frames.append(json.loads(data))
+            await asyncio.gather(*list(remote_unsloth._cancel_tasks))
+
+        _run(go)
+        chats = [b for b in server.bodies if b["_path"].endswith("/chat/completions")]
+        assert chats, "the route never reached the remote"
+        return frames, chats[-1], "".join(raw)
+
+
+def test_tools_run_on_a_remote_that_advertises_them():
+    frames, body, raw = _chat(remote_unsloth.REMOTE_UNSLOTH_PROVIDER_TYPE)
+    assert ": tool-heartbeat" in raw
+    assert body["enable_tools"] is True
+    assert body["_headers"]["x-unsloth-events"] == "1"
+    assert "tools" not in body
+    assert body["enabled_tools"] == ["python", "web_search"]
+    assert body["model"] == "unsloth/Qwen3-0.6B-GGUF"
+    assert body["session_id"] == "sess-1"
+    for field in ("provider_type", "provider_base_url", "external_model"):
+        assert field not in body
+    types = [f.get("type") for f in frames]
+    assert types[:3] == ["tool_start", "tool_output", "tool_end"]
+    assert frames[0]["approval_id"] == "appr-1"
+    assert "browser_action" not in frames[1]
+    assert any(
+        c.get("delta", {}).get("content") == "The answer\u2028is 4."
+        for f in frames
+        for c in f.get("choices", [])
+    )
+    assert "appr-1" not in remote_unsloth._pending_approvals
+
+
+class _Relayed(Exception):
+    pass
+
+
+class _LocalLoop(Exception):
+    pass
+
+
+def _route(
+    monkeypatch,
+    provider_type: str,
+    handshake = _HANDSHAKE,
+    ui_events: bool = True,
+    **fields,
+) -> str:
+    def relayed(*args, **kwargs):
+        raise _Relayed
+
+    async def local_loop(*args, **kwargs):
+        raise _LocalLoop
+
+    monkeypatch.setattr(ri, "_relay_to_remote_unsloth", relayed)
+    monkeypatch.setattr(ri, "_select_request_tools", local_loop)
+    remote_unsloth._probe_cache.clear()
+    outcome = {}
+    with _Server(handler = _remote_handler(handshake)) as server:
+        payload = ChatCompletionRequest(
+            provider_type = provider_type,
+            provider_base_url = server.base_url,
+            messages = [{"role": "user", "content": "hi"}],
+            model = "m",
+            stream = True,
+            enable_tools = True,
+            permission_mode = "off",
+            **fields,
+        )
+
+        async def go() -> None:
+            try:
+                await ri._proxy_to_external_provider(payload, _request(ui_events))
+            except _Relayed:
+                outcome["side"] = "remote"
+            except _LocalLoop:
+                outcome["side"] = "local"
+
+        _run(go)
+    return outcome["side"]
+
+
+def test_only_an_advertising_remote_unsloth_with_ui_frames_runs_the_tools(monkeypatch):
+    remote = remote_unsloth.REMOTE_UNSLOTH_PROVIDER_TYPE
+    off = remote_unsloth.build_handshake(studio_version = "test", tools = False)
+    assert _route(monkeypatch, remote) == "remote"
+    assert _route(monkeypatch, remote, handshake = None) == "local"
+    assert _route(monkeypatch, remote, handshake = off) == "local"
+    assert _route(monkeypatch, remote, ui_events = False) == "local"
+    # Local documents and attachment originals live on this machine.
+    assert _route(monkeypatch, remote, rag_scope = {"kb_id": "kb-1"}) == "local"
+    attachment = [{"sha256": "a" * 64, "name": "data.parquet"}]
+    assert _route(monkeypatch, remote, sandbox_attachments = attachment) == "local"
+    for provider_type in ("custom", "llama_cpp", "vllm", "ollama"):
+        assert _route(monkeypatch, provider_type) == "local"
+
+
+def test_handshake_requires_a_versioned_explicit_tools_flag():
+    assert remote_unsloth.handshake_runs_tools(_HANDSHAKE)
+    assert not remote_unsloth.handshake_runs_tools({**_HANDSHAKE, "protocol_version": 0})
+    assert not remote_unsloth.handshake_runs_tools({**_HANDSHAKE, "object": "list"})
+    assert not remote_unsloth.handshake_runs_tools({**_HANDSHAKE, "capabilities": {"tools": 1}})
+    assert not remote_unsloth.handshake_runs_tools("<html>")
+
+
+def test_urls_accept_a_base_with_or_without_v1():
+    for base in ("http://host:8888", "http://host:8888/v1", "http://host:8888/v1/"):
+        assert remote_unsloth.chat_url(base) == "http://host:8888/v1/chat/completions"
+        assert remote_unsloth.handshake_url(base) == "http://host:8888/v1/unsloth/capabilities"
+
+
+def test_approvals_are_forwarded_only_for_the_account_that_started_the_run():
+    with _Server(handler = _remote_handler(_HANDSHAKE)) as server:
+        remote_unsloth.remember_approval(
+            "appr-2", "owner", server.base_url, {"Authorization": "Bearer sk-unsloth-x"}
+        )
+        results = {}
+
+        async def go() -> None:
+            async with httpx.AsyncClient() as http:
+                body = {"approval_id": "appr-2", "decision": "allow", "session_id": "s"}
+                path = "/api/inference/tool-confirm"
+                results["other"] = await remote_unsloth.forward_approval_call(
+                    http, "appr-2", "someone-else", path, body
+                )
+                results["owner"] = await remote_unsloth.forward_approval_call(
+                    http, "appr-2", "owner", path, body
+                )
+                results["unknown"] = await remote_unsloth.forward_approval_call(
+                    http, "nope", "owner", path, body
+                )
+
+        _run(go)
+        remote_unsloth.forget_approval("appr-2")
+        assert results["other"] is None and results["unknown"] is None
+        assert results["owner"] == (200, {"resolved": True})
+        sent = server.bodies[-1]
+        assert sent["_headers"]["authorization"] == "Bearer sk-unsloth-x"
+        assert sent["decision"] == "allow"
+
+
+def test_handshake_response_forbids_caching(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from routes import unsloth_instance
+
+    monkeypatch.setitem(sys.modules, "main", SimpleNamespace(STUDIO_VERSION = "test"))
+    monkeypatch.setattr(
+        unsloth_instance, "build_handshake", lambda **_: {"object": "unsloth.instance.capabilities"}
+    )
+    app = FastAPI()
+    app.include_router(unsloth_instance.router, prefix = "/v1/unsloth")
+    app.dependency_overrides[unsloth_instance.get_current_subject] = lambda: "test-subject"
+
+    response = TestClient(app).get("/v1/unsloth/capabilities")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_a_remote_run_cut_short_is_cancelled_on_the_remote():
+    _, body, _ = _chat(remote_unsloth.REMOTE_UNSLOTH_PROVIDER_TYPE, cancel_id = "cut-short")
+    assert body["cancel_id"] == "cut-short"
+    assert _last_cancel == {"cancel_id": "cut-short"}
+
+
+def test_files_a_remote_tool_wrote_are_fetched_from_that_remote_only_for_its_account():
+    with _Server(handler = _remote_handler(_HANDSHAKE)) as server:
+        remote_unsloth.remember_session(
+            "sess-1", "owner", server.base_url, {"Authorization": "Bearer k"}
+        )
+        got = {}
+
+        async def go() -> None:
+            async with httpx.AsyncClient() as http:
+                fetch = remote_unsloth.fetch_remote_sandbox_file
+                got["owner"] = await fetch(http, "sess-1", "plot.png", "owner")
+                got["other"] = await fetch(http, "sess-1", "plot.png", "someone-else")
+                got["missing"] = await fetch(http, "sess-1", "nope.png", "owner")
+                got["unknown"] = await fetch(http, "sess-2", "plot.png", "owner")
+                got["nested"] = await fetch(http, "sess-1", "plots/a b.png", "owner")
+                got["escape"] = await fetch(http, "sess-1", "../plot.png", "owner")
+
+        _run(go)
+    assert got == {
+        "owner": _PNG,
+        "other": None,
+        "missing": None,
+        "unknown": None,
+        "nested": _PNG,
+        "escape": None,
+    }
+    assert remote_unsloth.ran_remotely("sess-1", "owner")
+    assert not remote_unsloth.ran_remotely("sess-1", "someone-else")
