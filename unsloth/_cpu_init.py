@@ -6,9 +6,8 @@
 # unsloth_zoo.cpu choosing dtype, 4-bit, chunked cross entropy and trainer defaults.
 
 import contextlib
-import functools
 import os
-import threading
+import types
 import torch
 
 from ._version import __version__
@@ -112,6 +111,106 @@ def _report_cpu_memory(stage, owner):
         pass
 
 
+def _triton_missing():
+    try:
+        import triton  # noqa: F401
+    except ImportError:
+        return True
+    return False
+
+
+def _gguf_packed_module():
+    """Without Triton, load gguf_packed via bare package stubs: unsloth.models/kernels __init__ import Triton."""
+    import importlib
+    import sys
+
+    name = f"{__package__}.models.gguf_packed"
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        if not _triton_missing():
+            raise
+    root = os.path.dirname(os.path.abspath(__file__))
+    for sub in ("kernels", "models"):
+        package_name = f"{__package__}.{sub}"
+        if package_name not in sys.modules:
+            # Stub only packages whose real import failed: a failed import leaves no sys.modules entry.
+            package = types.ModuleType(package_name)
+            package.__path__ = [os.path.join(root, sub)]
+            package.__package__ = package_name
+            sys.modules[package_name] = package
+    return importlib.import_module(name)
+
+
+def _cpu_gguf_packed_load(kwargs):
+    if not kwargs.get("gguf_packed"):
+        kwargs.pop("gguf_packed", None)
+        return None
+    gguf_packed = _gguf_packed_module()
+    gguf_packed.check_gguf_packed_request(
+        kwargs,
+        full_finetuning = kwargs.get("full_finetuning", False),
+        load_in_fp8 = kwargs.get("load_in_fp8", False),
+        qat_scheme = kwargs.get("qat_scheme"),
+    )
+    kwargs.pop("gguf_packed", None)
+    # The GGUF's own blocks are the quantization: bitsandbytes 4-bit has nothing to add.
+    kwargs["load_in_4bit"] = False
+    kwargs["quantization_config"] = gguf_packed.gguf_packed_quantization_config()
+    return gguf_packed.gguf_packed_load()
+
+
+def _check_cpu_gguf_packed(model):
+    if not _gguf_packed_module().is_gguf_packed_model(model):
+        raise RuntimeError(
+            "Unsloth: `gguf_packed = True` loaded the GGUF dense on the CPU backend, because this unsloth_zoo "
+            "replaces the packed GGUF quantization config. Upgrade it with `pip install -U unsloth_zoo`, or drop "
+            "`gguf_packed` to train on the dequantized GGUF."
+        )
+
+
+def _attach_cpu_lora_gguf(model):
+    merged_export = getattr(model, "save_pretrained_gguf", None)
+    if merged_export is None or getattr(merged_export, "_unsloth_cpu_lora_gguf", False):
+        return model
+
+    def save_pretrained_gguf(
+        self,
+        save_directory,
+        tokenizer = None,
+        quantization_method = "fast_quantized",
+        save_method = None,
+        **kwargs,
+    ):
+        if save_method is not None and str(save_method).lower() == "lora":
+            try:
+                from .save import _lora_gguf_outtype, _unsloth_save_lora_gguf
+            except ImportError as error:
+                if not _triton_missing():
+                    raise
+                raise NotImplementedError(
+                    "Unsloth: the LoRA GGUF export needs Triton installed, which this CPU install lacks (macOS has "
+                    "no Triton wheels). Save the adapter with `model.save_pretrained(folder)` and convert it with "
+                    "llama.cpp's `convert_lora_to_gguf.py folder --outtype f16`, or export on Linux / Windows."
+                ) from error
+            if tokenizer is None:
+                raise ValueError("Unsloth: Saving to GGUF must have a tokenizer.")
+            return _unsloth_save_lora_gguf(
+                self,
+                tokenizer,
+                os.path.normpath(os.fspath(save_directory)),
+                outtype = _lora_gguf_outtype(quantization_method),
+                token = kwargs.get("token"),
+            )
+        return merged_export(
+            save_directory, tokenizer, quantization_method = quantization_method, **kwargs
+        )
+
+    save_pretrained_gguf._unsloth_cpu_lora_gguf = True
+    model.save_pretrained_gguf = types.MethodType(save_pretrained_gguf, model)
+    return model
+
+
 class FastLanguageModel(FastCPUModel):
     @staticmethod
     def from_pretrained(
@@ -123,19 +222,21 @@ class FastLanguageModel(FastCPUModel):
         from .tiling import check_tiling_available, loader_tile_mlp
 
         check_tiling_available(unsloth_tiled_mlp)
-        from ._gguf_load import refuse_gguf_packed_on_cpu, require_gguf_package
+        from ._gguf_load import require_gguf_package
 
         require_gguf_package(kwargs.get("gguf_file"))
-        refuse_gguf_packed_on_cpu(kwargs)
-        lora_init = _cpu_lora_init()
-        fast_pissa = _adapter_used_fast_pissa(lora_init, args, kwargs)
-        with lora_init.fast_lora_init(force = True) if fast_pissa else contextlib.nullcontext():
+        packed_load = _cpu_gguf_packed_load(kwargs)
+        with packed_load or contextlib.nullcontext():
             model, tokenizer = FastCPUModel.from_pretrained(*args, **kwargs)
-        if fast_pissa:
-            lora_init.record_fast_pissa(model)
+        if packed_load is not None:
+            _check_cpu_gguf_packed(model)
         loader_tile_mlp(model, unsloth_tiled_mlp)
         _report_cpu_memory("load", model)
-        return model, tokenizer
+        return _attach_cpu_lora_gguf(model), tokenizer
+
+    @staticmethod
+    def get_peft_model(model, *args, **kwargs):
+        return _attach_cpu_lora_gguf(FastCPUModel.get_peft_model(model, *args, **kwargs))
 
     @staticmethod
     @functools.wraps(FastCPUModel.get_peft_model)
