@@ -517,6 +517,23 @@ PROVIDER_REGISTRY: dict[str, dict[str, Any]] = {
         "supports_chat_template_kwargs": True,
         "hidden": True,
     },
+    "unsloth_studio": {
+        "display_name": "Remote Unsloth",
+        "base_url": "",
+        "default_models": [],
+        "supports_streaming": True,
+        "supports_vision": True,
+        "supports_tool_calling": True,
+        "studio_tools": True,
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "model_list_mode": "remote",
+        "notes": (
+            "Another Unsloth Studio or Desktop on your LAN or behind HTTPS. Use a full access "
+            "sk-unsloth- API key from it; tools, MCP and RAG then run on that instance."
+        ),
+        "hidden": True,
+    },
     "lemonade": {
         "display_name": "AMD NPU (FastFlowLM)",
         "base_url": "",

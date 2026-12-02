@@ -32,7 +32,11 @@ from core.inference.openai_responses_shared import (
     responses_usage_to_chat,
     response_event_type,
 )
-from core.inference.sse_control_frames import sanitize_provider_sse_line
+from core.inference.sse_control_frames import (
+    sanitize_provider_sse_line,
+    PEER_UI_FRAME_TYPES,
+    UI_EVENTS_HEADER,
+)
 from core.inference.http_stream import aiter_sse_lines
 from models.providers import (
     normalize_provider_extra_headers,
@@ -50,6 +54,7 @@ _CONTINUATION_FLAG_PROVIDERS = frozenset({"vllm", "llama_cpp"})
 # custom may reject include_usage; OpenAI Responses returns usage without it; listed streams need it.
 _USAGE_STREAM_OPTION_PROVIDERS = frozenset(
     {
+        "unsloth_studio",
         "vllm",
         "llama_cpp",
         "ollama",
@@ -1703,6 +1708,11 @@ class ExternalProviderClient:
                 return True
         return info.get("openai_compatible", True)
 
+    def _peer_reports_generation(self) -> bool:
+        """Remote Unsloth only; decided by the connection type, not a capabilities probe."""
+        from core.inference.remote_unsloth import REMOTE_UNSLOTH_PROVIDER_TYPE
+        return self.provider_type == REMOTE_UNSLOTH_PROVIDER_TYPE
+
     async def stream_chat_completion(
         self,
         messages: list[dict[str, Any]],
@@ -2046,12 +2056,26 @@ class ExternalProviderClient:
             model,
         )
 
+        peer_reports_generation = self._peer_reports_generation()
+        headers = self._chat_headers(thread_id)
+        if peer_reports_generation:
+            headers[UI_EVENTS_HEADER] = "1"
+            # The header admits the peer's launcher tool default; tools reach it only through the relay.
+            body["enable_tools"] = False
+            for field, value in (
+                ("enable_thinking", enable_thinking),
+                ("reasoning_effort", reasoning_effort),
+                ("preserve_thinking", preserve_thinking),
+            ):
+                if value is not None:
+                    body[field] = value
+
         try:
             async with _stream_post_with_compat_fallbacks(
                 _loopback_http_client if getattr(self, "_managed_loopback", False) else _client(),
                 url,
                 body,
-                headers = self._chat_headers(thread_id),
+                headers = headers,
                 timeout = self._stream_timeout_for(read_timeout),
             ) as response:
                 if response.status_code != 200:
@@ -2225,7 +2249,12 @@ class ExternalProviderClient:
                             else:
                                 line = _with_fastflowlm_timings(line)
                         # Strip Unsloth's UI control frames so an echoing endpoint cannot forge a tool card.
-                        relayed = sanitize_provider_sse_line(line)
+                        relayed = sanitize_provider_sse_line(
+                            line,
+                            allow_types = PEER_UI_FRAME_TYPES
+                            if peer_reports_generation
+                            else frozenset(),
+                        )
                         if relayed is None:
                             continue
                         yield relayed
