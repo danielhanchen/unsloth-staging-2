@@ -1,0 +1,280 @@
+# transformers-watch model list (Studio half). One [[model]] per family Studio offers (training
+# picks frontend/src/config/training.ts PRIORITY_TRAINING_MODELS, chat defaults
+# backend/core/inference/defaults.py, model_defaults/<family>/*.yaml, the image / video catalogs)
+# plus every family of the Core regression registry (regression/registry.py), each with a tiny or
+# small stand-in so a whole sweep costs minutes, not hours.
+#
+# fields
+#   key         unique id (row key in results.json)
+#   family      family name shared with the Core half (regression registry key where one exists)
+#   studio      the real repo Studio offers for this family (documentation, catalog cross-check)
+#   tiny        what the journey loads: a Hub repo id, or "tiny_make:<repo>" (tiny_make.py builds a
+#               random-weight copy from the real config + tokenizer; cached in temp/tiny_cache)
+#   caps        text | vision | moe | reasoning | tools | grpo | diffusion | audio
+#               (grpo: RL runs in the Core half only, Studio has no GRPO; the tag keeps the
+#               family on both halves' lists)
+#   modes       training legs: "lora" (16-bit LoRA), "qlora" (load_in_4bit). Default ["lora", "qlora"]
+#   chat        run the chat step (streamed reply). Default true
+#   export      ["merged", "gguf"] subset; [] = none. Default ["merged", "gguf"]
+#   expect      absolute expectations on the new arm: qlora_dtype = "4bit" (asking for 4-bit must
+#               not come back 16-bit), eot_trained = true (completion masking keeps the end of turn),
+#               reasoning = true (the stream carries reasoning separately), no_tool_markup = true
+#   min_transformers  the model needs at least this transformers: on an older prev arm every step
+#               is n/a and the new arm is judged on its own (expect)
+#   sets        which sweeps include it: "smoke" (the release watcher's default), "full", "real"
+#   gpu         real-weight entries: the remote tier they need ("A100" / "G4"); tiny ones run anywhere
+#
+# test_tfwatch.py keeps this list honest: unique keys, known caps / sets, a vision, MoE, GRPO,
+# diffusion and Inkling-2 entry, and every Core registry family mapped (CORE_FAMILIES below).
+
+[[model]]
+key = "qwen3"
+family = "qwen3"
+studio = "unsloth/Qwen3-0.6B"
+tiny = "trl-internal-testing/tiny-Qwen3ForCausalLM"
+caps = ["text", "reasoning", "tools", "grpo"]
+expect = { qlora_dtype = "4bit", eot_trained = true }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "llama32"
+family = "llama"
+studio = "unsloth/Llama-3.2-3B-Instruct"
+tiny = "trl-internal-testing/tiny-LlamaForCausalLM-3.2"
+caps = ["text", "tools", "grpo"]
+expect = { qlora_dtype = "4bit", eot_trained = true }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "gemma3_270m"
+family = "gemma3_text"
+studio = "unsloth/gemma-3-270m-it"
+tiny = "unsloth/gemma-3-270m-it"     # small real model (the switchboard's train_small)
+caps = ["text"]
+expect = { qlora_dtype = "4bit", eot_trained = true }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "gemma3_vlm"
+family = "gemma3_vlm"
+studio = "unsloth/gemma-3-4b-it"
+tiny = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
+caps = ["text", "vision"]
+expect = { qlora_dtype = "4bit" }
+sets = ["full"]
+
+[[model]]
+key = "gemma4"
+family = "gemma4_vlm"
+studio = "unsloth/gemma-4-E2B-it"
+tiny = "trl-internal-testing/tiny-Gemma4ForConditionalGeneration"
+caps = ["text", "vision", "reasoning", "tools", "grpo"]
+expect = { qlora_dtype = "4bit" }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "qwen35"
+family = "qwen35"
+studio = "unsloth/Qwen3.5-2B"
+tiny = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-Think"
+caps = ["text", "vision", "reasoning", "tools", "grpo"]
+expect = { qlora_dtype = "4bit" }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "qwen35moe"
+family = "qwen35moe"
+studio = "unsloth/Qwen3.6-35B-A3B"
+tiny = "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6"
+caps = ["text", "vision", "moe", "reasoning", "tools"]
+expect = { qlora_dtype = "4bit" }
+sets = ["full"]
+
+[[model]]
+key = "qwen3moe"
+family = "qwen3moe"
+studio = "unsloth/Qwen3-30B-A3B-Instruct-2507"
+tiny = "trl-internal-testing/tiny-Qwen3MoeForCausalLM"
+caps = ["text", "moe"]
+expect = { qlora_dtype = "4bit", eot_trained = true }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "gptoss"
+family = "gptoss"
+studio = "unsloth/gpt-oss-20b"
+tiny = "trl-internal-testing/tiny-GptOssForCausalLM"
+caps = ["text", "moe", "reasoning", "tools", "grpo"]
+expect = { reasoning = true }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "qwen2vl"
+family = "qwen2vl"
+studio = "unsloth/Qwen2-VL-2B-Instruct-bnb-4bit"
+tiny = "trl-internal-testing/tiny-Qwen2VLForConditionalGeneration"
+caps = ["text", "vision"]
+expect = { qlora_dtype = "4bit" }
+sets = ["full"]
+
+[[model]]
+key = "qwen3vl"
+family = "qwen3vl"
+studio = "unsloth/Qwen3-VL-8B-Instruct"
+tiny = "trl-internal-testing/tiny-Qwen3VLForConditionalGeneration"
+caps = ["text", "vision"]
+expect = { qlora_dtype = "4bit" }
+sets = ["smoke", "full"]
+
+[[model]]
+key = "qwen25"
+family = "qwen2"
+studio = "unsloth/Qwen2.5-1.5B-Instruct"
+tiny = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
+caps = ["text"]
+expect = { qlora_dtype = "4bit", eot_trained = true }
+sets = ["full"]
+
+[[model]]
+key = "mistral"
+family = "mistral"
+studio = "unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit"
+tiny = "trl-internal-testing/tiny-MistralForCausalLM-0.2"
+caps = ["text"]
+expect = { qlora_dtype = "4bit" }
+sets = ["full"]
+
+[[model]]
+key = "phi35"
+family = "phi3"
+studio = "unsloth/Phi-3.5-mini-instruct"
+tiny = "trl-internal-testing/tiny-Phi3ForCausalLM-3.5"
+caps = ["text"]
+expect = { qlora_dtype = "4bit" }
+sets = ["full"]
+
+[[model]]
+key = "gemma2"
+family = "gemma2"
+studio = "unsloth/gemma-2-2b"
+tiny = "trl-internal-testing/tiny-Gemma2ForCausalLM"
+caps = ["text"]
+expect = { qlora_dtype = "4bit" }
+sets = ["full"]
+
+[[model]]
+key = "nemotronh"
+family = "nemotronh"
+studio = "unsloth/NVIDIA-Nemotron-3-Nano-4B"
+tiny = "trl-internal-testing/tiny-NemotronHForCausalLM-nano"
+caps = ["text", "moe", "reasoning"]
+sets = ["full"]
+
+[[model]]
+key = "lfm2"
+family = "lfm2"
+studio = "unsloth/LFM2-1.2B"
+tiny = "trl-internal-testing/tiny-Lfm2ForCausalLM"
+caps = ["text"]
+sets = ["full"]
+
+[[model]]
+key = "granitehybrid"
+family = "granitehybrid"
+studio = "unsloth/granite-4.0-h-micro"
+tiny = "yujiepan/granite-moe-hybrid-tiny-random"
+caps = ["text", "moe"]
+sets = ["full"]
+
+[[model]]
+key = "falconh1"
+family = "falconh1"
+studio = "tiiuae/Falcon-H1-0.5B-Instruct"
+tiny = "yujiepan/falcon-h1-tiny-random"
+caps = ["text"]
+sets = ["full"]
+
+[[model]]
+key = "glm4moe"
+family = "glm4moe"
+studio = "unsloth/GLM-4.7-Flash"
+tiny = "trl-internal-testing/tiny-Glm4MoeForCausalLM"
+caps = ["text", "moe", "reasoning", "tools"]
+sets = ["full"]
+
+[[model]]
+key = "deepseekv3"
+family = "deepseekv3"
+studio = "unsloth/DeepSeek-V3.1"
+tiny = "trl-internal-testing/tiny-DeepseekV3ForCausalLM"
+caps = ["text", "moe"]
+export = ["merged"]
+sets = ["full"]
+
+[[model]]
+key = "inkling2"
+family = "inkling2"
+studio = "thinkingmachines/Inkling-2-Mini"
+tiny = "tiny_make:thinkingmachines/Inkling-2-Mini"
+caps = ["text", "vision", "moe", "reasoning", "tools"]
+min_transformers = "5.24.0"
+expect = { qlora_dtype = "4bit", eot_trained = true }   # random weights never think: reasoning on the real legs
+sets = ["smoke", "full"]
+
+[[model]]
+key = "inkling2_real"
+family = "inkling2"
+studio = "unsloth/Inkling-2-Mini-unsloth-bnb-4bit"
+tiny = "unsloth/Inkling-2-Mini-unsloth-bnb-4bit"
+caps = ["text", "vision", "moe", "reasoning", "tools"]
+modes = ["qlora"]
+min_transformers = "5.24.0"
+expect = { qlora_dtype = "4bit", eot_trained = true, reasoning = true, no_tool_markup = true }
+sets = ["real"]
+gpu = "A100"
+
+[[model]]
+key = "tiny_sdxl"
+family = "sdxl"
+studio = "stabilityai/sdxl-turbo"
+tiny = "hf-internal-testing/tiny-stable-diffusion-xl-pipe"
+caps = ["diffusion"]
+modes = []
+chat = false
+export = []
+sets = ["smoke", "full"]
+
+[[model]]
+key = "tiny_flux"
+family = "flux.1"
+studio = "unsloth/FLUX.1-dev"
+tiny = "hf-internal-testing/tiny-flux-pipe"
+caps = ["diffusion"]
+modes = []
+chat = false
+export = []
+sets = ["full"]
+
+[[model]]
+key = "tiny_qwenimage"
+family = "qwen-image"
+studio = "unsloth/Qwen-Image-2512"
+tiny = "hf-internal-testing/tiny-qwenimage-pipe"
+caps = ["diffusion"]
+modes = []
+chat = false
+export = []
+sets = ["full"]
+
+[[model]]
+key = "inkling2_bf16"
+family = "inkling2"
+studio = "unsloth/Inkling-2-Mini"
+tiny = "unsloth/Inkling-2-Mini"       # real BF16 weights: the 16-bit fallback's VRAM is the subject
+caps = ["text", "vision", "moe", "reasoning", "tools"]
+modes = ["qlora"]
+export = ["merged"]
+min_transformers = "5.24.0"
+expect = { qlora_dtype = "4bit", eot_trained = true, reasoning = true, no_tool_markup = true }
+sets = ["real"]
+gpu = "G4"
