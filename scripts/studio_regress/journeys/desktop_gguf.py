@@ -108,11 +108,17 @@ class GDriver(WebDriver):
             pass
 
     def window_rect(self, w, h):
+        """Grow the window for readable screenshots: W3C rect, else the Tauri window API."""
         try:
             self._req("POST", self.s("/window/rect"), {"width": w, "height": h})
-            return True
-        except RuntimeError:
-            return False
+            return "webdriver"
+        except RuntimeError as e:
+            err = str(e)[:120]
+        r = self.async_js("""const [w, h] = arguments; try {
+            const win = window.__TAURI__.window.getCurrentWindow();
+            win.setSize(new window.__TAURI__.dpi.LogicalSize(w, h)).then(() => done('tauri'), (e) => done('tauri error: ' + e));
+          } catch (e) { done('no tauri window api: ' + e); }""", [w, h], timeout=30)
+        return f"{r} (webdriver: {err})"
 
 
 class Step:
@@ -211,6 +217,10 @@ class Journey:
         self.nav("/studio")
         btn = self.wd.wait_locate("return all('button[data-tour=\"studio-model-picker\"]')[0] || null;", "the Train model picker", 60)
         self.wd.click(btn)
+        time.sleep(1.5)
+        # The picker opens on its Hugging Face tab; downloaded models are under On Device.
+        self.click_text("button, [role=tab]", "On Device", "the picker's On Device tab", 30, exact=True)
+        time.sleep(1.5)
         box = self.wd.wait_locate("return all('input').find((e) => /Search local models/i.test(e.placeholder || '')) || null;",
                                   "the picker search box", 30)
         self.wd.set_value(box, self.short)
@@ -245,6 +255,7 @@ class Journey:
         default_steps = self.wd.execute("return arguments[0].value", [step_in])
         self.wd.set_value(step_in, str(self.a.steps))
         self.wd.execute("arguments[0].blur()", [step_in])
+        self.focus = step_in
         time.sleep(6)
         body = self.text()
         return {"upload": upload, "dataset_named": Path(self.a.dataset).name in body, "default_max_steps": default_steps,
@@ -308,7 +319,7 @@ class Journey:
         self.click_text("button", r"GGUF / Llama\.cpp", "the GGUF / Llama.cpp card", 30)
         time.sleep(3)
         target_visible = "Export target" in self.text()
-        self.click_text("button", "LoRA adapter", "Export target LoRA adapter", 30, exact=True)
+        self.focus = self.click_text("button", "LoRA adapter", "Export target LoRA adapter", 30, exact=True)
         time.sleep(2)
         body = self.text()
         return {"export_target_visible": target_visible,
@@ -431,6 +442,7 @@ class Journey:
         broken, summary = None, {}
         for sid in self.STEPS:
             self.facts = {"_step": sid}
+            self.focus = None
             t0 = time.perf_counter()
             if broken:
                 self.facts["_status"] = "skipped_after_failure"
@@ -443,6 +455,9 @@ class Journey:
                     self.facts.update(_status="failed", _error=f"{type(e).__name__}: {e}"[:1500])
                     broken = sid
                 try:
+                    if self.focus:
+                        self.wd.execute("arguments[0].scrollIntoView({block: 'center'})", [self.focus])
+                        time.sleep(0.5)
                     self.wd.screenshot(jdir / f"{sid}.png")
                     (jdir / f"{sid}.dom.json").write_text(json.dumps({"path": self.path(), "text": self.text()[:20000]}))
                 except Exception as e:  # noqa: BLE001
@@ -485,7 +500,7 @@ def main(argv=None):
             return 2
         wd.start(Path(a.bin).resolve(), timeout=300)
         wd.timeouts(180000)
-        wd.window_rect(1440, 900)
+        print("WINDOW " + str(wd.window_rect(1440, 900)), flush=True)
         broken = Journey(wd, out, a).run()
         print("DESKTOP_GGUF " + json.dumps({"broken": broken}))
         return 1 if broken else 0

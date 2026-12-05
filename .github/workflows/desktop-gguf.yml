@@ -89,7 +89,15 @@ jobs:
         run: grep -q '^rc=0$' out/rc.txt
 
   windows:
-    runs-on: windows-latest
+    # WebView2 150+ ignores WEBVIEW2_* env in an elevated host process (the runner's), which is how
+    # msedgedriver passes --remote-debugging-port: run the app unelevated (gsudo Medium) and also try 2022.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, unelevated: false}
+          - {os: windows-latest, unelevated: true}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -146,11 +154,23 @@ jobs:
         run: |
           $drv = Get-ChildItem "$env:GITHUB_WORKSPACE\edgedriver" -Filter msedgedriver.exe -Recurse | Select-Object -First 1
           if (-not $drv) { $drv = Get-Item (Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe') }
-          python -u harness/scripts/studio_regress/journeys/desktop_gguf.py `
-            --bin src/studio/src-tauri/target/debug/unsloth-studio.exe --out out --steps 30 `
-            --dataset harness/scripts/studio_regress/journeys/fixtures/zorvath.jsonl `
-            --native-driver $drv.FullName --tauri-driver "$env:USERPROFILE\.cargo\bin\tauri-driver.exe"
-          "rc=$LASTEXITCODE" | Tee-Object out/rc.txt
+          $py = (Get-Command python).Source
+          $jargs = @("-u", "harness/scripts/studio_regress/journeys/desktop_gguf.py",
+            "--bin", "src/studio/src-tauri/target/debug/unsloth-studio.exe", "--out", "out", "--steps", "30",
+            "--dataset", "harness/scripts/studio_regress/journeys/fixtures/zorvath.jsonl",
+            "--native-driver", $drv.FullName, "--tauri-driver", "$env:USERPROFILE\.cargo\bin\tauri-driver.exe")
+          if ("${{ matrix.unelevated }}" -eq "true") {
+            choco install gsudo -y --no-progress | Out-Null
+            $gs = "C:\ProgramData\chocolatey\lib\gsudo\bin\gsudo.exe"
+            if (-not (Test-Path $gs)) { $gs = (Get-Command gsudo).Source }
+            & $gs --integrity Medium $py @jargs 2>&1 | Tee-Object out-journey.log
+          } else {
+            & $py @jargs 2>&1 | Tee-Object out-journey.log
+          }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item out-journey.log out/ -ErrorAction SilentlyContinue
+          $rc = if (Select-String -Path out-journey.log -Pattern 'DESKTOP_GGUF \{"broken": null\}' -Quiet) { 0 } else { 1 }
+          "rc=$rc" | Tee-Object out/rc.txt
           exit 0
       - name: Collect logs
         if: always()
@@ -163,7 +183,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         if: always()
         with:
-          name: desktop-gguf-windows
+          name: desktop-gguf-${{ matrix.os }}
           path: out/
       - name: Verdict
         shell: pwsh
