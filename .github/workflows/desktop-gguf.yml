@@ -3,7 +3,7 @@ name: "desktop gguf journey"
 # Train page GGUF pick -> LoRA training -> Export tab LoRA GGUF -> Chat base vs LoRA.
 on:
   push:
-    branches: ["dt1-desktop-gguf"]
+    branches: ["dt1-desktop-gguf-b"]
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,7 +11,7 @@ concurrency:
 permissions:
   contents: read
 env:
-  UNSLOTH_SHA: "5b71e88096e375b3768eaf6fc33cadc0af88471d"
+  UNSLOTH_SHA: "9ff5d96f74e4b9b1ebefb6af5b2bc6a67cdc2fa3"
   GGUF_REPO: unsloth/Qwen3.5-0.8B-GGUF
   UNSLOTH_DISABLE_UPDATE_CHECK: '1'
   UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'

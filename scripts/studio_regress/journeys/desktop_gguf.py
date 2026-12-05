@@ -439,21 +439,28 @@ class Journey:
     def run(self):
         jdir = self.out / NAME
         jdir.mkdir(parents=True, exist_ok=True)
-        broken, summary = None, {}
+        broken, summary, failed = None, {}, []
+        export_steps = ("g07_export_run", "g08_export_gguf_lora", "g09_export_done")
         for sid in self.STEPS:
             self.facts = {"_step": sid}
             self.focus = None
             t0 = time.perf_counter()
-            if broken:
+            # The run's own LoRA GGUF (written at the end of training) does not need the Export tab: a failed
+            # export skips only the exported-adapter chat step, so base vs run LoRA chat is still measured.
+            blocked = broken if broken not in export_steps else (
+                broken if sid in export_steps or sid == "g12_chat_export_lora" else None)
+            if blocked:
                 self.facts["_status"] = "skipped_after_failure"
-                self.facts["_after"] = broken
+                self.facts["_after"] = blocked
             else:
                 try:
                     self.facts.update(getattr(self, sid)() or {})
                     self.facts["_status"] = "ok"
                 except Exception as e:  # noqa: BLE001
                     self.facts.update(_status="failed", _error=f"{type(e).__name__}: {e}"[:1500])
-                    broken = sid
+                    failed.append(sid)
+                    if broken is None or broken in export_steps:
+                        broken = sid
                 try:
                     if self.focus:
                         self.wd.execute("arguments[0].scrollIntoView({block: 'center'})", [self.focus])
@@ -468,8 +475,8 @@ class Journey:
                             **({"error": self.facts["_error"][:300]} if "_error" in self.facts else {}),
                             **({"reply": self.facts["reply"][:200]} if "reply" in self.facts else {})}
             print(f"STEP {sid} {self.facts['_status']} {self.facts['_s']}s " + (self.facts.get("_error", "")[:300]), flush=True)
-        (jdir / "summary.json").write_text(json.dumps({"broken": broken, "steps": summary}, indent=1))
-        return broken
+        (jdir / "summary.json").write_text(json.dumps({"broken": broken, "failed": failed, "steps": summary}, indent=1))
+        return failed[0] if failed else None
 
 
 def main(argv=None):
