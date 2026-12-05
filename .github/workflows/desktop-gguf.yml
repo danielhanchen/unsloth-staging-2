@@ -1,0 +1,170 @@
+name: "desktop gguf journey"
+# Unsloth Desktop (Tauri, unsigned debug build) GGUF journey on CPU-only runners:
+# Train page GGUF pick -> LoRA training -> Export tab LoRA GGUF -> Chat base vs LoRA.
+on:
+  push:
+    branches: ["dt1-desktop-gguf"]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  UNSLOTH_SHA: "5b71e88096e375b3768eaf6fc33cadc0af88471d"
+  GGUF_REPO: unsloth/Qwen3.5-0.8B-GGUF
+  UNSLOTH_DISABLE_UPDATE_CHECK: '1'
+  UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+  HF_HUB_DISABLE_TELEMETRY: '1'
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/uv-python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: unslothai/unsloth
+          ref: ${{ env.UNSLOTH_SHA }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Tauri build deps + WebDriver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libxdo-dev \
+            libssl-dev patchelf xvfb webkit2gtk-driver
+          cargo install tauri-driver --locked
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h / | tail -1
+      - name: Studio full install (CPU torch) at ~/.unsloth/studio
+        working-directory: src
+        env:
+          UNSLOTH_SKIP_AUTOSTART: '1'
+        run: ./install.sh --local
+      - name: Download the GGUF (the Train page lists downloaded GGUFs)
+        run: |
+          pip install -q 'huggingface_hub[cli]'
+          hf download "$GGUF_REPO" --include 'Qwen3.5-0.8B-Q4_K_M.gguf' 'mmproj-F16.gguf'
+      - name: tauri build --debug --no-bundle
+        working-directory: src/studio
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ''
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          (cd frontend && npm ci --no-fund --no-audit && npm run build)
+          npm ci --prefix . --no-fund --no-audit
+          npx --prefix . tauri build --debug --no-bundle
+      - name: Desktop GGUF journey
+        env:
+          PYTHONPATH: harness/scripts
+        run: |
+          set +e
+          xvfb-run -a -s "-screen 0 1440x900x24" python -u harness/scripts/studio_regress/journeys/desktop_gguf.py \
+            --bin src/studio/src-tauri/target/debug/unsloth-studio --out out --steps 30 \
+            --dataset harness/scripts/studio_regress/journeys/fixtures/zorvath.jsonl
+          echo "rc=$?" | tee out/rc.txt
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p out/logs
+          cp -r ~/.unsloth/studio/logs out/logs/studio 2>/dev/null || true
+          cp ~/.unsloth/studio/tauri.log out/logs/ 2>/dev/null || true
+          find ~/.unsloth/studio/outputs ~/.unsloth/studio/exports -maxdepth 3 -printf '%p %s\n' > out/logs/files.txt 2>/dev/null || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: desktop-gguf-linux
+          path: out/
+      - name: Verdict
+        run: grep -q '^rc=0$' out/rc.txt
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: unslothai/unsloth
+          ref: ${{ env.UNSLOTH_SHA }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: tauri-driver + msedgedriver matching WebView2
+        shell: pwsh
+        run: |
+          cargo install tauri-driver --locked
+          cargo install --git https://github.com/chippers/msedgedriver-tool
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\edgedriver" | Out-Null
+          Push-Location "$env:GITHUB_WORKSPACE\edgedriver"
+          & "$env:USERPROFILE\.cargo\bin\msedgedriver-tool.exe"
+          Pop-Location
+          Get-ChildItem "$env:GITHUB_WORKSPACE\edgedriver"
+          (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue).pv
+      - name: Studio full install (CPU torch) at ~/.unsloth/studio
+        working-directory: src
+        shell: pwsh
+        env:
+          UNSLOTH_SKIP_AUTOSTART: '1'
+        run: |
+          & ./install.ps1 --local; exit $LASTEXITCODE
+      - name: Download the GGUF
+        shell: pwsh
+        run: |
+          pip install -q 'huggingface_hub[cli]'
+          hf download $env:GGUF_REPO --include 'Qwen3.5-0.8B-Q4_K_M.gguf' 'mmproj-F16.gguf'
+      - name: tauri build --debug --no-bundle
+        working-directory: src/studio
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ''
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          Push-Location frontend; npm ci --no-fund --no-audit; if ($LASTEXITCODE) { exit 1 }; npm run build; if ($LASTEXITCODE) { exit 1 }; Pop-Location
+          npm ci --prefix . --no-fund --no-audit; if ($LASTEXITCODE) { exit 1 }
+          npx --prefix . tauri build --debug --no-bundle; exit $LASTEXITCODE
+      - name: Desktop GGUF journey
+        shell: pwsh
+        env:
+          PYTHONPATH: harness/scripts
+          PYTHONUTF8: '1'
+        run: |
+          $drv = Get-ChildItem "$env:GITHUB_WORKSPACE\edgedriver" -Filter msedgedriver.exe -Recurse | Select-Object -First 1
+          if (-not $drv) { $drv = Get-Item (Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe') }
+          python -u harness/scripts/studio_regress/journeys/desktop_gguf.py `
+            --bin src/studio/src-tauri/target/debug/unsloth-studio.exe --out out --steps 30 `
+            --dataset harness/scripts/studio_regress/journeys/fixtures/zorvath.jsonl `
+            --native-driver $drv.FullName --tauri-driver "$env:USERPROFILE\.cargo\bin\tauri-driver.exe"
+          "rc=$LASTEXITCODE" | Tee-Object out/rc.txt
+          exit 0
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/logs | Out-Null
+          Copy-Item -Recurse "$env:USERPROFILE\.unsloth\studio\logs" out/logs/studio -ErrorAction SilentlyContinue
+          Copy-Item "$env:USERPROFILE\.unsloth\studio\tauri.log" out/logs/ -ErrorAction SilentlyContinue
+          Get-ChildItem -Recurse -Depth 2 "$env:USERPROFILE\.unsloth\studio\outputs", "$env:USERPROFILE\.unsloth\studio\exports" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName) $($_.Length)" } | Set-Content out/logs/files.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: desktop-gguf-windows
+          path: out/
+      - name: Verdict
+        shell: pwsh
+        run: if (-not (Select-String -Path out/rc.txt -Pattern '^rc=0$' -Quiet)) { exit 1 }
