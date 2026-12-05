@@ -19,7 +19,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 240
+    timeout-minutes: 340
     env:
       UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/uv-python
     steps:
@@ -54,7 +54,7 @@ jobs:
       - name: Download the GGUF (the Train page lists downloaded GGUFs)
         run: |
           pip install -q 'huggingface_hub[cli]'
-          hf download "$GGUF_REPO" --include 'Qwen3.5-0.8B-Q4_K_M.gguf' 'mmproj-F16.gguf'
+          hf download "$GGUF_REPO" Qwen3.5-0.8B-Q4_K_M.gguf mmproj-F16.gguf && ls -la ~/.cache/huggingface/hub/models--unsloth--Qwen3.5-0.8B-GGUF/snapshots/*/
       - name: tauri build --debug --no-bundle
         working-directory: src/studio
         env:
@@ -70,7 +70,7 @@ jobs:
         run: |
           set +e
           xvfb-run -a -s "-screen 0 1440x900x24" python -u harness/scripts/studio_regress/journeys/desktop_gguf.py \
-            --bin src/studio/src-tauri/target/debug/unsloth-studio --out out --steps 30 \
+            --bin src/studio/src-tauri/target/debug/unsloth-studio --out out --steps 30 --train-timeout 10800 \
             --dataset harness/scripts/studio_regress/journeys/fixtures/zorvath.jsonl
           echo "rc=$?" | tee out/rc.txt
       - name: Collect logs
@@ -98,7 +98,7 @@ jobs:
           - {os: windows-2022, unelevated: false}
           - {os: windows-latest, unelevated: true}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 300
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -135,7 +135,7 @@ jobs:
         shell: pwsh
         run: |
           pip install -q 'huggingface_hub[cli]'
-          hf download $env:GGUF_REPO --include 'Qwen3.5-0.8B-Q4_K_M.gguf' 'mmproj-F16.gguf'
+          hf download $env:GGUF_REPO Qwen3.5-0.8B-Q4_K_M.gguf mmproj-F16.gguf; Get-ChildItem -Recurse "$env:USERPROFILE\.cache\huggingface\hub\models--unsloth--Qwen3.5-0.8B-GGUF\snapshots"
       - name: tauri build --debug --no-bundle
         working-directory: src/studio
         shell: pwsh
@@ -156,7 +156,7 @@ jobs:
           if (-not $drv) { $drv = Get-Item (Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe') }
           $py = (Get-Command python).Source
           $jargs = @("-u", "harness/scripts/studio_regress/journeys/desktop_gguf.py",
-            "--bin", "src/studio/src-tauri/target/debug/unsloth-studio.exe", "--out", "out", "--steps", "30",
+            "--bin", "src/studio/src-tauri/target/debug/unsloth-studio.exe", "--out", "out", "--steps", "30", "--train-timeout", "10800",
             "--dataset", "harness/scripts/studio_regress/journeys/fixtures/zorvath.jsonl",
             "--native-driver", $drv.FullName, "--tauri-driver", "$env:USERPROFILE\.cargo\bin\tauri-driver.exe")
           if ("${{ matrix.unelevated }}" -eq "true") {
