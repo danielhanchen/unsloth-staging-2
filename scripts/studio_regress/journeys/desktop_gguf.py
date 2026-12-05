@@ -151,6 +151,14 @@ class Journey:
         port = self.wd.execute(r"""const n = performance.getEntriesByType('resource').map((x) => x.name)
             .find((x) => /^http:\/\/127\.0\.0\.1:\d+\/api\//.test(x));
           return n ? Number(new URL(n).port) : null;""")
+        if port:
+            return int(port)
+        # WebView2 may not list the backend in resource timings: probe the ports Desktop's preflight picks from.
+        port = self.wd.async_js("""const tok = localStorage.getItem('unsloth_auth_token') || '';
+          (async () => { for (let p = 8888; p < 8910; p++) {
+            try { const r = await fetch(`http://127.0.0.1:${p}/api/health`, {headers: {Authorization: 'Bearer ' + tok}});
+                  if (r.ok && (await r.json()).status === 'healthy') return p; } catch (e) {} }
+            return null; })().then(done, () => done(null));""", timeout=120)
         return int(port) if port else None
 
     def api(self, path, method="GET", body=None):
