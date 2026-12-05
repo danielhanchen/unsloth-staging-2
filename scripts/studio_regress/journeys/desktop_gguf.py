@@ -331,7 +331,7 @@ class Journey:
         time.sleep(2)
         self.click_text("button", r"^Start Export$", "Start Export", 30)
         t0 = time.time()
-        done = _wait(lambda: re.search(r"Export finished|Export failed|failed", self.text()), self.a.export_timeout, every=5)
+        done = _wait(lambda: re.search(r"Export finished|\bFailed\b|failed", self.text()), self.a.export_timeout, every=5)
         st = self.api("/api/export/status")
         body = self.text()
         ok = "Export finished" in body
