@@ -66,7 +66,7 @@ env:
   UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0'
   # Shards: about DMINI_TARGET_S suite seconds per side each (COST_S, measured on these runners), never shorter than
   # the longest selected family; all 11 vendored families make 3 shards, the smoke check 1.
-  DMINI_MAX_SHARDS: '4'
+  DMINI_MAX_SHARDS: '1'
   DMINI_TARGET_S: '420'
   DMINI_GATE_ROOT: ${{ github.workspace }}/dmini_gate
 
