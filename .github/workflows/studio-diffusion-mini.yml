@@ -65,7 +65,7 @@ env:
   # runner; the tiny copies need a few hundred MB, so the check is off here, on both sides alike.
   UNSLOTH_DIFFUSION_HOST_RAM_CHECK: '0'
   # Shards: never shorter than the longest selected family (COST_S seconds per side); at most this many.
-  DMINI_MAX_SHARDS: '4'
+  DMINI_MAX_SHARDS: '3'
   DMINI_TARGET_S: '330'
   DMINI_GATE_ROOT: ${{ github.workspace }}/dmini_gate
 
