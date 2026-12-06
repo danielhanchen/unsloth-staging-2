@@ -21349,3 +21349,5 @@ def generation_in_flight() -> bool:
     """Read the active-generation marker without constructing or locking the backend."""
     backend = _diffusion_backend
     return backend is not None and backend._gen is not None
+
+# staging: shared-module change
