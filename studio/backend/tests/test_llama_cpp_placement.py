@@ -815,8 +815,10 @@ def test_a_pass_through_drafter_pays_the_rollback_its_type_calls_for(
 
 @pytest.mark.parametrize("requested_depth", [None, 2])
 def test_a_pass_through_spec_block_budgets_the_depth_the_build_defaults_to(
-    tmp_path, requested_depth
+    tmp_path, requested_depth, monkeypatch
 ):
+    # The depth is read off the rollback copies, priced again here (a dense in-file head prices none).
+    monkeypatch.setenv("UNSLOTH_MTP_ROLLBACK_RESERVE", "on")
     # Extras own the spec block, so no --spec-draft-n-max is emitted: the build default runs.
     backend, gguf, _sidecar = _hybrid_reserve_backend(
         tmp_path,
@@ -836,6 +838,8 @@ def test_a_pass_through_spec_block_budgets_the_depth_the_build_defaults_to(
 
 
 def test_a_legacy_build_inherits_its_own_draft_depth_variable(tmp_path, monkeypatch):
+    # The depth is read off the rollback copies, priced again here (a dense in-file head prices none).
+    monkeypatch.setenv("UNSLOTH_MTP_ROLLBACK_RESERVE", "on")
     # Legacy builds spell it --draft-max / LLAMA_ARG_DRAFT_MAX.
     backend, gguf, _sidecar = _hybrid_reserve_backend(
         tmp_path,
@@ -857,6 +861,8 @@ def test_a_legacy_build_inherits_its_own_draft_depth_variable(tmp_path, monkeypa
 
 
 def test_a_post_rename_build_ignores_the_legacy_depth_variable(tmp_path, monkeypatch):
+    # The depth is read off the rollback copies, priced again here (a dense in-file head prices none).
+    monkeypatch.setenv("UNSLOTH_MTP_ROLLBACK_RESERVE", "on")
     backend, gguf, _sidecar = _hybrid_reserve_backend(
         tmp_path,
         caps = {
@@ -877,7 +883,9 @@ def test_a_post_rename_build_ignores_the_legacy_depth_variable(tmp_path, monkeyp
     assert set(charged) == {16 * base}
 
 
-def test_an_unreadable_help_budgets_the_deepest_shipped_draft_depth(tmp_path):
+def test_an_unreadable_help_budgets_the_deepest_shipped_draft_depth(tmp_path, monkeypatch):
+    # The depth is read off the rollback copies, priced again here (a dense in-file head prices none).
+    monkeypatch.setenv("UNSLOTH_MTP_ROLLBACK_RESERVE", "on")
     backend, gguf, _sidecar = _hybrid_reserve_backend(
         tmp_path,
         caps = {
@@ -1005,10 +1013,12 @@ def test_auto_still_drops_mla_mtp_past_the_floor_or_off_the_list(
     assert backend.spec_fallback_reason == "drafter_no_vram"
 
 
-def test_auto_still_drops_a_sidecar_drafter_on_a_fast_mla_target(tmp_path, monkeypatch):
-    """The context exception is for the embedded head, not a DSpark sidecar Auto picked."""
+@pytest.mark.parametrize("floor, kept", [(4096, True), (8192, False)])
+def test_a_dspark_sidecar_on_a_fast_mla_target_pays_context_down_to_the_floor(
+    tmp_path, monkeypatch, floor, kept
+):
     backend, gguf = _tight_embedded_mtp_backend(
-        tmp_path, monkeypatch, architecture = "glm5-next", floor = 4096
+        tmp_path, monkeypatch, architecture = "glm5-next", floor = floor
     )
     sidecar = tmp_path / "dspark-model-Q8_0.gguf"
     sidecar.write_bytes(b"draft")
@@ -1018,9 +1028,14 @@ def test_auto_still_drops_a_sidecar_drafter_on_a_fast_mla_target(tmp_path, monke
     result = _launch_auto_8k(backend, gguf, n_ctx = 0, dspark_draft_path = str(sidecar))
 
     cmd = result["cmd"]
-    assert "draft-dspark" not in cmd and "draft-mtp" not in cmd
-    assert cmd[cmd.index("-c") + 1] == "8192"
-    assert backend.spec_fallback_reason == "drafter_no_vram"
+    if kept:
+        assert cmd[cmd.index("--spec-type") + 1] == "draft-dspark"
+        assert cmd[cmd.index("-c") + 1] == "4096"
+        assert backend.spec_fallback_reason != "drafter_no_vram"
+    else:
+        assert "draft-dspark" not in cmd and "draft-mtp" not in cmd
+        assert cmd[cmd.index("-c") + 1] == "8192"
+        assert backend.spec_fallback_reason == "drafter_no_vram"
 
 
 def test_auto_drops_the_drafter_when_only_the_target_fits(tmp_path):
