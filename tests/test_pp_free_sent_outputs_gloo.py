@@ -138,11 +138,11 @@ def _recv_buffer_bytes(pp):
                 *getattr(stage, "grad_recv_info", {}).values(),
             ):
                 for info in infos:
-                    # torch 2.10 first-stage inputs are _RootArgPlaceholder (no buffer).
-                    buf = getattr(info, "buffer", None)
-                    if buf is not None and buf.untyped_storage().data_ptr() not in seen:
-                        seen.add(buf.untyped_storage().data_ptr())
-                        total += buf.untyped_storage().nbytes()
+                    # The first stage's model inputs are _RootArgPlaceholder entries: no receive buffer.
+                    buffer = getattr(info, "buffer", None)
+                    if buffer is not None and buffer.untyped_storage().data_ptr() not in seen:
+                        seen.add(buffer.untyped_storage().data_ptr())
+                        total += buffer.untyped_storage().nbytes()
     return total
 
 
