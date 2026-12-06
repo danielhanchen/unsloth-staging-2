@@ -1012,16 +1012,23 @@ def _restore_offloaded_replicated(model, params, device):
     instead, a rollout would keep a second device copy as its "host" copy. They go straight to the shard device:
     home can be cuda:0 while the shard device is cuda:LOCAL_RANK or the CPU, and every rank would allocate the
     whole weight there."""
+    ids = {id(p) for p in params}
+    modules = [
+        m
+        for m in model.modules()
+        if m._parameters.get("weight_packed") is not None
+        and id(m._parameters["weight_packed"]) in ids
+    ]
+    if not modules:
+        # No packed GGUF block: gguf_packed imports unsloth.kernels, which raises on a CPU-only host.
+        return 0
     try:
         from .gguf_packed import _GGUF_OFFLOADED_LAYERS, _restore_gguf_packed, _set_type_tag
     except ImportError:
         return 0
-    ids = {id(p) for p in params}
     restored = 0
-    for module in model.modules():
-        packed = module._parameters.get("weight_packed")
-        if packed is None or id(packed) not in ids:
-            continue
+    for module in modules:
+        packed = module._parameters["weight_packed"]
         home = module.__dict__.get("_unsloth_gguf_packed_home")
         if home is None or _same_device(home, device):
             # No home: drops a host copy an earlier rollout kept (no offload follows in a multi-rank world).
