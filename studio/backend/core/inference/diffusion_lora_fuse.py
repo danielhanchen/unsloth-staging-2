@@ -58,7 +58,7 @@ def resolve(request: Any = None) -> tuple[bool, str]:
     raw = (os.environ.get(LORA_FUSE_ENV) or "").strip().lower()
     if raw not in ("", "auto"):
         return raw in ("1", "on", "true", "yes"), SOURCE_ENV
-    return False, SOURCE_DEFAULT
+    return True, SOURCE_DEFAULT
 
 
 def enabled(request: Any = None) -> bool:
