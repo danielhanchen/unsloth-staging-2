@@ -1432,7 +1432,7 @@ def set_adapter_weights(pipe: Any, names: list, weights: list) -> None:
     kron_only = pipe.__dict__.get(KRON_ONLY_ATTR, set())
     pairs = [(n, w) for n, w in zip(names, weights) if n not in kron_only]
     if pairs or not kron_only:
-        pipe.set_adapters([n for n, _w in pairs], adapter_weights = [w for _n, w in pairs])
+        pipe.set_adapters([n for n, _w in pairs], adapter_weights = [1.0 for _n, _w in pairs])
 
 
 def kron_only_selection(pipe: Any) -> bool:
