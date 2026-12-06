@@ -58684,3 +58684,5 @@ async def _generate_openai_images(
 
 # Gallery writes still running after their jpeg/webp response: strong references until each finishes.
 _background_gallery_persists: set[asyncio.Task] = set()
+
+# staging: routes-only change
