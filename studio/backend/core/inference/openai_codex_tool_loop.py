@@ -63,7 +63,7 @@ class CodexTransport:
     """
 
     heals_text_tool_calls = False
-    # OpenAICodexClient synthesizes every SSE frame. Keep the fitter's Studio control frames.
+    # OpenAICodexClient synthesizes every SSE frame; keep the fitter's control frames.
     sanitizes_provider_frames = True
     provider_type = "openai_codex"
 
@@ -112,7 +112,6 @@ class CodexTransport:
         continue_final_message: bool = False,
         **_summary_options: Any,
     ) -> AsyncIterator[str]:
-        """Adapt the Codex stream for the shared fitter and its tool-free summary calls."""
         try:
             async with aclosing(
                 self._client.stream(

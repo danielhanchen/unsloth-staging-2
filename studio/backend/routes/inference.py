@@ -32775,8 +32775,7 @@ async def _proxy_to_external_provider(
                 fit_payload = compaction_payload
                 if force == "overflow":
                     refused_tokens = count(transport.sent_messages or messages)
-                    # A catalog can overstate what the subscription serves. Budget summary
-                    # chunks against the rejected prompt as well as the catalogued window.
+                    # The catalog can overstate the served window: cap it at the refused prompt.
                     fit_payload = fit_payload.model_copy(
                         update = {
                             "context_window": min(context_window or refused_tokens, refused_tokens)

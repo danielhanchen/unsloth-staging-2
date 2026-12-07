@@ -2362,8 +2362,7 @@ def test_subscription_auto_compaction_at_threshold_and_on_overflow(
     thread_id = "codex-overflow-recovery" if opt_in and overflow_status == 200 else None
     if thread_id:
         studio_db.upsert_chat_thread({"id": thread_id, "modelType": "base", "createdAt": 1})
-    # Even if the request carries the global rolling settings, the saved subscription opt-in
-    # is the authority. Use the larger catalogued window so overflow tests reach upstream.
+    # The saved opt-in, not the request's compaction fields, decides.
     payload = ChatCompletionRequest(
         messages = messages,
         provider_id = row["id"],
