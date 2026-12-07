@@ -4029,3 +4029,5 @@ async def cosmos_guardrail_status():
 async def cosmos_guardrail_install_start():
     from core.inference import cosmos_guardrail_install
     return await asyncio.to_thread(cosmos_guardrail_install.start_install)
+
+# staging: draft then ready
