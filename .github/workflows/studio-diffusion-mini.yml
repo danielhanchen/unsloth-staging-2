@@ -5,6 +5,9 @@
 # rendered through Studio's own DiffusionBackend / VideoBackend with each speed lever on and off, on the PR's merge
 # base and on its head, then compared (lever engagement counters, recompiles, LoRA apply / strength / removal, batch
 # rows, determinism, output bytes). The harness is the vendored copy in .github/scripts/diffusion_mini (VENDORED.json).
+# Family configs (configs, schedulers, tokenizers; never weights) are not in the repo: the copy's manifest pins each
+# public Hub repo to a revision with every file's sha256; the shards fetch them anonymously over HTTPS into a cache
+# keyed on the manifest (restored from main), and a failed fetch or a sha mismatch fails the shard (VOID).
 #
 # `diffusion mini verdict` is the check to require. It always reports: in seconds for a PR that touches nothing the
 # suite can see (and for a draft; ready_for_review starts a real run), otherwise after the suite. FAIL on a blocking
@@ -17,7 +20,8 @@
 #
 # Trust: the harness, the map and the shard plan come from the MERGE BASE copy, never from the PR head, so a PR cannot
 # weaken the check it is judged by (a PR that first adds the harness runs its own copy, with a warning). No secrets
-# and no Hub access: configs are vendored and HF_HUB_OFFLINE=1, so fork PRs run the same.
+# and no Hub token: the configs come from public repos and HF_HUB_OFFLINE=1 is set for the suite, so fork PRs run the
+# same.
 
 name: Studio diffusion mini
 
@@ -25,11 +29,12 @@ on:
   # No path filter: a required check must report on every PR. The plan job decides in seconds whether to run.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  # On main only the uv download cache the PR runs restore is seeded (no suite run).
+  # On main only the caches the PR runs restore are seeded: uv downloads and the family configs (no suite run).
   push:
     branches: [main]
     paths:
       - 'studio/backend/requirements/**'
+      - '.github/scripts/diffusion_mini/**'
       - '.github/workflows/studio-diffusion-mini.yml'
   # Nightly, every vendored family, main against main 24 hours earlier. Its concurrency group (event in the key, no
   # cancel off pull_request) is never cancelled, so a PR run cancelled by a newer push cannot hide a regression on main.
@@ -231,6 +236,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       DMINI_ROOT: ${{ github.workspace }}/dmini_root
+      DMINI_CFG_CACHE: ${{ github.workspace }}/dmini_cfg_cache
       UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
       VENV: ${{ github.workspace }}/.venv-studio
     steps:
@@ -296,6 +302,22 @@ jobs:
           uv pip install pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece
           "$VENV/bin/python" -c 'from sentencepiece import sentencepiece_model_pb2' 2>/dev/null || uv pip install -U protobuf
           "$VENV/bin/python" -c 'import torch, diffusers, transformers, torchao; print("torch", torch.__version__, "diffusers", diffusers.__version__, "transformers", transformers.__version__, "torchao", torchao.__version__)'
+
+      - name: Restore the family configs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ github.workspace }}/dmini_cfg_cache
+          key: dmini-cfg-${{ hashFiles(format('{0}/.github/scripts/diffusion_mini/studio_regress/dmini/configs/manifest.json', needs.plan.outputs.harness_from)) }}
+
+      - name: Fetch the family configs the cache does not hold (public Hub, pinned revisions, sha256-checked)
+        # Anonymous HTTPS, no token. Exit 1 on a failed download or a sha256 mismatch: this shard then reports
+        # nothing and the verdict is VOID.
+        env:
+          FAMILIES: ${{ matrix.families }}
+          FROM: ${{ needs.plan.outputs.harness_from }}
+        run: |
+          "$VENV/bin/python" -I "$FROM/$HARNESS/studio_regress/dmini/ci_shard.py" fetch-configs --families "$FAMILIES"
 
       - name: Run the shard (merge base and head, then compare)
         env:
@@ -375,12 +397,13 @@ jobs:
             --base-sha "$BASE" --head-sha "$HEAD" --out verdict.json
 
   seed-cache:
-    name: diffusion mini seed uv cache
+    name: diffusion mini seed caches
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
+      DMINI_CFG_CACHE: ${{ github.workspace }}/dmini_cfg_cache
       VENV: ${{ github.workspace }}/.venv-studio
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -390,6 +413,7 @@ jobs:
           sparse-checkout: |
             /studio/backend/
             /studio/*.py
+            /.github/scripts/diffusion_mini/
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         id: py
@@ -413,6 +437,16 @@ jobs:
           uv pip install pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece
           "$VENV/bin/python" -c 'from sentencepiece import sentencepiece_model_pb2' 2>/dev/null || uv pip install -U protobuf
           "$VENV/bin/python" -c 'import torch, diffusers, transformers, torchao'
+      - name: Fetch every exported family's configs
+        run: |
+          fams="$("$VENV/bin/python" -I "head/$HARNESS/studio_regress/dmini/ci_shard.py" plan | python3 -c 'import json, sys; print(",".join(json.load(sys.stdin)["families"]))')"
+          "$VENV/bin/python" -I "head/$HARNESS/studio_regress/dmini/ci_shard.py" fetch-configs --families "$fams"
+      - name: Save the family configs
+        if: github.ref == 'refs/heads/main' || (github.repository != 'unslothai/unsloth' && github.ref == 'refs/heads/upstream-main')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ github.workspace }}/dmini_cfg_cache
+          key: dmini-cfg-${{ hashFiles('head/.github/scripts/diffusion_mini/studio_regress/dmini/configs/manifest.json') }}
       - name: Save the uv download cache
         if: github.ref == 'refs/heads/main' || (github.repository != 'unslothai/unsloth' && github.ref == 'refs/heads/upstream-main')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0

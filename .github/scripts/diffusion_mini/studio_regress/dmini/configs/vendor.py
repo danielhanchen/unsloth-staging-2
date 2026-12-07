@@ -3,7 +3,8 @@
 
     python studio_regress/dmini/configs/vendor.py snapshot [--from CFG_DIR]   # Hub (HF_TOKEN for gated) -> configs/
     python studio_regress/dmini/configs/vendor.py list                         # repos, class, licence, families
-    python studio_regress/dmini/configs/vendor.py export --dest DIR [--classes permissive]
+    python studio_regress/dmini/configs/vendor.py pin                          # public Hub revision per repo, verified
+    python studio_regress/dmini/configs/vendor.py export --dest DIR [--classes permissive] [--with-files]
 
 What is kept per repo (the digest in tiny.py covers every *.json of the snapshot, so every .json stays and a vendored
 build has the same digest as a Hub one): every .json file (minus *.index.json), plus every file of the subfolders a
@@ -154,6 +155,44 @@ def snapshot(src_root: Path) -> dict:
     return doc
 
 
+def pin(workers: int = 8) -> dict:
+    """For every repo: its current public Hub revision, kept in the manifest only if EVERY vendored file fetched
+    anonymously from that revision matches its sha256 (gated repos answer 401 and get no revision). {repo: status}."""
+    import concurrent.futures as cf
+    import urllib.request
+    from huggingface_hub import HfApi
+    from studio_regress.dmini import configs as C
+    api = HfApi()
+    m = json.loads(C.MANIFEST.read_text())
+    out = {}
+    for repo, e in sorted(m["repos"].items()):
+        e.pop("revision", None)
+        try:
+            rev = api.model_info(repo, token = False).sha
+        except Exception as ex:  # noqa: BLE001
+            out[repo] = f"no public revision ({type(ex).__name__})"
+            continue
+
+        def ok(item):
+            rel, f = item
+            try:
+                req = urllib.request.Request(C._url(repo, rev, rel), headers = {"User-Agent": "dmini-ci"})
+                with urllib.request.urlopen(req, timeout = 60) as r:
+                    return hashlib.sha256(r.read()).hexdigest() == f["sha256"]
+            except Exception:  # noqa: BLE001
+                return False
+        with cf.ThreadPoolExecutor(workers) as ex:
+            good = sum(ex.map(ok, e["files"].items()))
+        if good == len(e["files"]):
+            e["revision"] = rev
+            out[repo] = f"pinned {rev[:12]} ({good} files)"
+        else:
+            out[repo] = f"not pinned: {good}/{len(e['files'])} files match revision {rev[:12]} anonymously"
+    C.MANIFEST.write_text(json.dumps(m, indent = 1, sort_keys = True) + "\n")
+    C._CACHE.clear()
+    return out
+
+
 def family_classes() -> dict:
     """{family: (tier, worst class over its repos)}."""
     from studio_regress.dmini import configs as C
@@ -166,7 +205,9 @@ def family_classes() -> dict:
     return out
 
 
-def export(dest: Path, classes: set) -> dict:
+def export(dest: Path, classes: set, with_files: bool = False) -> dict:
+    """The harness + the manifest of the chosen classes. Without ``with_files`` (the CI copy) no config bytes are
+    copied: each exported repo must have a pinned public revision and is fetched at run time (configs.fetch)."""
     from studio_regress.dmini import configs as C
     dest = Path(dest)
     sr = dest / "studio_regress"
@@ -188,11 +229,17 @@ def export(dest: Path, classes: set) -> dict:
     m = C.manifest()
     repos = {r: e for r, e in m["repos"].items() if e["class"] in classes}
     for r, e in repos.items():
+        if not with_files:
+            if not e.get("revision"):
+                raise SystemExit(f"{r}: no pinned public revision (vendor.py pin), cannot export it without files")
+            continue
         if C.repo_dir(r).is_dir():
             shutil.copytree(C.repo_dir(r), cdst / C.repo_dir(r).name)
         for f in e["files"].values():
             if f["blob"]:
                 shutil.copy2(C.BLOBS / f"{f['sha256']}.xz", cdst / "blobs" / f"{f['sha256']}.xz")
+    if not with_files:
+        shutil.rmtree(cdst / "blobs")
     # every repo keeps its licence / class (so a skipped family names why); only exported ones keep files
     meta = {r: ({**e, "exported": True} if r in repos else {**e, "files": {}, "exported": False})
             for r, e in m["repos"].items()}
@@ -201,7 +248,8 @@ def export(dest: Path, classes: set) -> dict:
     fc = family_classes()
     rev = subprocess.run(["git", "-C", str(SCRIPTS), "rev-parse", "HEAD"], capture_output = True,
                          text = True).stdout.strip()
-    info = {"source_rev": rev, "classes": sorted(classes),
+    info = {"source_rev": rev, "classes": sorted(classes), "config_bytes": "in the copy" if with_files else
+            "fetched at run time from the pinned public Hub revisions (manifest.json), sha256-checked",
             "families": {n: {"tier": t, "class": c, "vendored": c in classes} for n, (t, c) in sorted(fc.items())},
             "bytes": sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())}
     (dest / "VENDORED.json").write_text(json.dumps(info, indent = 1, sort_keys = True) + "\n")
@@ -216,9 +264,11 @@ def main(argv = None) -> int:
                    help = "an existing Hub snapshot root (<repo__>/...); default: fetch with tiny.fetch_cfg "
                           "(DMINI_CFG_HUB=1, HF_TOKEN for gated repos) into $DMINI_ROOT/cfg")
     sub.add_parser("list")
+    sub.add_parser("pin")
     e = sub.add_parser("export")
     e.add_argument("--dest", required = True)
     e.add_argument("--classes", default = "permissive")
+    e.add_argument("--with-files", action = "store_true", help = "copy the config bytes too (default: manifest only)")
     a = p.parse_args(argv)
     if a.cmd == "snapshot":
         src = Path(a.src) if a.src else None
@@ -239,7 +289,11 @@ def main(argv = None) -> int:
             f = _families()[n]
             print(f"{n:20s} {tier:4s} {cls:10s} {f.repo:58s} {C.manifest()['repos'].get(f.repo, {}).get('licence')}")
         return 0
-    info = export(Path(a.dest), {c for c in a.classes.split(",") if c})
+    if a.cmd == "pin":
+        for r, st in pin().items():
+            print(f"{r:60s} {st}")
+        return 0
+    info = export(Path(a.dest), {c for c in a.classes.split(",") if c}, with_files = a.with_files)
     print(json.dumps(info, indent = 1))
     return 0
 

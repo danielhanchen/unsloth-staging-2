@@ -3,6 +3,7 @@
 
     python studio_regress/dmini/ci_shard.py plan [--target-s 330] [--max-shards 8]       # -> JSON on stdout
     python studio_regress/dmini/ci_shard.py select --base-tree TREE --head-tree TREE [--pr-files F]   # -> JSON
+    python studio_regress/dmini/ci_shard.py fetch-configs --families a,b    # configs not in this copy, from the Hub
     python studio_regress/dmini/ci_shard.py run --families a,b --base TREE --head TREE --out DIR --python PY [--cells]
     python studio_regress/dmini/ci_shard.py aggregate --dir ARTIFACTS --plan PLAN.json   # exit 0 / 1 / 2
 
@@ -134,6 +135,20 @@ def select(base_tree: str, head_tree: str, pr_files: list, target_s: int, max_sh
     p = plan(target_s, max_shards, only = fams)
     return {**p, "families_all": vendored, "selected": fams, "reasons": reasons, "smoke": smoke, "cells": ",".join(non_timing),
             "timing_cells_skipped": timing}
+
+
+def fetch_configs(families: list) -> int:
+    """Fetch (configs.fetch) every config file the families need that this copy does not carry. 0 when every file is
+    present and checked; 1 on any failure (the shard then never produces a verdict: VOID)."""
+    from studio_regress.dmini import configs as VC
+    from studio_regress.dmini import families as _fams  # noqa: F401
+    from studio_regress.dmini.tiny import FAMILIES
+    repos = sorted({r for n in families for r in (FAMILIES[n].repo, *FAMILIES[n].extra_repos)})
+    errs = VC.fetch(repos, log = log)
+    for repo, es in sorted(errs.items()):
+        for e in es[:5]:
+            print(f"::error::config fetch {repo}: {e}", flush = True)
+    return 1 if errs else 0
 
 
 def classify(out: Path, rc: int, t0: float) -> dict:
@@ -307,6 +322,8 @@ def main(argv = None) -> int:
     ps.add_argument("--target-s", type = int, default = 420)
     ps.add_argument("--max-shards", type = int, default = 8)
     ps.add_argument("--all", action = "store_true", help = "every vendored family (no selection)")
+    pf = sub.add_parser("fetch-configs")
+    pf.add_argument("--families", required = True)
     pr = sub.add_parser("run")
     pr.add_argument("--families", required = True)
     pr.add_argument("--base", required = True)
@@ -332,6 +349,8 @@ def main(argv = None) -> int:
         files = Path(a.pr_files).read_text().split() if a.pr_files else []
         print(json.dumps(select(a.base_tree, a.head_tree, files, a.target_s, a.max_shards, everything = a.all)))
         return 0
+    if a.cmd == "fetch-configs":
+        return fetch_configs([x for x in a.families.split(",") if x])
     if a.cmd == "run":
         return run(a)
     return aggregate(a)

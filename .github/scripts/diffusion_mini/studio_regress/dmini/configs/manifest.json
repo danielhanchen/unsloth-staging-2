@@ -57,7 +57,8 @@
      "size": 825
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "53504abd8178b30685b6c4c7a4cd181ff78b73e9"
   },
   "HiDream-ai/HiDream-I1-Full": {
    "class": "permissive",
@@ -162,7 +163,8 @@
      "size": 820
     }
    },
-   "licence": "mit"
+   "licence": "mit",
+   "revision": "8ccbbfb270ccdae26d6bb0081df67dc81e4033bf"
   },
   "Lightricks/LTX-2": {
    "class": "restricted",
@@ -171,7 +173,8 @@
     "ltx-2"
    ],
    "files": {},
-   "licence": "ltx-2-community-license-agreement (revenue-limited)"
+   "licence": "ltx-2-community-license-agreement (revenue-limited)",
+   "revision": "64f65d09e0b76c96202b5bc09997673184cf9b5d"
   },
   "Lightricks/LTX-2.5-Diffusers": {
    "class": "gated",
@@ -189,7 +192,8 @@
     "minimax-h3"
    ],
    "files": {},
-   "licence": "minimax-h3-community-license (territory-limited)"
+   "licence": "minimax-h3-community-license (territory-limited)",
+   "revision": "12253298adb81e36757eabebb81d2ba1c0cc70cc"
   },
   "MiniMaxAI/MiniMax-H3-Image": {
    "class": "restricted",
@@ -198,7 +202,8 @@
     "minimax-h3-image"
    ],
    "files": {},
-   "licence": "minimax-h3-image-community-license (territory-limited)"
+   "licence": "minimax-h3-image-community-license (territory-limited)",
+   "revision": "8ced60068623def5b74b4d10558117cb61d6482d"
   },
   "OpenMOSS-Team/MOSS-Image-SFT": {
    "class": "permissive",
@@ -248,7 +253,8 @@
      "size": 838
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "f972bd4b4b9e3852133cc5da954d87bc32cd8fb9"
   },
   "Qwen/Qwen-Image": {
    "class": "permissive",
@@ -318,7 +324,8 @@
      "size": 730
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "75e0b4be04f60ec59a75f475837eced720f823b6"
   },
   "Qwen/Qwen-Image-2.1": {
    "class": "restricted",
@@ -327,7 +334,8 @@
     "qwen-image-2.1"
    ],
    "files": {},
-   "licence": "qwen-research (non-commercial)"
+   "licence": "qwen-research (non-commercial)",
+   "revision": "d26bb61231c349cf6b7896fa83353113880e1ba3"
   },
   "Qwen/Qwen-Image-Edit-2511": {
    "class": "permissive",
@@ -442,7 +450,8 @@
      "size": 730
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9"
   },
   "Tongyi-MAI/Z-Image-Turbo": {
    "class": "permissive",
@@ -502,7 +511,8 @@
      "size": 805
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "f332072aa78be7aecdf3ee76d5c247082da564a6"
   },
   "Wan-AI/Wan2.1-T2V-1.3B-Diffusers": {
    "class": "permissive",
@@ -557,7 +567,8 @@
      "size": 724
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "0fad780a534b6463e45facd96134c9f345acfa5b"
   },
   "Wan-AI/Wan2.2-T2V-A14B-Diffusers": {
    "class": "permissive",
@@ -617,7 +628,8 @@
      "size": 724
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "5be7df9619b54f4e2667b2755bc6a756675b5cd7"
   },
   "Wan-AI/Wan2.2-TI2V-5B-Diffusers": {
    "class": "permissive",
@@ -672,7 +684,8 @@
      "size": 1701
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "b8fff7315c768468a5333511427288870b2e9635"
   },
   "black-forest-labs/FLUX.1-Kontext-dev": {
    "class": "gated",
@@ -765,7 +778,8 @@
      "size": 821
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "e7b7dc27f91deacad38e78976d1f2b499d76a294"
   },
   "black-forest-labs/flux-3-image-klein": {
    "class": "gated",
@@ -792,7 +806,8 @@
     "hunyuanimage-2.1"
    ],
    "files": {},
-   "licence": "tencent-hunyuan-community (excludes EU, UK, KR)"
+   "licence": "tencent-hunyuan-community (excludes EU, UK, KR)",
+   "revision": "7e7b7a177de58591aeaffca0929f4765003d7ced"
   },
   "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": {
    "class": "restricted",
@@ -801,7 +816,8 @@
     "hunyuanvideo-1.5"
    ],
    "files": {},
-   "licence": "other (Tencent Hunyuan community)"
+   "licence": "other (Tencent Hunyuan community)",
+   "revision": "286be7ce72277246578a3e3cc2487e95ddae5bcf"
   },
   "ideogram-ai/ideogram-4-fp8": {
    "class": "gated",
@@ -874,7 +890,8 @@
      "size": 819
     }
    },
-   "licence": "apache-2.0"
+   "licence": "apache-2.0",
+   "revision": "0e0c60ece1e82b17cb7f77342d765ba5024c40c0"
   },
   "nvidia/Cosmos3-Nano": {
    "class": "permissive",
@@ -1039,7 +1056,8 @@
      "size": 2776833
     }
    },
-   "licence": "openmdw-1.1"
+   "licence": "openmdw-1.1",
+   "revision": "45666784803b3a7ad577e0def405f9afcc3bddb2"
   },
   "stabilityai/stable-diffusion-xl-base-1.0": {
    "class": "notice",
@@ -1048,7 +1066,8 @@
     "sdxl"
    ],
    "files": {},
-   "licence": "openrail++ (CreativeML Open RAIL++-M)"
+   "licence": "openrail++ (CreativeML Open RAIL++-M)",
+   "revision": "462165984030d82259a11f4367a4eed129e94a7b"
   },
   "unsloth/Meta-Llama-3.1-8B-Instruct": {
    "class": "notice",
@@ -1057,7 +1076,8 @@
     "hidream-i1"
    ],
    "files": {},
-   "licence": "llama3.1 community license"
+   "licence": "llama3.1 community license",
+   "revision": "a2856192dd7c25b842431f39c179a6c2c2f627d1"
   }
  },
  "version": 1

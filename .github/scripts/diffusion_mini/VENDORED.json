@@ -1,8 +1,9 @@
 {
- "bytes": 19910506,
+ "bytes": 628720,
  "classes": [
   "permissive"
  ],
+ "config_bytes": "fetched at run time from the pinned public Hub revisions (manifest.json), sha256-checked",
  "families": {
   "chroma": {
    "class": "permissive",
@@ -135,5 +136,5 @@
    "vendored": true
   }
  },
- "source_rev": "577ce30bedd7252156cca1754d289b9b025c41b9"
+ "source_rev": "9ba4a55d0944a784e2d6cc6883f4ca55e2cd0fe5"
 }
