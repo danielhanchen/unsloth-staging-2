@@ -63,10 +63,42 @@ import { sanitizeStoredExtraArgs } from "@/features/model-picker/model-config/ll
 import { fetchDeviceType, usePlatformStore } from "@/config/env";
 import { resolveSpeculativeType } from "@/lib/speculative-modes";
 
-import { getSkillsSnapshot, settleSkillsForText } from "./skills-api";
+import {
+  applyThreadSkillOverrides,
+  getBaseSkills,
+  getSkillsSnapshot,
+  settleSkillsForText,
+} from "./skills-api";
 
 const skillsForTools = () =>
   useSkillsSwitchStore.getState().on === false ? [] : getSkillsSnapshot().skills;
+
+function skillsForRun(
+  skillsOn: boolean | null | undefined,
+  skillOverrides: Record<string, boolean> | null | undefined,
+) {
+  if (skillsOn === false) return [];
+  const base = getBaseSkills();
+  return applyThreadSkillOverrides(
+    base.length > 0 ? base : getSkillsSnapshot().skills,
+    skillOverrides ?? null,
+  );
+}
+
+function perChatSkillsRequestFields(
+  skillsOn: boolean | null | undefined,
+  skillOverrides: Record<string, boolean> | null | undefined,
+): {
+  skills_enabled?: boolean;
+  skill_overrides?: Record<string, boolean>;
+} {
+  const hasOverrides =
+    skillOverrides != null && Object.keys(skillOverrides).length > 0;
+  return {
+    ...(typeof skillsOn === "boolean" ? { skills_enabled: skillsOn } : {}),
+    ...(hasOverrides ? { skill_overrides: { ...skillOverrides } } : {}),
+  };
+}
 
 function messageText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -149,7 +181,11 @@ import {
   releasePreStreamRunReservation,
 } from "../utils/pre-stream-run-reservation";
 import { readThreadCreationClaim } from "../utils/chat-thread-creation-claim";
-import { withRunThreadScopedSettings } from "../utils/thread-scoped-settings";
+import {
+  runStateAfterPreflight,
+  takeStateAtSend,
+  withRunThreadScopedSettings,
+} from "../utils/thread-scoped-settings";
 import { contextUsageMarkers, threadBranchRecords } from "../utils/saved-context-usage";
 import { contextUsageReasoningKey } from "../utils/context-usage-reasoning";
 import {
@@ -320,6 +356,7 @@ import {
   codeToolsOn,
   withChatOwnedSettings,
   withLoadedModelOverrides,
+  activeThreadOwnsReasoningEffort,
   localMediaToolsForTurn,
   chatOwnedSamplingKeys,
   useChatRuntimeStore,
@@ -2444,6 +2481,10 @@ export async function buildLocalTokenCountExtras(
       enable_tools: false,
       bypass_permissions: bypassPermissions,
       sandbox_level: sandboxLevel,
+      ...perChatSkillsRequestFields(
+        useSkillsSwitchStore.getState().on,
+        state.skillOverrides,
+      ),
       ...threadField,
     };
   }
@@ -2482,6 +2523,10 @@ export async function buildLocalTokenCountExtras(
       enable_tools: false,
       bypass_permissions: bypassPermissions,
       sandbox_level: sandboxLevel,
+      ...perChatSkillsRequestFields(
+        useSkillsSwitchStore.getState().on,
+        state.skillOverrides,
+      ),
       ...threadField,
     };
   }
@@ -2508,6 +2553,10 @@ export async function buildLocalTokenCountExtras(
       ...localMediaTools,
     ],
     mcp_enabled: mcpEnabledForChat,
+    ...perChatSkillsRequestFields(
+      useSkillsSwitchStore.getState().on,
+      state.skillOverrides,
+    ),
     ...(sessionId ? { session_id: sessionId } : {}),
     // Top level, not in rag_scope: archived threads add search_conversation regardless of RAG.
     ...threadField,
@@ -4790,6 +4839,8 @@ export function createOpenAIStreamAdapter(
       // Before the first await: a pick made while this send is admitted is newer than its model.
       const runModelIntentAtStart = persistChatModelSelection.intent();
       const authEpoch = getAuthSessionEpoch();
+      const stateBeforePreflight =
+        takeStateAtSend<ChatRuntimeState>(unstable_threadId) ?? useChatRuntimeStore.getState();
       // Read before the first await: later awaits make the store unreliable for the project.
       const creationClaim = unstable_threadId
         ? readThreadCreationClaim(unstable_threadId)
@@ -4820,6 +4871,14 @@ export function createOpenAIStreamAdapter(
       );
       abortSignal.throwIfAborted();
       let runtime = useChatRuntimeStore.getState();
+      // Another chat opened during the awaits above fills the store with its settings, not this run's.
+      const preflightRuntime = runStateAfterPreflight(runtime, stateBeforePreflight, runThreadId);
+      if (preflightRuntime === null) {
+        throw new Error(
+          "This chat's settings could not be loaded, so the message was not sent. Reopen the chat and try again.",
+        );
+      }
+      runtime = preflightRuntime;
       // Capture the thread ID once so it stays stable across chat switches during model load.
       const resolvedThreadId =
         (runThreadId ?? runtime.activeThreadId) || undefined;
@@ -5297,7 +5356,11 @@ export function createOpenAIStreamAdapter(
       };
       // The waits below let the user open another chat, whose settings then fill the store.
       const runtimeAtSend = runtime;
-      const chatOwnedAtSend = withChatOwnedSettings(runtime);
+      // Another chat opened during preflight: the paired globals are its, not this run's.
+      const ownSettings =
+        useChatRuntimeStore.getState().activeThreadId === runtime.activeThreadId;
+      const chatOwnedAtSend = ownSettings ? withChatOwnedSettings(runtime) : runtime;
+      const runOwnsEffortAtSend = ownSettings && activeThreadOwnsReasoningEffort();
       if (runtime.modelLoading) {
         toast.info("Waiting for model to finish loading…");
         try {
@@ -5415,6 +5478,7 @@ export function createOpenAIStreamAdapter(
             : withLoadedModelOverrides(
                 withRunThreadScopedSettings(liveRuntime, chatOwnedAtSend),
                 liveRuntime,
+                runOwnsEffortAtSend,
               );
       runtime = withChatFullAccess(runtime, liveRuntime.chatFullAccessGrants, resolvedThreadId);
       const { params } = runtime;
@@ -7062,6 +7126,26 @@ export function createOpenAIStreamAdapter(
             codeToolsEnabled,
             userTexts(outboundMessages),
           );
+          // Captured run settings outlive chat switches or skill toggles during preflight awaits.
+          const liveSkillsState = useChatRuntimeStore.getState();
+          const useCapturedSkillTools =
+            Boolean(queuedRunSettings) ||
+            !runChatSettingsLive ||
+            liveSkillsState.activeThreadEpoch !==
+              runtimeAtSend.activeThreadEpoch ||
+            useSkillsSwitchStore.getState().on !== runtime.skillsOn ||
+            liveSkillsState.skillOverrides !== runtime.skillOverrides;
+          const capturedSkillTools = useCapturedSkillTools
+            ? skillToolNames(
+                skillsForRun(runtime.skillsOn, runtime.skillOverrides),
+                codeToolsEnabled,
+                userTexts(outboundMessages),
+              )
+            : skillTools;
+          const skillsRequestFields = perChatSkillsRequestFields(
+            runtime.skillsOn,
+            runtime.skillOverrides,
+          );
           if (externalSelection && externalProvider) {
             // Per-thread container reuse; empty falls back to container_auto. Anthropic has its own key.
             let openaiCodeExecContainerId: string | null = null;
@@ -7211,7 +7295,9 @@ export function createOpenAIStreamAdapter(
                 mcpEnabledForChat ||
                 ragEnabled ||
                 projectRagEnabled ||
-                skillTools.length > 0 ||
+                (useCapturedSkillTools
+                  ? capturedSkillTools.length > 0
+                  : skillTools.length > 0) ||
                 stepwiseTools ||
                 localMediaTools.length > 0 ||
                 // Armed research needs Studio's loop: deep_research is appended past every tool filter, but
@@ -7224,7 +7310,7 @@ export function createOpenAIStreamAdapter(
                         ? ["search_knowledge_base"]
                         : []),
                       ...(toolsEnabled ? ["web_search"] : []),
-                      ...skillTools,
+                      ...(useCapturedSkillTools ? capturedSkillTools : skillTools),
                       ...studioLocalCodeTools,
                       ...browserTools,
                       ...computerTools,
@@ -7239,6 +7325,7 @@ export function createOpenAIStreamAdapter(
                       ...hostedCodeToolsForThisTurn,
                     ],
                     mcp_enabled: mcpEnabledForChat,
+                    ...skillsRequestFields,
                     permission_mode: permissionMode,
                     sandbox_level: runtime.sandboxLevel,
                     ...(permissionMode === "auto" || permissionMode === "off"
@@ -7446,6 +7533,7 @@ export function createOpenAIStreamAdapter(
             // sandbox_level "low" runs Python/Terminal on software safeguards only; Full access overrides it.
             permission_mode: permissionMode,
             sandbox_level: runtime.sandboxLevel,
+            ...skillsRequestFields,
             ...(permissionMode === "auto" || permissionMode === "off"
               ? {}
               : { confirm_tool_calls: permissionMode === "ask" }),
@@ -7457,7 +7545,9 @@ export function createOpenAIStreamAdapter(
                 mcpEnabledForChat ||
                 ragEnabled ||
                 projectRagEnabled ||
-                skillTools.length > 0 ||
+                (useCapturedSkillTools
+                  ? capturedSkillTools.length > 0
+                  : skillTools.length > 0) ||
                 stepwiseTools ||
                 localMediaTools.length > 0 ||
                 deepResearchArmed)
@@ -7469,7 +7559,7 @@ export function createOpenAIStreamAdapter(
                       ? ["search_knowledge_base"]
                       : []),
                     ...(toolsEnabled ? ["web_search"] : []),
-                    ...skillTools,
+                    ...(useCapturedSkillTools ? capturedSkillTools : skillTools),
                     ...(codeToolsEnabled
                       ? ["python", "terminal", "edit_file", "view_image"]
                       : []),
