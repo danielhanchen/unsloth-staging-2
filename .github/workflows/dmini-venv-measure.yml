@@ -1,0 +1,101 @@
+name: dmini venv measure
+'on':
+  pull_request: null
+permissions:
+  contents: read
+env:
+  VENV: ${{ github.workspace }}/.venv-studio
+  UV_CACHE_DIR: ${{ github.workspace }}/.uv-cache
+jobs:
+  build:
+    if: github.head_ref == 'dmini-measure'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        path: head
+        persist-credentials: false
+        sparse-checkout: '/studio/backend/
+
+          /studio/*.py
+
+          '
+        sparse-checkout-cone-mode: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - name: build cold
+      working-directory: head
+      run: 'set -euo pipefail
+
+        t0=$(date +%s)
+
+        python -m pip install -q uv
+
+        uv venv -q "$VENV" --python "$(command -v python)"
+
+        export VIRTUAL_ENV="$VENV"
+
+        uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+
+        req=studio/backend/requirements
+
+        uv pip install -r $req/no-torch-runtime.txt
+
+        uv pip install --no-deps -r $req/extras-no-deps.txt
+
+        uv pip install -r $req/studio.txt
+
+        uv pip install -r $req/diffusers-pin.txt
+
+        spec="$("$VENV/bin/python" -c ''import sys, torch; sys.path.insert(0, "studio"); from install_python_stack import _select_torchao_spec; print(_select_torchao_spec(torch.__version__))'' | tail -n
+        1)"
+
+        uv pip install --no-deps "$spec"
+
+        uv pip install pillow psutil imageio imageio-ffmpeg av tiktoken sentencepiece
+
+        "$VENV/bin/python" -c ''from sentencepiece import sentencepiece_model_pb2'' 2>/dev/null || uv pip install -U protobuf
+
+        "$VENV/bin/python" -c ''import torch, diffusers, transformers, torchao''
+
+        echo "MEASURE build_s=$(( $(date +%s) - t0 ))"
+
+        du -sh "$VENV" "$UV_CACHE_DIR"
+
+        '
+    - name: pack venv
+      run: t0=$(date +%s.%N); tar --zstd -cf venv.tzst -C "$GITHUB_WORKSPACE" .venv-studio; echo "MEASURE pack_s=$(echo "$(date +%s.%N) - $t0" | bc)"; ls -la venv.tzst
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: venv
+        path: venv.tzst
+        compression-level: 0
+        retention-days: 1
+  restore-venv:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        path: head
+        persist-credentials: false
+        sparse-checkout: 'studio/backend
+
+          '
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: venv
+    - name: unpack venv
+      run: t0=$(date +%s.%N); tar --zstd -xf venv.tzst -C "$GITHUB_WORKSPACE"; echo "MEASURE unpack_s=$(echo "$(date +%s.%N) - $t0" | bc)"
+    - run: 't0=$(date +%s); "$VENV/bin/python" -c ''import torch, diffusers, transformers, torchao''; echo "MEASURE import_s=$(( $(date +%s) - t0 ))"
+
+        '
+    - name: import profile
+      working-directory: head/studio/backend
+      run: "for i in 1 2 3; do\n  for m in core.inference.diffusion core.inference.video; do\n    t0=$(date +%s.%N); CUDA_VISIBLE_DEVICES= \"$VENV/bin/python\" -c \"import $m\"; echo \"MEASURE import $m\
+        \ run$i $(echo \"$(date +%s.%N) - $t0\" | bc) s\"\n  done\ndone\nCUDA_VISIBLE_DEVICES= \"$VENV/bin/python\" -X importtime -c \"import core.inference.diffusion\" 2> it.txt || true\nsort -t'|' -k2\
+        \ -n -r it.txt | head -25\n"
