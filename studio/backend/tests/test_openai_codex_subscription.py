@@ -2250,6 +2250,7 @@ def test_codex_chat_receives_the_current_date(monkeypatch):
         (False, 128_000, 400, False),
         (True, 128_000, 200, False),
         (True, 128_000, 400, True),
+        (True, 128_000, "event", False),
         (True, 8_000, None, False),
     ],
 )
@@ -2346,6 +2347,8 @@ def test_subscription_auto_compaction_at_threshold_and_on_overflow(
             error = {"code": "context_length_exceeded", "message": "Please reduce the input."}
             if overflow_status == 400:
                 return httpx.Response(400, json = {"error": error})
+            if overflow_status == "event":
+                return sse({"type": "error", **error})
             return sse({"type": "response.failed", "response": {"error": error}})
         return sse(
             {

@@ -1173,6 +1173,8 @@ class OpenAICodexClient:
                                 or {}
                             )
                             code = error.get("code") if isinstance(error, dict) else None
+                            # The Responses `error` event carries its code at the top level.
+                            code = code or event.get("code")
                             raise CodexTransportError(
                                 f"ChatGPT Codex generation failed{f' ({code})' if code else ''}."
                             )
