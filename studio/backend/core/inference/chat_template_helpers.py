@@ -1331,6 +1331,88 @@ def chat_render_target(processor, tokenizer = None):
     return processor
 
 
+def _native_qwen4_parameters(tokenizer) -> set[str]:
+    """Keyword parameters of Qwen4's tokenization_qwen4 renderer, matched by method not repo name; else empty."""
+    seen = set()
+    while tokenizer is not None and id(tokenizer) not in seen:
+        seen.add(id(tokenizer))
+        try:
+            if (
+                getattr(tokenizer, "chat_template", None) is not None
+                or getattr(tokenizer, "_chat_template", None) is not None
+            ):
+                return set()
+            render = getattr(tokenizer, "apply_chat_template", None)
+            module = getattr(render, "__module__", "") or ""
+            name = getattr(render, "__qualname__", "") or ""
+            owner = ".".join(name.split(".")[-2:])
+            if (
+                module == "mlx_lm.tokenizer_utils"
+                and owner == "TokenizerWrapper.apply_chat_template"
+            ) or (
+                # FastMLXModel's patch still delegates to the inner tokenizer.
+                module == "unsloth_zoo.mlx.loader"
+                and name
+                == "_patch_mlx_tokenizer_call.<locals>.tokenizer_wrapper_apply_chat_template"
+                and getattr(render, "_unsloth_mlx_call", False)
+                and type(tokenizer).__module__ == "mlx_lm.tokenizer_utils"
+                and type(tokenizer).__name__ == "TokenizerWrapper"
+            ):
+                tokenizer = getattr(tokenizer, "_tokenizer", None)
+                continue
+            if (
+                module.split(".")[-1] == "processing_qwen4"
+                and owner == "Qwen4VLProcessor.apply_chat_template"
+            ):
+                tokenizer = getattr(tokenizer, "tokenizer", None)
+                continue
+            if (
+                module.split(".")[-1] != "tokenization_qwen4"
+                or owner != "Qwen4Tokenizer.apply_chat_template"
+            ):
+                return set()
+            # Inspect names without evaluating annotations from remote-code tokenizers.
+            parameters = inspect.signature(render, eval_str = False).parameters
+            return {
+                name
+                for name, parameter in parameters.items()
+                if parameter.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            }
+        except Exception:
+            logger.debug("Native renderer capability inspection failed", exc_info = True)
+            return set()
+    return set()
+
+
+def native_reasoning_flags(tokenizer) -> dict:
+    """Reasoning controls of a verified Python renderer with no Jinja template."""
+    if not {"enable_thinking", "reasoning_effort", "preserve_thinking"} <= _native_qwen4_parameters(
+        tokenizer
+    ):
+        return {}
+    return {
+        "supports_reasoning": True,
+        "reasoning_style": "enable_thinking_effort",
+        "reasoning_always_on": False,
+        "reasoning_effort_levels": ["low", "high", "xhigh"],
+        "reasoning_effort_default": "high",
+        "supports_preserve_thinking": True,
+        "preserve_thinking_default": True,
+    }
+
+
+def native_tool_capabilities(tokenizer) -> dict:
+    """Qwen4 writes the function XML our tool loop parses and replays thoughts via reasoning_content."""
+    required = {"tools", "enable_thinking", "reasoning_effort", "preserve_thinking"}
+    if not required <= _native_qwen4_parameters(tokenizer):
+        return {}
+    return {"supports_tools": True, "replays_reasoning_content": True}
+
+
 # Matches tool_calls access and role comparisons, not the bare word: a literal "{{ 'tool_calls are unsupported' }}" must not count as tool use
 _TOOLS_VARIABLE = re.compile(r"\btools\b")
 # Only what Jinja evaluates counts: "{{ 'no tools available' }}" is not a tools read.
@@ -1752,12 +1834,22 @@ def replays_reasoning_content(
     tools = None,
     template = None,
 ) -> bool:
-    """Inkling's thought replays as a field; read the rendering template, not the cached native one an override hides."""
+    """Inkling's thought replays as a field; read the rendering template, not the cached native one an override hides.
+    A template-less native renderer (Qwen4) reports its contract through worker metadata."""
     if template is None and tokenizer is None and isinstance(model_info, dict):
-        template = (model_info.get("chat_template_info") or {}).get("template")
+        info = model_info.get("chat_template_info") or {}
+        template = info.get("template")
+        if (
+            template is None
+            and (info.get("native_tool_capabilities") or {}).get("replays_reasoning_content")
+            is True
+        ):
+            return True
     if template is not None:
         markers = detect_reasoning_channel_markers_from_template(template, tools)
     else:
+        if native_tool_capabilities(tokenizer).get("replays_reasoning_content") is True:
+            return True
         markers = detect_reasoning_channel_markers(tokenizer, tools = tools)
     return markers == (_INKLING_THOUGHT_OPEN, _INKLING_MESSAGE_END)
 
@@ -3119,6 +3211,17 @@ def apply_chat_template_for_generation(
     A template that cannot take part lists is retried on flattened content, images as ``image_marker``."""
     from core.inference.mcp_images import prepare_image_turn_boundaries
 
+    _native = native_reasoning_flags(tokenizer) if reasoning_effort is not None else {}
+    if _native:
+        # Qwen4 raises on any effort outside its own levels and on enable_thinking=False beside one.
+        # Off goes through the boolean gate, explicit because mlx-lm otherwise inserts its own default.
+        if reasoning_effort == "none" or enable_thinking is False:
+            enable_thinking, reasoning_effort = False, None
+        else:
+            from core.inference.llama_cpp import _clamp_reasoning_effort_to_levels
+            reasoning_effort = _clamp_reasoning_effort_to_levels(
+                reasoning_effort, _native["reasoning_effort_levels"]
+            )
     for template in _selected_chat_template_strings(tokenizer, tools):
         messages = prepare_image_turn_boundaries(messages, template)
     messages, tools, _markup = neutralize_for_render(tokenizer, messages, tools)

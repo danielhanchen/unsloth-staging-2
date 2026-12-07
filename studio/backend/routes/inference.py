@@ -4690,6 +4690,24 @@ def _detect_safetensors_features(
         model_identifier = model_id,
         log_source = "safetensors",
     )
+    model_info = getattr(backend, "models", {}).get(model_id) or {}
+    override = model_info.get("chat_template_override_requested")
+    override_active = (
+        isinstance(override, str)
+        and bool(override.strip())
+        and not model_info.get("chat_template_override_reason")
+    )
+    if feature_template is None and not override_active:
+        native_info = model_info.get("chat_template_info") or {}
+        native_tools = native_info.get("native_tool_capabilities")
+        if isinstance(native_tools, dict) and native_tools.get("supports_tools") is True:
+            flags["supports_tools"] = True
+        native = native_info.get("native_reasoning_flags")
+        if reasoning_fallback and isinstance(native, dict):
+            # Reasoning metadata alone cannot advertise a parseable tool protocol.
+            flags.update(
+                {key: native[key] for key in flags if key != "supports_tools" and key in native}
+            )
     # The fallback widens to the tokenizer body, wrong when ONE body was asked about.
     if not flags.get("supports_reasoning") and reasoning_fallback:
         try:
@@ -39471,6 +39489,26 @@ async def produce_openai_chat_completions(
         and _sf_supports_tools
         and ((payload.tools and len(payload.tools) > 0) or _sf_has_tool_msgs)
     )
+    if (
+        _sf_client_tools
+        and payload.tool_choice not in (None, "auto", "none")
+        and _sf_image_tpl is None
+        and (
+            (_sf_model_info.get("chat_template_info") or {}).get("native_tool_capabilities") or {}
+        ).get("supports_tools")
+        is True
+        and _sf_rendered_features(backend, _sf_model_info, payload.tools)[1] is None
+    ):
+        # A forced call needs a template-derived call prefix; a Python renderer (Qwen4) has none.
+        raise _reject(
+            400,
+            openai_error_body(
+                "This model renders chat in Python and supports tool_choice 'auto' and 'none' only.",
+                status = 400,
+                code = "unsupported_parameter",
+                param = "tool_choice",
+            ),
+        )
     _sf_response_format = _response_format_beside_tools(
         payload, payload.tools if _sf_client_tools else None
     )
