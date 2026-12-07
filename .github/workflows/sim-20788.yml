@@ -1,0 +1,87 @@
+name: "sim 20788 project folder remount"
+on: push
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Trees and deps
+        run: |
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth "$RUNNER_TEMP/u"
+          git -C "$RUNNER_TEMP/u" fetch -q origin pull/20904/head "$BASE_SHA"
+          git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/base" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/head" "$HEAD_SHA"
+          python -m pip install -q -r "$RUNNER_TEMP/head/studio/backend/requirements/studio.txt"
+        env: {HEAD_SHA: "219c82c8b1f1b2a3387c63ccb6775cb602a515f4", BASE_SHA: "a3e70ed720308dd3b33dfe8c07b8fe6d771b98d8"}
+      - name: APFS disk image remount
+        run: |
+          set -euo pipefail
+          export SIM=$PWD/sim_remount.py BASE_BACKEND=$RUNNER_TEMP/base/studio/backend HEAD_BACKEND=$RUNNER_TEMP/head/studio/backend
+          export SIMHOME=$HOME/sim20788 MNT=$HOME/sim20788mnt
+          mkdir -p "$SIMHOME" "$MNT" "$HOME/decoy"
+          cd "$RUNNER_TEMP"
+          for v in A B C; do hdiutil create -quiet -size 64m -fs APFS -volname "Sim$v" "sim$v.dmg"; done
+          hdiutil attach -quiet -nobrowse -mountpoint "$MNT" simA.dmg
+          mkdir "$MNT/proj"
+          diskutil info "$MNT" | grep -E "Device Node|Volume UUID"
+          bash "$GITHUB_WORKSPACE/run_sim.sh" record
+          BEFORE=$(stat -f '%d:%i' "$MNT/proj")
+          hdiutil detach -quiet "$MNT"
+          hdiutil attach -quiet -nobrowse -mountpoint "$HOME/decoy" simB.dmg
+          hdiutil attach -quiet -nobrowse -mountpoint "$MNT" simA.dmg
+          AFTER=$(stat -f '%d:%i' "$MNT/proj")
+          diskutil info "$MNT" | grep -E "Device Node|Volume UUID"
+          echo "SAME VOLUME REMOUNTED: dev:ino $BEFORE -> $AFTER"
+          [ "$BEFORE" != "$AFTER" ] || { echo "VOID: device number did not change"; exit 2; }
+          bash "$GITHUB_WORKSPACE/run_sim.sh" check after-remount
+          hdiutil detach -quiet "$MNT"
+          hdiutil attach -quiet -nobrowse -mountpoint "$MNT" simC.dmg
+          mkdir "$MNT/proj"
+          diskutil info "$MNT" | grep -E "Device Node|Volume UUID"
+          echo "OTHER VOLUME AT SAME PATH: dev:ino $(stat -f '%d:%i' "$MNT/proj")"
+          bash "$GITHUB_WORKSPACE/run_sim.sh" check other-volume-same-path
+          hdiutil detach -quiet "$MNT"; hdiutil detach -quiet "$HOME/decoy"
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Trees and deps
+        run: |
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth "$RUNNER_TEMP/u"
+          git -C "$RUNNER_TEMP/u" fetch -q origin pull/20904/head "$BASE_SHA"
+          git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/base" "$BASE_SHA"
+          git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/head" "$HEAD_SHA"
+          python -m pip install -q -r "$RUNNER_TEMP/head/studio/backend/requirements/studio.txt"
+        env: {HEAD_SHA: "219c82c8b1f1b2a3387c63ccb6775cb602a515f4", BASE_SHA: "a3e70ed720308dd3b33dfe8c07b8fe6d771b98d8"}
+      - name: ext4 loop device remount
+        run: |
+          set -euo pipefail
+          export SIM=$PWD/sim_remount.py BASE_BACKEND=$RUNNER_TEMP/base/studio/backend HEAD_BACKEND=$RUNNER_TEMP/head/studio/backend
+          export SIMHOME=$HOME/sim20788 MNT=$HOME/sim20788mnt
+          mkdir -p "$SIMHOME" "$MNT"
+          cd "$RUNNER_TEMP"
+          for v in A B C; do truncate -s 64M "sim$v.img"; mkfs.ext4 -q "sim$v.img"; done
+          sudo mount -o loop simA.img "$MNT"
+          sudo mkdir "$MNT/proj"; sudo chown "$(id -u):$(id -g)" "$MNT/proj"
+          findmnt -no SOURCE,UUID "$MNT" || true
+          bash "$GITHUB_WORKSPACE/run_sim.sh" record
+          BEFORE=$(stat -c '%d:%i' "$MNT/proj")
+          sudo umount "$MNT"
+          DECOY=$(sudo losetup -f --show simB.img)
+          sudo mount -o loop simA.img "$MNT"
+          AFTER=$(stat -c '%d:%i' "$MNT/proj")
+          findmnt -no SOURCE,UUID "$MNT" || true
+          echo "SAME VOLUME REMOUNTED: dev:ino $BEFORE -> $AFTER"
+          [ "$BEFORE" != "$AFTER" ] || { echo "VOID: device number did not change"; exit 2; }
+          bash "$GITHUB_WORKSPACE/run_sim.sh" check after-remount
+          sudo umount "$MNT"; sudo losetup -d "$DECOY"
+          sudo mount -o loop simC.img "$MNT"
+          sudo mkdir "$MNT/proj"; sudo chown "$(id -u):$(id -g)" "$MNT/proj"
+          findmnt -no SOURCE,UUID "$MNT" || true
+          echo "OTHER VOLUME AT SAME PATH: dev:ino $(stat -c '%d:%i' "$MNT/proj")"
+          bash "$GITHUB_WORKSPACE/run_sim.sh" check other-volume-same-path
+          sudo umount "$MNT"
