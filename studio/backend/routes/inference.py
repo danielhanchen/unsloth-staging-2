@@ -6682,6 +6682,7 @@ async def _select_request_tools(
     ui_events: bool = True,
     engine = None,
     encoder: "Optional[str | Callable[[], str]]" = None,
+    recall_only: bool = False,
 ) -> list[dict]:
     """Empty result skips the loop, so a model-emitted built-in call cannot ride an empty allow-list."""
     from core.inference.tools import (
@@ -6755,8 +6756,11 @@ async def _select_request_tools(
     # mid-chat it changes the tools block near the top of the prompt, so the whole chat is re-read.
     has_archive = _thread_has_conversation_archive(getattr(payload, "thread_id", None))
     tools = [t for t in tools if t["function"]["name"] != "search_conversation"]
-    if (tools_on and (has_archive or _thread_may_archive(payload))) or (
-        has_archive and checkpoint_fitted and _checkpoint_needs_search(payload)
+    if (
+        (tools_on and (has_archive or _thread_may_archive(payload)))
+        or (has_archive and checkpoint_fitted and _checkpoint_needs_search(payload))
+        # A connection with Tools off: the caller checked _connection_recall_opens_loop.
+        or (has_archive and recall_only)
     ):
         tools = tools + [t for t in ALL_TOOLS if t["function"]["name"] == "search_conversation"]
         if not tools_on:
@@ -6893,6 +6897,37 @@ def _checkpoint_recall_may_enable_tools(payload) -> bool:
             getattr(payload, "thread_id", None), getattr(payload, "messages", None)
         )
     )
+
+
+def _recall_calls_are_disabled(payload) -> bool:
+    """_tool_calls_are_disabled without --disable-tools, which keeps recall (conversation_recall_allowed)."""
+    return (
+        getattr(payload, "tool_choice", None) == "none"
+        or getattr(payload, "max_tool_calls_per_message", None) == 0
+    )
+
+
+def _connection_recall_opens_loop(payload, ui_events: bool) -> bool:
+    """Tools off on a connection: an archived thread still offers search_conversation alone, as
+    GGUF's checkpoint recall does. Never past a contract the caller owns (#21920)."""
+    from state.tool_policy import conversation_recall_allowed
+
+    if (
+        not conversation_recall_allowed()
+        or _recall_calls_are_disabled(payload)
+        or getattr(payload, "tools", None)
+        or (getattr(payload, "n", None) or 1) > 1
+        or _response_format_constrains_decoding(payload)
+        or _raw_grammar_fields(payload)
+        or (
+            _has_openai_tool_history(getattr(payload, "messages", None) or [])
+            and not _only_studio_tool_history(payload)
+        )
+    ):
+        return False
+    if not ui_events and _confirm_gate_would_prompt(payload, ("search_conversation",)):
+        return False
+    return _thread_has_conversation_archive(getattr(payload, "thread_id", None))
 
 
 def _apply_compaction_nudge(
@@ -32539,6 +32574,21 @@ async def _proxy_to_external_provider(
     codex_studio_tool_loop = studio_tool_loop and provider_type == "openai_codex"
     # The loop relays the same control frames the local routes gate (see UI_STREAM_EVENTS_HEADER).
     _ui_events = _ui_stream_events_enabled(request)
+    _recall_only_loop = (
+        not studio_tool_loop
+        and provider_type != "openai_codex"
+        and provider_model_runs_local_tools(provider_type, payload.external_model or payload.model)
+        and (managed is None or managed.supports_tools)
+        and payload.stream is True
+        # Kimi's hosted search sends only $web_search, so recall stays inline there.
+        and not (provider_type == "kimi" and "web_search" in (payload.enabled_tools or ()))
+        and await asyncio.to_thread(_connection_recall_opens_loop, payload, _ui_events)
+    )
+    _calls_disabled = (
+        _recall_calls_are_disabled(payload)
+        if _recall_only_loop
+        else _tool_calls_are_disabled(payload)
+    )
     _mcp_image = await _request_mcp_image(payload, _ui_events)
     if not studio_tool_loop:
         _refuse_unused_mcp_image(_mcp_image)
@@ -33143,6 +33193,15 @@ async def _proxy_to_external_provider(
             mcp_allowed = bool(payload.mcp_enabled),
             ui_events = _ui_events,
         )
+    elif _recall_only_loop:
+        external_studio_tools = await _select_request_tools(
+            payload,
+            supports_vision = _takes_tool_images,
+            tools_on = False,
+            mcp_allowed = False,
+            ui_events = _ui_events,
+            recall_only = True,
+        )
     run_studio_tool_loop = bool(external_studio_tools)
     _external_fit_tools = external_studio_tools if run_studio_tool_loop else payload.tools
     _refuse_unused_mcp_image(_mcp_image, _catalog_names(external_studio_tools))
@@ -33167,7 +33226,7 @@ async def _proxy_to_external_provider(
         # search_conversation, without this the model is never told
         # that turns it cannot see exist, so it answers that it has no record of them. Not when
         # no call can happen: the loop withdraws the catalogue and inline recall still runs.
-        if not _tool_calls_are_disabled(payload):
+        if not _calls_disabled:
             _external_nudge = _apply_compaction_nudge(
                 _external_nudge, external_studio_tools, payload = payload
             )
@@ -33360,11 +33419,9 @@ async def _proxy_to_external_provider(
                 fit_payload,
                 tools = tools,
                 branch = _request_branch,
-                tool_loop = run_studio_tool_loop and not _tool_calls_are_disabled(payload),
+                tool_loop = run_studio_tool_loop and not _calls_disabled,
                 # The NPU has no compaction of its own, so /compact resets here as on GGUF.
-                can_reset = (
-                    not _rolling_only and not _tool_calls_are_disabled(payload) and _model_can_reset
-                ),
+                can_reset = (not _rolling_only and not _calls_disabled and _model_can_reset),
                 first_pass = first_pass,
                 replays_manual = not _rolling_only,
             )
@@ -33466,7 +33523,7 @@ async def _proxy_to_external_provider(
                 model = model,
                 tools = tools,
                 branch = _request_branch,
-                tool_loop = run_studio_tool_loop and not _tool_calls_are_disabled(payload),
+                tool_loop = run_studio_tool_loop and not _calls_disabled,
             )
             if plan.record is not None:
                 _written_summaries.append(plan.record)
@@ -33527,7 +33584,7 @@ async def _proxy_to_external_provider(
             tools = _external_fit_tools,
             # Tools switched off this turn: /compact still resets, recalled inline, as on GGUF.
             can_reset = (bool(managed.supports_tools) if managed is not None else _model_can_reset)
-            and not _tool_calls_are_disabled(payload)
+            and not _calls_disabled
             and not _rolling_only,
             replays_manual = not _rolling_only,
         )
@@ -33609,7 +33666,12 @@ async def _proxy_to_external_provider(
                 and _is_openai_family_cloud(base_url)
                 else provider_type
             )
-            loop_hosted_tools = hosted_only_tools(hosted_provider_type, payload.enabled_tools)
+            # Recall alone runs no local stand-in, so every hosted selection still goes to the provider.
+            loop_hosted_tools = (
+                payload.enabled_tools
+                if _recall_only_loop
+                else hosted_only_tools(hosted_provider_type, payload.enabled_tools)
+            )
 
             def _end_provider_turn() -> None:
                 managed_finish.end_turn()
