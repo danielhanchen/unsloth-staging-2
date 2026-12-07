@@ -32765,6 +32765,9 @@ async def _proxy_to_external_provider(
                 refresh_access = _refresh_codex_access,
             )
 
+            # Unsaved chats keep no stored summary: later tool rounds reuse these.
+            codex_summaries: list[dict] = []
+
             async def _fit_codex(
                 messages,
                 tools,
@@ -32781,7 +32784,6 @@ async def _proxy_to_external_provider(
                             "context_window": min(context_window or refused_tokens, refused_tokens)
                         }
                     )
-                    messages = copy.deepcopy(messages)
                 plan = await asyncio.to_thread(
                     _plan_external_compaction,
                     messages,
@@ -32789,6 +32791,7 @@ async def _proxy_to_external_provider(
                     tools = tools,
                     branch = chat_messages,
                     force = force,
+                    written = tuple(codex_summaries),
                 )
                 if plan.to_summarise:
                     yield cloud_compaction.COMPACTING_SSE_LINE
@@ -32801,6 +32804,8 @@ async def _proxy_to_external_provider(
                     branch = chat_messages,
                     tool_loop = policy is not None,
                 )
+                if plan.record is not None:
+                    codex_summaries.append(plan.record)
                 if force == "overflow" and count(fitted) >= refused_tokens:
                     yield None, None, None
                     return
