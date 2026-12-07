@@ -14,7 +14,7 @@ jobs:
           git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/base" "$BASE_SHA"
           git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/head" "$HEAD_SHA"
           python -m pip install -q -r "$RUNNER_TEMP/head/studio/backend/requirements/studio.txt"
-        env: {HEAD_SHA: "219c82c8b1f1b2a3387c63ccb6775cb602a515f4", BASE_SHA: "a3e70ed720308dd3b33dfe8c07b8fe6d771b98d8"}
+        env: {HEAD_SHA: "435683f52733d73ae49c20d3ad1987793f89c9b9", BASE_SHA: "a3e70ed720308dd3b33dfe8c07b8fe6d771b98d8"}
       - name: APFS disk image remount
         run: |
           set -euo pipefail
@@ -42,7 +42,7 @@ jobs:
           diskutil info "$MNT" | grep -E "Device Node|Volume UUID"
           echo "OTHER VOLUME AT SAME PATH: dev:ino $(stat -f '%d:%i' "$MNT/proj")"
           bash "$GITHUB_WORKSPACE/run_sim.sh" check other-volume-same-path
-          hdiutil detach -quiet "$MNT"; hdiutil detach -quiet "$HOME/decoy"
+          hdiutil detach -force -quiet "$MNT" || true; hdiutil detach -force -quiet "$HOME/decoy" || true
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -56,7 +56,7 @@ jobs:
           git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/base" "$BASE_SHA"
           git -C "$RUNNER_TEMP/u" worktree add -q "$RUNNER_TEMP/head" "$HEAD_SHA"
           python -m pip install -q -r "$RUNNER_TEMP/head/studio/backend/requirements/studio.txt"
-        env: {HEAD_SHA: "219c82c8b1f1b2a3387c63ccb6775cb602a515f4", BASE_SHA: "a3e70ed720308dd3b33dfe8c07b8fe6d771b98d8"}
+        env: {HEAD_SHA: "435683f52733d73ae49c20d3ad1987793f89c9b9", BASE_SHA: "a3e70ed720308dd3b33dfe8c07b8fe6d771b98d8"}
       - name: ext4 loop device remount
         run: |
           set -euo pipefail
