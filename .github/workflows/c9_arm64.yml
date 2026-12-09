@@ -1,0 +1,43 @@
+name: "C9 Studio CPU on Linux ARM64"
+on:
+  push:
+    branches: [c9-arm64-cpu]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 170
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Host
+        run: |
+          set +e
+          uname -m; lscpu; free -g; nproc; df -h / /mnt; cat /sys/fs/cgroup/cpu.max
+      - name: Bench
+        timeout-minutes: 160
+        run: |
+          set +e
+          W=/mnt/c9; sudo mkdir -p $W && sudo chown $USER $W
+          mkdir -p $W/out_art "$W/job" && cp c9/* "$W/job/" && ln -s $W/out_art "$W/job/art"
+          cd "$W/job"
+          export HF_HOME=$W/hf HF_HUB_DISABLE_TELEMETRY=1 UV_CACHE_DIR=$W/uvcache TMPDIR=$W/tmp
+          mkdir -p $TMPDIR
+          python3 -m venv $W/drv
+          $W/drv/bin/pip install -q uv huggingface_hub hf_xet aiohttp pillow
+          export PATH="$W/drv/bin:$PATH"
+          $W/drv/bin/python -u job.py > $W/out_art/driver.log 2>&1
+          echo "job.py rc=$?"
+          tail -60 $W/out_art/driver.log
+          (lscpu; free -g) > $W/out_art/sys_host.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: c9-arm64
+          path: /mnt/c9/out_art
+          retention-days: 7
+          if-no-files-found: warn
