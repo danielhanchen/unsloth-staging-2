@@ -17,12 +17,12 @@ jobs:
       - name: Host
         run: |
           set +e
-          uname -m; lscpu; free -g; nproc; df -h / /mnt; cat /sys/fs/cgroup/cpu.max
+          uname -m; lscpu; free -g; nproc; df -h / /mnt; cat /sys/fs/cgroup/cpu.max; true
       - name: Bench
         timeout-minutes: 160
         run: |
           set +e
-          W=/mnt/c9; sudo mkdir -p $W && sudo chown $USER $W
+          W=$RUNNER_TEMP/c9; mkdir -p $W
           mkdir -p $W/out_art "$W/job" && cp c9/* "$W/job/" && ln -s $W/out_art "$W/job/art"
           cd "$W/job"
           export HF_HOME=$W/hf HF_HUB_DISABLE_TELEMETRY=1 UV_CACHE_DIR=$W/uvcache TMPDIR=$W/tmp
@@ -38,6 +38,6 @@ jobs:
         if: always()
         with:
           name: c9-arm64
-          path: /mnt/c9/out_art
+          path: ${{ runner.temp }}/c9/out_art
           retention-days: 7
           if-no-files-found: warn
