@@ -96,6 +96,10 @@ import {
 } from "@/features/hub";
 import type { HfTaskFilter } from "@/features/hub/hooks/use-hub-model-search";
 import { INVENTORY_FRESHNESS_WINDOW_MS } from "@/features/hub/inventory";
+import {
+  isGgufFilename,
+  isStrataFilename,
+} from "@/features/hub/lib/model-identifiers";
 import { pickNativeModelFolder } from "@/features/native-intents";
 import {
   type NpuCatalog,
@@ -3458,7 +3462,8 @@ function GgufVariantExpander({
 
 
 function hasGgufSuffix(id: string): boolean {
-  return /-GGUF(?:$|-)/i.test(id);
+  // -Strata only at the end: "Qwen3.5-0.8B-Strata-distilled" is a safetensors repo.
+  return /-GGUF(?:$|-)/i.test(id) || /-Strata$/i.test(id) || /\.strata$/i.test(id);
 }
 
 function isGgufRepo(id: string, hintedIsGguf?: boolean): boolean {
@@ -3738,13 +3743,17 @@ function sortLocalModels(
   });
 }
 
+function isLoadableWeightFile(path: string): boolean {
+  return isGgufFilename(path) || isStrataFilename(path);
+}
+
 function localModelIsGguf(m: LocalModelInfo): boolean {
   if (m.source === "hf_cache") return m.model_format === "gguf";
   return (
     m.model_format === "gguf" ||
     isGgufRepo(m.id) ||
     isGgufRepo(m.display_name) ||
-    m.path.toLowerCase().endsWith(".gguf")
+    isLoadableWeightFile(m.path)
   );
 }
 
@@ -8597,7 +8606,7 @@ export function HubModelPicker({
                           m,
                           "custom-folder",
                           // An Ollama GGUF manifest names one blob, so it loads directly.
-                          m.path.toLowerCase().endsWith(".gguf") ||
+                          isLoadableWeightFile(m.path) ||
                             (m.source === "ollama" &&
                               m.model_format !== "safetensors"),
                         ),
@@ -8626,7 +8635,7 @@ export function HubModelPicker({
                         renderLocalDeviceRow(
                           m,
                           "lm-studio",
-                          m.path.toLowerCase().endsWith(".gguf"),
+                          isLoadableWeightFile(m.path),
                         ),
                       )}
                   </>
@@ -8647,7 +8656,7 @@ export function HubModelPicker({
                         renderLocalDeviceRow(
                           m,
                           "local-dir",
-                          m.path.toLowerCase().endsWith(".gguf"),
+                          isLoadableWeightFile(m.path),
                         ),
                       )}
                   </>

@@ -102,6 +102,42 @@ def is_mtp_drafter_path(path: str) -> bool:
     return _gguf_names.is_mtp_drafter_path(path)
 
 
+def is_ple_table_filename(path: str) -> bool:
+    return _gguf_names.is_ple_table_filename(path)
+
+
+def is_strata_filename(path: str) -> bool:
+    return _gguf_names.is_strata_filename(path)
+
+
+def is_strata_companion_filename(path: str) -> bool:
+    return _gguf_names.is_strata_companion_filename(path)
+
+
+def is_strata_vision_filename(path: str) -> bool:
+    return _gguf_names.is_strata_vision_filename(path)
+
+
+def is_strata_mtp_filename(path: str) -> bool:
+    return _gguf_names.is_strata_mtp_filename(path)
+
+
+def is_strata_engram_filename(path: str) -> bool:
+    return _gguf_names.is_strata_engram_filename(path)
+
+
+def is_main_strata_filename(path: str) -> bool:
+    return _gguf_names.is_main_strata_filename(path)
+
+
+def is_strata_loop_filename(path: str) -> bool:
+    return _gguf_names.is_strata_loop_filename(path)
+
+
+def extract_strata_variant_label(path: str) -> str:
+    return _gguf_names.extract_strata_variant_label(path)
+
+
 def is_reclaimable_drafter_path(path: str) -> bool:
     """Drafters a repo's last-variant delete may reclaim: MTP, fetched with every variant, and DSpark, fetched on opt-in. Both are useless once no main GGUF is left, and companion filtering hides them from the variant menu, so leaving one behind is an invisible allocation (DSpark is ~11 GB). DFlash is excluded even though Auto now launches it: the name doubles as a family a user picks for real weights, whole repos publish nothing but root-level ``dflash-*.gguf`` (Lucebox/Qwen3.6-27B-DFlash-GGUF), and the two outcomes are not symmetric, since reclaiming wrongly destroys weights a user chose while not reclaiming leaves ~1.5 GiB, an order of magnitude under the DSpark case this rule was written for. Locked by test_deleting_the_last_variant_keeps_a_dflash_weight."""
     p = path.replace("\\", "/").lower()
@@ -233,6 +269,20 @@ def iter_gguf_files(directory: Path, recursive: bool = False):
                 yield file
         except OSError:
             continue
+
+
+def iter_strata_files(directory: Path):
+    if not directory.is_dir():
+        return
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(directory, onerror = lambda _e: None):
+        for name in filenames:
+            path = Path(dirpath) / name
+            if is_strata_filename(name) and not is_appledouble_metadata(path):
+                yield path
+        seen += len(dirnames) + len(filenames)
+        if seen > _MAX_LOCAL_SCAN_ENTRIES:
+            return
 
 
 def pick_best_gguf(filenames: list[str]) -> Optional[str]:
@@ -462,10 +512,14 @@ def _unknown_gguf_variant_key(filename: str) -> str:
 
 def gguf_variant_family(filename: str) -> str:
     """The shard family *filename* belongs to: its directory plus its shard-stripped name. The unit a row and a download plan describe. Every shard of one split GGUF shares a family, which is why summing sizes within a family is right; two files that do NOT share one are two different checkpoints, so summing across them is not."""
+    if is_strata_filename(filename):
+        return filename.replace("\\", "/")[: -len(".strata")]
     return _unknown_gguf_variant_key(filename)
 
 
 def gguf_shard_set(filename: str) -> tuple[str, int]:
+    if is_strata_filename(filename):
+        return gguf_variant_family(filename), 0
     # A quant shipped both whole and split is two copies of one checkpoint, not one set of shards.
     split = _GGUF_SPLIT_SUFFIX_RE.search(filename.rsplit("/", 1)[-1])
     return gguf_variant_family(filename), int(split.group(1)) if split else 0
@@ -932,6 +986,11 @@ def _is_quant_directory(segment: str) -> bool:
 def gguf_variant_key(filename: str) -> str:
     """The persisted identity of a selectable GGUF variant. The bare quant token when that token names the file within its path, the shape almost every repo uses, so this is byte-identical to the historical key there and every stored pin, manifest and marker keeps resolving. When the token does NOT single the file out, because a sibling directory holds another checkpoint at the same quant (``distilled/`` and ``distilled-1.1/`` beside the repo root), the key is the file's :func:`gguf_variant_family` instead, which is unique within the repo and which the loader already accepts as a spelling (``model_config._find_local_gguf_by_variant`` matches its shard-stripped relative path, as does ``llama_cpp._gguf_files_for_variant``). A pure function of the path, deliberately: the remote listing sees a whole repo while a cache scan sees whatever was downloaded, and a key that depended on the set would disagree between them and strand a finished download as incomplete."""
     path = filename.replace("\\", "/")
+    if is_strata_filename(path):
+        parents = path.rpartition("/")[0]
+        if any(segment and not _is_quant_directory(segment) for segment in parents.split("/")):
+            return gguf_variant_family(path)
+        return extract_strata_variant_label(path)
     quant = quant_token_with_bpw(path)
     if quant is None:
         return _unknown_gguf_variant_key(path)
@@ -977,7 +1036,10 @@ def _apply_gguf_display_labels(
     """Fill ``display_label`` where the key alone does not say which checkpoint a row is."""
     root_label = gguf_root_label(*repo_ids) if repo_ids else None
     unknown_variants = [
-        variant for variant in variants if extract_quant_token(variant.filename) is None
+        variant
+        for variant in variants
+        if extract_quant_token(variant.filename) is None
+        and not is_strata_filename(variant.filename)
     ]
     ambiguous = len(unknown_variants) > 1
     unknown_tails = _distinct_name_tails(unknown_variants) if ambiguous and name_tails else {}
@@ -997,6 +1059,10 @@ def _apply_gguf_display_labels(
         scope = _variant_scope_label(variant.filename).lower()
         scopes[scope] = scopes.get(scope, 0) + 1
     for variant in variants:
+        if is_strata_filename(variant.filename):
+            label = extract_strata_variant_label(variant.filename)
+            variant.display_label = None if label.lower() == variant.quant.lower() else label
+            continue
         token = extract_quant_token(variant.filename)
         h3_name = Path(variant.filename).name.lower()
         h3_partition = next(
@@ -1495,11 +1561,25 @@ def list_gguf_variants(
     # Sidecars in the listing would otherwise be advertised as the variant, at their own size.
     for sibling in drop_shadowed_appledouble_siblings(list(info.siblings)):
         filename = getattr(sibling, "rfilename", None)
-        if not isinstance(filename, str) or not is_gguf_filename(filename):
+        if not isinstance(filename, str):
+            continue
+        if is_strata_filename(filename):
+            if is_strata_vision_filename(filename):
+                has_vision = True
+                continue
+            if is_strata_companion_filename(filename):
+                continue
+            main_files.append((filename, int(getattr(sibling, "size", 0) or 0)))
+            continue
+        if not is_gguf_filename(filename):
             continue
         if not _is_selectable_repo_gguf(repo_id, filename):
             continue
-        if is_mtp_drafter_path(filename) or is_imatrix_filename(filename):
+        if (
+            is_mtp_drafter_path(filename)
+            or is_imatrix_filename(filename)
+            or is_ple_table_filename(filename)
+        ):
             continue
         if is_mmproj_filename(filename):
             has_vision = True
@@ -1524,7 +1604,7 @@ def list_gguf_variants(
 def _resolve_gguf_dir(path: Path) -> Optional[Path]:
     if path.is_dir():
         return path
-    if path.is_file() and path.suffix.lower() == ".gguf":
+    if path.is_file() and (path.suffix.lower() == ".gguf" or is_strata_filename(path.name)):
         parent = path.parent
         if (
             (parent / "config.json").exists()
@@ -1578,7 +1658,7 @@ def list_local_gguf_variants(
             continue
         if h3_bundle_repo and not _is_selectable_repo_gguf(h3_bundle_repo, file.name):
             continue
-        if is_imatrix_filename(file.name):
+        if is_imatrix_filename(file.name) or is_ple_table_filename(file.name):
             continue
         if is_mmproj_filename(file.name):
             # inspect complete local projectors only because opening a Windows cloud placeholder recalls it
@@ -1603,6 +1683,27 @@ def list_local_gguf_variants(
 
         if is_big_endian_gguf_path(rel, _loader_quant(rel)):
             continue
+        main_files.append((rel, size))
+
+    for file in sorted(iter_strata_files(root)):
+        if require_existing_files and not _is_existing_file(file):
+            continue
+        if is_strata_vision_filename(file.name):
+            try:
+                info = file.stat()
+                has_vision = has_vision or (
+                    info.st_size > 0 and file_contents_available_locally(file, info)
+                )
+            except OSError:
+                pass
+            continue
+        if is_strata_companion_filename(file.name):
+            continue
+        try:
+            size = file.stat().st_size
+        except OSError:
+            size = 0
+        rel = file.relative_to(root).as_posix()
         main_files.append((rel, size))
 
     # custom folders split shared-quant builds; HF caches keep remote keys, and the first keeps the bare key

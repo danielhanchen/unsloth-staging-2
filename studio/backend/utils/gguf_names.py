@@ -97,3 +97,83 @@ def is_mtp_drafter_path(path: str) -> bool:
         return True
     p = path.replace("\\", "/").lower()
     return p.endswith(".gguf") and DSPARK_BEFORE_QUANT_RE.search(p.rsplit("/", 1)[-1]) is not None
+
+
+# Mirrors Strata's PLE_TABLE pattern; a looser "-PLE-" match would hide real GGUFs.
+PLE_TABLE_GGUF_RE = re.compile(r"qwen4-35b-a3b-ple-[a-z0-9_.-]*\.gguf", re.IGNORECASE)
+
+
+def is_ple_table_filename(path: str) -> bool:
+    return PLE_TABLE_GGUF_RE.fullmatch(path.replace("\\", "/").rsplit("/", 1)[-1]) is not None
+
+
+_STRATA_COMPANION_TOKEN_RE = re.compile(r"(?:^|[-_])(mtp|vision|engram)(?:[-_]|$)", re.IGNORECASE)
+_STRATA_LOOP_RE = re.compile(r"(?:^|[-_])loop\.safetensors$", re.IGNORECASE)
+_STRATA_SQ_RE = re.compile(r"(?:^|[-_])(SQ(?:v[0-9]+)?-[0-9]+(?:[A-Za-z0-9._-]*)?)$", re.IGNORECASE)
+_STRATA_PACK_RE = re.compile(
+    r"(?:^|[-_])(compact|balanced|ultra|fast|quality|mini|small|medium|large|max|lite|pro|full)$",
+    re.IGNORECASE,
+)
+
+
+# Not .strata.part-*: Strata's --model-path (plan_import) rejects split packs.
+def is_strata_filename(path: str) -> bool:
+    return path.lower().endswith(".strata")
+
+
+def _strata_stem(path: str) -> str:
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    if name.lower().endswith(".strata"):
+        return name[: -len(".strata")]
+    return name
+
+
+def _strata_companion_kind(path: str) -> Optional[str]:
+    if not is_strata_filename(path):
+        return None
+    match = _STRATA_COMPANION_TOKEN_RE.search(_strata_stem(path))
+    return match.group(1).lower() if match else None
+
+
+def is_strata_companion_filename(path: str) -> bool:
+    return _strata_companion_kind(path) is not None
+
+
+def is_strata_vision_filename(path: str) -> bool:
+    return _strata_companion_kind(path) == "vision"
+
+
+def is_strata_mtp_filename(path: str) -> bool:
+    return _strata_companion_kind(path) == "mtp"
+
+
+def is_strata_engram_filename(path: str) -> bool:
+    return _strata_companion_kind(path) == "engram"
+
+
+def is_main_strata_filename(path: str) -> bool:
+    return is_strata_filename(path) and not is_strata_companion_filename(path)
+
+
+def is_strata_loop_filename(path: str) -> bool:
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return _STRATA_LOOP_RE.search(name) is not None
+
+
+def is_strata_pack_label(label: str) -> bool:
+    label = (label or "").strip()
+    return bool(label) and bool(_STRATA_SQ_RE.search(label) or _STRATA_PACK_RE.search(label))
+
+
+def extract_strata_variant_label(path: str) -> str:
+    stem = _strata_stem(path)
+    sq = _STRATA_SQ_RE.search(stem)
+    if sq:
+        return sq.group(1)
+    pack = _STRATA_PACK_RE.search(stem)
+    if pack:
+        return pack.group(1)
+    quant = GGUF_QUANT_RE.search(stem)
+    if quant:
+        return quant.group(0)
+    return stem

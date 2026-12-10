@@ -570,7 +570,7 @@ def test_each_engine_is_recognised_from_its_own_health_reply(health, expected):
 def test_every_registered_engine_meets_the_contract():
     for name, engine in engine_specs.SERVER_ENGINES.items():
         assert engine.id == name and engine.name and engine.version
-        assert set(engine.formats) <= {"gguf", "exl3", "safetensors"} and engine.formats
+        assert set(engine.formats) <= {"gguf", "strata", "exl3", "safetensors"} and engine.formats
         assert engine.digest() == type(engine)().digest()
         assert name in engine_install.ENGINE_NAMES
         status = engine_install.status(name)

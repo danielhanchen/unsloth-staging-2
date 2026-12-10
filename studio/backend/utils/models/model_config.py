@@ -74,7 +74,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, Iterable, List, Tuple
 import hashlib
 import json
 import threading
@@ -2073,6 +2073,30 @@ def _is_mtp_drafter(path: str) -> bool:
     return _gguf_names.is_mtp_drafter_path(path)
 
 
+def _is_ple_table_filename(path: str) -> bool:
+    return _gguf_names.is_ple_table_filename(path)
+
+
+def _is_strata_filename(path: str) -> bool:
+    return _gguf_names.is_strata_filename(path)
+
+
+def _is_strata_companion_filename(path: str) -> bool:
+    return _gguf_names.is_strata_companion_filename(path)
+
+
+def _is_strata_vision_filename(path: str) -> bool:
+    return _gguf_names.is_strata_vision_filename(path)
+
+
+def _is_main_strata_filename(path: str) -> bool:
+    return _gguf_names.is_main_strata_filename(path)
+
+
+def _extract_strata_variant_label(path: str) -> str:
+    return _gguf_names.extract_strata_variant_label(path)
+
+
 # Family tokens for #5347's filename fallback. Lowercase; order irrelevant.
 _MODEL_FAMILY_TOKENS: tuple[str, ...] = (
     "qwen",
@@ -2234,6 +2258,16 @@ def _iter_gguf_files(directory: Path, recursive: bool = False):
     iterator = directory.rglob("*") if recursive else directory.iterdir()
     for f in iterator:
         if f.is_file() and _is_gguf_filename(f.name) and not is_appledouble_metadata(f):
+            yield f
+
+
+def _iter_strata_files(directory: Path, recursive: bool = False):
+    if not directory.is_dir():
+        return
+
+    iterator = directory.rglob("*") if recursive else directory.iterdir()
+    for f in iterator:
+        if f.is_file() and _is_strata_filename(f.name) and not is_appledouble_metadata(f):
             yield f
 
 
@@ -2836,6 +2870,7 @@ def detect_gguf_model(path: str, model_root: Optional[str] = None) -> Optional[s
             _is_mmproj(p.name)
             or _is_local_mtp_drafter(p, root, rel)
             or _is_imatrix_path(p.name)
+            or _is_ple_table_filename(p.name)
             or _is_big_endian_gguf_path(rel, quant)
             # Identified positively so an unreadable file still reaches the lock window below.
             or is_appledouble_metadata(p)
@@ -2848,6 +2883,16 @@ def detect_gguf_model(path: str, model_root: Optional[str] = None) -> Optional[s
             is_dir = False  # stat() unavailable in the lock window
         if not is_dir:
             return str(_local_gguf_load_path(p))
+    if _is_strata_filename(p.name):
+        if not _is_main_strata_filename(p.name) or is_appledouble_metadata(p):
+            return None
+        try:
+            is_dir = p.is_dir()
+        except OSError:
+            is_dir = False
+        if not is_dir and _strata_local_pack_ready(p):
+            return str(p)
+
     # A dir named *.gguf falls through to the dir scan, which skips mmproj and MTP drafter .gguf files.
     if p.is_dir():
         gguf_files = []
@@ -2858,6 +2903,7 @@ def detect_gguf_model(path: str, model_root: Optional[str] = None) -> Optional[s
                 _is_mmproj(f.name)
                 or _is_local_mtp_drafter(f, root, context_rel)
                 or _is_imatrix_path(f.name)
+                or _is_ple_table_filename(f.name)
                 or _is_big_endian_gguf_path(context_rel, quant)
             ):
                 continue
@@ -2887,6 +2933,14 @@ def detect_gguf_model(path: str, model_root: Optional[str] = None) -> Optional[s
             gguf_files = whole
         if gguf_files:
             return str(_local_gguf_load_path(gguf_files[0]))
+        strata_files = [
+            f
+            for f in _iter_strata_files(p)
+            if _is_main_strata_filename(f.name) and _strata_local_pack_ready(f)
+        ]
+        if strata_files:
+            strata_files.sort(key = lambda f: (-f.stat().st_size, f.name))
+            return str(strata_files[0])
 
     return None
 
@@ -3002,6 +3056,8 @@ def _gguf_variant_family(filename: str) -> str:
 
 # MIRROR of ``hub.utils.gguf.gguf_shard_set``.
 def _gguf_shard_set(filename: str) -> tuple[str, int]:
+    if _is_strata_filename(filename):
+        return filename.replace("\\", "/")[: -len(".strata")], 0
     split = _GGUF_SPLIT_SUFFIX_RE.search(filename.rsplit("/", 1)[-1])
     return _gguf_variant_family(filename), int(split.group(1)) if split else 0
 
@@ -3034,6 +3090,11 @@ def _quant_token_with_bpw(filename: str) -> Optional[str]:
 def _gguf_variant_key(filename: str) -> str:
     """Mirrors hub.utils.gguf.gguf_variant_key; must agree with it, as test_gguf_variant_rows.py checks."""
     path = filename.replace("\\", "/")
+    if _is_strata_filename(path):
+        for segment in path.rpartition("/")[0].split("/"):
+            if segment and _select_known_quant_match(segment) is None:
+                return path[: -len(".strata")]
+        return _extract_strata_variant_label(path)
     # The bpw modifier stays on, so two builds of one base quant keep two identities.
     quant = _quant_token_with_bpw(path)
     if quant is None:
@@ -3283,9 +3344,17 @@ def list_gguf_variants(
     # Sidecars in the listing would otherwise be advertised as the variant, at their own size.
     for sibling in drop_shadowed_appledouble_siblings(list(info.siblings)):
         fname = sibling.rfilename
+        size = sibling.size or 0
+        if _is_strata_filename(fname):
+            if _is_strata_vision_filename(fname):
+                has_vision = True
+                continue
+            if _is_strata_companion_filename(fname):
+                continue
+            main_files.append((fname, _gguf_variant_key(fname), size))
+            continue
         if not fname.lower().endswith(".gguf"):
             continue
-        size = sibling.size or 0
 
         # mmproj files are vision projections, not main model files
         if "mmproj" in fname.lower():
@@ -3294,8 +3363,7 @@ def list_gguf_variants(
         # MTP drafters are speculative-decoding companions, not quants.
         if _is_mtp_drafter(fname):
             continue
-        # An imatrix is calibration data, not a quant.
-        if _is_imatrix_path(fname):
+        if _is_imatrix_path(fname) or _is_ple_table_filename(fname):
             continue
 
         label = _extract_quant_label(fname)
@@ -3337,7 +3405,7 @@ def _resolve_gguf_dir(p: Path) -> Optional[Path]:
     """resolve a GGUF directory; reject loose files without metadata to avoid mixing models."""
     if p.is_dir():
         return p
-    if p.is_file() and p.suffix.lower() == ".gguf":
+    if p.is_file() and (p.suffix.lower() == ".gguf" or _is_strata_filename(p.name)):
         parent = p.parent
         if (
             (parent / "config.json").exists()
@@ -3366,7 +3434,7 @@ def list_local_gguf_variants(
 
     # Keep the relative subpath so _find_local_gguf_by_variant can locate the file again.
     for f in sorted(_iter_gguf_files(p, recursive = True)):
-        if _is_imatrix_path(f.name):
+        if _is_imatrix_path(f.name) or _is_ple_table_filename(f.name):
             continue
         if _is_mmproj(f.name):
             has_vision = True
@@ -3383,6 +3451,19 @@ def list_local_gguf_variants(
         if _is_big_endian_gguf_path(rel, label):
             continue
         main_files.append((rel, _qualified_variant_name(rel, label), size))
+
+    for f in sorted(_iter_strata_files(p, recursive = True)):
+        if _is_strata_vision_filename(f.name):
+            has_vision = True
+            continue
+        if _is_strata_companion_filename(f.name):
+            continue
+        try:
+            size = f.stat().st_size
+        except OSError:
+            size = 0
+        rel = f.relative_to(p).as_posix()
+        main_files.append((rel, _gguf_variant_key(rel), size))
 
     variants = [
         GgufVariantInfo(
@@ -3409,6 +3490,14 @@ def _direct_gguf_for_variant(
 ) -> Optional[str]:
     """resolve a ``.gguf`` by case-insensitive filename or quant labels to match load gating."""
     f = Path(path).expanduser()
+    if _is_strata_filename(f.name) and f.is_file():
+        if not _is_main_strata_filename(f.name) or not _strata_local_pack_ready(f):
+            return None
+        label = _extract_strata_variant_label(f.name)
+        stem = f.name[: -len(".strata")]
+        if not _variant_matches(variant, f.name, label, stem, _gguf_variant_key(f.name)):
+            return None
+        return detect_gguf_model(str(f), model_root)
     if f.suffix.lower() != ".gguf" or not f.is_file():
         return None
     context = f"{f.parent.name}/{f.name}"
@@ -3456,7 +3545,12 @@ def _find_local_gguf_by_variant(
     owned = []
     for f in _iter_gguf_files(p, recursive = True):
         rel = f.relative_to(p).as_posix()
-        if _is_mmproj(f.name) or _is_local_mtp_drafter(f, root, rel) or _is_imatrix_path(f.name):
+        if (
+            _is_mmproj(f.name)
+            or _is_local_mtp_drafter(f, root, rel)
+            or _is_imatrix_path(f.name)
+            or _is_ple_table_filename(f.name)
+        ):
             continue
         quant = _extract_quant_label(rel)
         fallback_variant = re.sub(r"-\d{3,}-of-\d{3,}$", "", rel.rsplit(".", 1)[0])
@@ -3481,6 +3575,24 @@ def _find_local_gguf_by_variant(
             path_exact.append(f)
         elif _variant_matches(path_selector, rel, _gguf_variant_key(rel)):
             owned.append(f)
+    for f in _iter_strata_files(p, recursive = True):
+        rel = f.relative_to(p).as_posix()
+        if not _is_main_strata_filename(rel) or not _strata_local_pack_ready(f):
+            continue
+        label = _extract_strata_variant_label(rel)
+        vkey = _gguf_variant_key(rel)
+        labels = (rel, f.name, label, rel[: -len(".strata")], vkey)
+        if not any(_variant_matches(selector, *labels) for selector in selectors):
+            continue
+        matches.append(f)
+        if literal_selector == rel:
+            literal_exact.append(f)
+        elif _variant_matches(literal_selector, rel):
+            literal_casefold.append(f)
+        elif path_selector == rel:
+            path_exact.append(f)
+        elif _variant_matches(path_selector, rel, vkey):
+            owned.append(f)
     matches.sort()
     literal_exact.sort()
     literal_casefold.sort()
@@ -3499,10 +3611,170 @@ def _find_local_gguf_by_variant(
     return None
 
 
+def _strata_pack_preference(name: str) -> tuple[int, str]:
+    lower = name.lower()
+    rank = next((i for i, pack in enumerate(("balanced", "compact", "ultra")) if pack in lower), 3)
+    return rank, name
+
+
+def _pick_best_strata(files: Iterable[str]) -> Optional[str]:
+    return min(
+        (f for f in files if _is_main_strata_filename(f)), key = _strata_pack_preference, default = None
+    )
+
+
+def _strata_files_for_variant(files: Iterable[str], variant: str) -> list[str]:
+    from hub.utils.gguf import drop_shadowed_appledouble_names
+
+    main_files = [
+        f for f in drop_shadowed_appledouble_names(list(files)) if _is_main_strata_filename(f)
+    ]
+    wanted = (variant or "").strip()
+    if not wanted:
+        return sorted(main_files)
+    matched = []
+    for rel in main_files:
+        name = rel.rsplit("/", 1)[-1]
+        label = _extract_strata_variant_label(rel)
+        stem = rel[: -len(".strata")]
+        vkey = _gguf_variant_key(rel)
+        if _variant_matches(wanted, rel, name, label, stem, vkey):
+            matched.append(rel)
+    return sorted(matched)
+
+
+def _is_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _strata_local_pack_ready(path: Path) -> bool:
+    """A Qwen4 pack launches only with its PLE table beside it (Strata's qwen4_family.PLE_FILES)."""
+    if not _is_nonempty_file(path):
+        return False
+    if "qwen4" not in path.name.lower():
+        return True
+    try:
+        return any(
+            _is_ple_table_filename(entry.name) and _is_nonempty_file(entry)
+            for entry in path.parent.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _refuse_incomplete_strata_pack(path: str) -> None:
+    """A pack the readiness check rejected must not fall through to the Transformers path."""
+    p = Path(path)
+    try:
+        packs = [p] if p.is_file() else list(_iter_strata_files(p)) if p.is_dir() else []
+    except OSError:
+        return
+    for pack in packs:
+        if _is_main_strata_filename(pack.name) and not _strata_local_pack_ready(pack):
+            raise ValueError(
+                f"{pack.name} needs its PLE table (Qwen4-35B-A3B-PLE-Q4.gguf) in the same "
+                "folder. Download it from the model's Hugging Face repository."
+                if _is_nonempty_file(pack)
+                else f"{pack.name} is empty or unreadable."
+            )
+
+
+def _strata_snapshot_expected_files_ready(snap: Path, expected_files) -> bool:
+    for ef in expected_files:
+        target = snap / ef.path
+        try:
+            if not target.is_file():
+                return False
+            size = target.stat().st_size
+            if size <= 0:
+                return False
+            if getattr(ef, "size", None) and int(ef.size) > 0 and size != int(ef.size):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _cached_strata_for_load(
+    repo_id: str,
+    variant: Optional[str],
+    *,
+    verify_sizes: bool = False,
+    hf_token: Optional[str] = None,
+) -> Optional[str]:
+    if not variant:
+        return None
+    remote_plan = None
+    if verify_sizes and not hf_env_offline():
+        try:
+            from hub.utils.gguf import list_gguf_variants as _hub_list_variants
+            from hub.utils.gguf_plan import resolve_variant_plan
+
+            _, _, siblings = _hub_list_variants(repo_id, hf_token = hf_token)
+            if siblings:
+                remote_plan = resolve_variant_plan(siblings, variant, repo_id)
+        except Exception:
+            remote_plan = None
+
+    manifest_expected = None
+    try:
+        from hub.utils.download_manifest import read_manifest
+        manifest = read_manifest("model", repo_id, variant)
+        if manifest is not None and manifest.expected_files:
+            manifest_expected = manifest.expected_files
+    except Exception:
+        manifest_expected = None
+
+    # Online verified loads need a remote plan or manifest before reusing a snapshot.
+    if verify_sizes and not hf_env_offline() and remote_plan is None and manifest_expected is None:
+        return None
+
+    expected = (
+        remote_plan.expected_files if remote_plan is not None else None
+    ) or manifest_expected
+    for snap in _iter_hf_cache_snapshots(repo_id):
+        matched = _strata_files_for_variant(_main_strata_rel_files(snap), variant)
+        if not matched:
+            continue
+        found = snap / matched[0]
+        if (
+            _strata_snapshot_expected_files_ready(snap, expected)
+            if expected
+            else _strata_local_pack_ready(found)
+        ):
+            return str(found)
+    return None
+
+
+def _main_strata_rel_files(folder: Path) -> list[str]:
+    rel_files = []
+    for f in _iter_strata_files(folder, recursive = True):
+        rel = f.relative_to(folder).as_posix()
+        if not _is_main_strata_filename(rel):
+            continue
+        if not _is_nonempty_file(f):
+            continue
+        rel_files.append(rel)
+    return rel_files
+
+
+def _hf_cache_main_strata_files(repo_id: str) -> list[str]:
+    for snap in _iter_hf_cache_snapshots(repo_id):
+        rel_files = _main_strata_rel_files(snap)
+        if rel_files:
+            return rel_files
+    return []
+
+
 def _detect_gguf_from_hf_cache(repo_id: str) -> Optional[str]:
-    """Excludes mmproj files, so a cache holding only the projector cannot route it as the main model."""
     rel_files = _hf_cache_main_gguf_files(repo_id)
-    return _pick_best_gguf(rel_files) if rel_files else None
+    if rel_files:
+        return _pick_best_gguf(rel_files)
+    strata_files = _hf_cache_main_strata_files(repo_id)
+    return _pick_best_strata(strata_files) if strata_files else None
 
 
 def _main_gguf_rel_files(folder: Path) -> list[str]:
@@ -3513,6 +3785,7 @@ def _main_gguf_rel_files(folder: Path) -> list[str]:
             _is_mmproj(f.name)
             or _is_mtp_drafter(rel)
             or _is_imatrix_path(f.name)
+            or _is_ple_table_filename(f.name)
             or _is_big_endian_gguf_path(rel, _extract_quant_label(rel))
         ):
             continue
@@ -3662,6 +3935,9 @@ def _refused_repo_cached_gguf(
         local_file = cached_gguf_for_load(repo_id, gguf_variant, strict = True)
         if local_file and _remembered_companions_present(repo_id, gguf_variant, local_file):
             return local_file, gguf_variant
+        strata_file = _cached_strata_for_load(repo_id, gguf_variant)
+        if strata_file:
+            return strata_file, gguf_variant
         return None
     # Auto: preferred variant first, falling through incomplete ones, across every snapshot.
     remaining = sorted(_hf_cache_main_gguf_files(repo_id, every_snapshot = True))
@@ -3688,6 +3964,10 @@ def _refused_repo_cached_gguf(
             if f != best
             and not (label and _qualified_variant_name(f, _extract_quant_label(f)) == variant)
         ]
+    for pack in sorted(_hf_cache_main_strata_files(repo_id), key = _strata_pack_preference):
+        variant = _gguf_variant_key(pack)
+        if strata_file := _cached_strata_for_load(repo_id, variant):
+            return strata_file, variant
     return None
 
 
@@ -3701,8 +3981,12 @@ def detect_gguf_model_remote(repo_id: str, hf_token: Optional[str] = None) -> Op
         try:
             info = _hub_model_info(repo_id, hf_token, timeout = timeout)
             repo_files = []
+            strata_files = []
             for sibling in info.siblings:
                 fname = sibling.rfilename
+                if _is_main_strata_filename(fname):
+                    strata_files.append(fname)
+                    continue
                 if not fname.lower().endswith(".gguf"):
                     continue
                 quant = _extract_quant_label(fname)
@@ -3710,11 +3994,16 @@ def detect_gguf_model_remote(repo_id: str, hf_token: Optional[str] = None) -> Op
                     _is_mmproj(fname)
                     or _is_mtp_drafter(fname)
                     or _is_imatrix_path(fname)
+                    or _is_ple_table_filename(fname)
                     or _is_big_endian_gguf_path(fname, quant)
                 ):
                     continue
                 repo_files.append(fname)
-            return _pick_best_gguf(repo_files)
+            if repo_files:
+                return _pick_best_gguf(repo_files)
+            if strata_files:
+                return _pick_best_strata(strata_files)
+            return None
         except Exception as e:
             last_err = e
             # 404 / RepoNotFound is permanent -- don't retry
@@ -4512,6 +4801,7 @@ class ModelConfig:
     is_vision: bool  # Vision model?
     is_lora: bool  # LoRA adapter?
     is_gguf: bool = False  # GGUF model?
+    is_strata: bool = False
     is_audio: bool = False  # TTS audio model?
     audio_type: Optional[str] = None  # Codec or native audio generation architecture.
     has_audio_input: bool = False  # Accepts audio input (ASR/speech understanding)
@@ -4712,6 +5002,8 @@ class ModelConfig:
                 gguf_file = _find_local_gguf_by_variant(path, gguf_variant)
             else:
                 gguf_file = detect_gguf_model(path)
+            if not gguf_file:
+                _refuse_incomplete_strata_pack(path)
             if gguf_file:
                 gguf_lora_config = cls._from_gguf_lora(
                     identifier,
@@ -4763,25 +5055,32 @@ class ModelConfig:
                         candidate, gguf_file, kind, companion_root
                     )
 
-                mmproj_file = next(
-                    (
-                        found
-                        for root in (gguf_companion_roots or (companion_root,))
-                        if (
-                            found := detect_mmproj_file(
-                                gguf_file,
-                                search_root = root,
-                                allow_disjoint_search_root = gguf_companion_roots is not None,
-                                accept = (
-                                    (lambda candidate: mmproj_accept(candidate, gguf_file))
-                                    if mmproj_accept is not None
-                                    else None
-                                ),
+                if _is_strata_filename(gguf_file):
+                    gguf_is_vision = gguf_is_vision or any(
+                        _is_strata_vision_filename(cand.name) and _is_nonempty_file(cand)
+                        for cand in _iter_strata_files(Path(gguf_file).parent)
+                    )
+                    mmproj_file = None
+                else:
+                    mmproj_file = next(
+                        (
+                            found
+                            for root in (gguf_companion_roots or (companion_root,))
+                            if (
+                                found := detect_mmproj_file(
+                                    gguf_file,
+                                    search_root = root,
+                                    allow_disjoint_search_root = gguf_companion_roots is not None,
+                                    accept = (
+                                        (lambda candidate: mmproj_accept(candidate, gguf_file))
+                                        if mmproj_accept is not None
+                                        else None
+                                    ),
+                                )
                             )
-                        )
-                    ),
-                    None,
-                )
+                        ),
+                        None,
+                    )
                 # Not for a native grant: listing the parent opens files before its gate runs.
                 if mmproj_file is None and gguf_companion_roots is None and mmproj_accept is None:
                     mmproj_file = _detect_split_quant_root_mmproj(gguf_file)
@@ -4825,6 +5124,7 @@ class ModelConfig:
                     is_vision = gguf_is_vision,
                     is_lora = False,
                     is_gguf = True,
+                    is_strata = _is_strata_filename(gguf_file),
                     gguf_file = gguf_file,
                     # Carry the caller's variant through, or /status and the deletion guard see the bare label.
                     gguf_variant = gguf_variant,
@@ -4868,7 +5168,7 @@ class ModelConfig:
                         mmproj_accept = mmproj_accept,
                     )
                     if local_config is not None and local_config.is_gguf:
-                        if require_llama_server:
+                        if require_llama_server and not local_config.is_strata:
                             _require_llama_server_for_remote_gguf()
                         token_rejections.served_from_cache.append(identifier)
                         return _dataclass_replace(
@@ -4891,14 +5191,16 @@ class ModelConfig:
                 if hf_env_offline():
                     raise GgufRepoUnreadableError(_gguf_repo_unreadable_message(identifier, None))
             if gguf_filename:
-                # A GGUF only audio.cpp reads never reaches llama-server; its header reveals this before download.
-                audio_cpp_config = cls._from_audio_cpp_identifier(
-                    identifier, gguf_variant, hf_token, gguf_hint = gguf_filename
-                )
-                if audio_cpp_config is not None:
-                    return audio_cpp_config
-                if require_llama_server:
-                    _require_llama_server_for_remote_gguf()
+                is_strata_remote = _is_strata_filename(gguf_filename)
+                if not is_strata_remote:
+                    # Audio.cpp-only GGUFs must be detected before the llama-server requirement applies.
+                    audio_cpp_config = cls._from_audio_cpp_identifier(
+                        identifier, gguf_variant, hf_token, gguf_hint = gguf_filename
+                    )
+                    if audio_cpp_config is not None:
+                        return audio_cpp_config
+                    if require_llama_server:
+                        _require_llama_server_for_remote_gguf()
 
                 # list_gguf_variants() detects vision & resolves the variant
                 variants, has_vision = list_gguf_variants(identifier, hf_token = hf_token)
@@ -4911,8 +5213,14 @@ class ModelConfig:
                     )
 
                     # A verified cached file also proves that the requested variant exists.
-                    verified_file = cached_gguf_for_load(
-                        identifier, variant, verify_sizes = True, hf_token = hf_token
+                    verified_file = (
+                        _cached_strata_for_load(
+                            identifier, variant, verify_sizes = True, hf_token = hf_token
+                        )
+                        if is_strata_remote
+                        else cached_gguf_for_load(
+                            identifier, variant, verify_sizes = True, hf_token = hf_token
+                        )
                     )
                     if verified_file is None:
                         # Only a complete live listing proves absence; reject before unloading.
@@ -4923,39 +5231,54 @@ class ModelConfig:
                             )
                         except Exception:
                             repo_files = None
-                        if repo_files and not _gguf_files_for_variant(repo_files, variant):
-                            available = ", ".join(v.quant for v in variants)
-                            raise ValueError(
-                                f"GGUF variant '{variant}' not found in {identifier}. "
-                                f"Available variants: {available}"
+                        if repo_files:
+                            matched_remote = (
+                                _strata_files_for_variant(repo_files, variant)
+                                if is_strata_remote
+                                else _gguf_files_for_variant(repo_files, variant)
                             )
-                if not variant:  # auto-select best quant
-                    # _pick_best_gguf is order-sensitive: use the scope every resolver uses.
-                    from hub.utils.gguf import default_gguf_scope
-
-                    variant_filenames = [
-                        v.filename
-                        for v in default_gguf_scope(
-                            variants,
-                            identifier,
-                            key = lambda v: _qualified_variant_name(v.filename, v.quant),
+                            if not matched_remote:
+                                available = ", ".join(v.quant for v in variants)
+                                kind_label = "Strata pack" if is_strata_remote else "GGUF variant"
+                                raise ValueError(
+                                    f"{kind_label} '{variant}' not found in {identifier}. "
+                                    f"Available variants: {available}"
+                                )
+                if not variant:
+                    if is_strata_remote:
+                        variant = _gguf_variant_key(
+                            _pick_best_strata(v.filename for v in variants) or gguf_filename
                         )
-                    ]
-                    best = _pick_best_gguf(variant_filenames)
-                    if best:
-                        # Use the same qualified identity the lister advertised; a bare label is ambiguous.
-                        variant = _qualified_variant_name(best, _extract_quant_label(best))
+                        verified_file = _cached_strata_for_load(
+                            identifier, variant, verify_sizes = True, hf_token = hf_token
+                        )
                     else:
-                        variant = "Q4_K_M"  # Fallback — llama-server's own default
+                        # _pick_best_gguf is order-sensitive: use the scope every resolver uses.
+                        from hub.utils.gguf import default_gguf_scope
 
-                    from core.inference.llama_cpp import cached_gguf_for_load
+                        variant_filenames = [
+                            v.filename
+                            for v in default_gguf_scope(
+                                variants,
+                                identifier,
+                                key = lambda v: _qualified_variant_name(v.filename, v.quant),
+                            )
+                        ]
+                        best = _pick_best_gguf(variant_filenames)
+                        if best:
+                            # Qualified name, as the lister advertised; a bare label is ambiguous.
+                            variant = _qualified_variant_name(best, _extract_quant_label(best))
+                        else:
+                            variant = "Q4_K_M"  # Fallback — llama-server's own default
 
-                    verified_file = cached_gguf_for_load(
-                        identifier, variant, verify_sizes = True, hf_token = hf_token
-                    )
+                        from core.inference.llama_cpp import cached_gguf_for_load
+
+                        verified_file = cached_gguf_for_load(
+                            identifier, variant, verify_sizes = True, hf_token = hf_token
+                        )
 
                 verified_gguf = None
-                if verified_file:
+                if verified_file and not is_strata_remote:
                     from core.inference.llama_cpp import (
                         _cached_variant_sizes,
                         _resolve_repo_id_casing,
@@ -4970,14 +5293,14 @@ class ModelConfig:
 
                 # A projector hand-added beside the cached weight (#9286).
                 local_mmproj: Optional[str] = None
-                if not has_vision and verified_file:
+                if not is_strata_remote and not has_vision and verified_file:
                     local_mmproj = _hf_cached_local_mmproj(verified_file)
                     has_vision = local_mmproj is not None
 
                 display_name = f"{identifier.split('/')[-1]} ({variant})"
                 # Debug: re-resolved on every validate/estimate/load; the load path announces the model.
                 logger.debug(
-                    f"Detected remote GGUF repo '{identifier}', "
+                    f"Detected remote {'Strata' if is_strata_remote else 'GGUF'} repo '{identifier}', "
                     f"variant={variant}, vision={has_vision}"
                 )
                 return cls(
@@ -4985,11 +5308,12 @@ class ModelConfig:
                     display_name = display_name,
                     path = identifier,
                     is_local = False,
-                    is_cached = False,
+                    is_cached = bool(verified_file) if is_strata_remote else False,
                     is_vision = has_vision,
                     is_lora = False,
                     is_gguf = True,
-                    gguf_file = None,
+                    is_strata = is_strata_remote,
+                    gguf_file = verified_file if is_strata_remote else None,
                     gguf_verified = verified_gguf,
                     gguf_local_mmproj_file = local_mmproj,
                     gguf_hf_repo = identifier,

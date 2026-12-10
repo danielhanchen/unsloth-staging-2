@@ -23,11 +23,13 @@ logger = get_logger(__name__)
 
 from hub.utils.gguf import (
     gguf_variant_key,
+    is_main_strata_filename,
     is_big_endian_gguf_path,
     is_gguf_filename,
     is_imatrix_filename,
     is_mmproj_filename,
     is_mtp_drafter_path,
+    is_ple_table_filename,
 )
 from hub.utils.hf_tokens import (
     ANONYMOUS_CACHE_IDENTITY,
@@ -783,11 +785,18 @@ def _completed_gguf_variants(snapshot_dir: Optional[Path]) -> set[str]:
         except OSError:
             continue
         rel = path.relative_to(snapshot_dir).as_posix()
+        if is_main_strata_filename(rel):
+            if not is_appledouble_metadata(path):
+                from utils.models.model_config import _strata_local_pack_ready
+                ready = _strata_local_pack_ready(path)
+                selected.setdefault(gguf_variant_key(rel), None if ready else _UNJUDGEABLE_FAMILY)
+            continue
         if (
             not is_gguf_filename(rel)
             or is_mmproj_filename(rel)
             or is_mtp_drafter_path(rel)
             or is_imatrix_filename(rel)
+            or is_ple_table_filename(rel)
         ):
             continue
         # Metadata vouching for a quant marks a torn snapshot ready: a set whose sidecars are all present answers the shard count exactly as the real files would.

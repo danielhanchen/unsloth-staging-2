@@ -18,8 +18,14 @@ from hub.utils.gguf import (
     is_big_endian_gguf_path,
     is_gguf_filename,
     is_imatrix_filename,
+    is_main_strata_filename,
     is_mmproj_filename,
     is_mtp_drafter_path,
+    is_ple_table_filename,
+    is_strata_companion_filename,
+    is_strata_engram_filename,
+    is_strata_mtp_filename,
+    is_strata_vision_filename,
 )
 
 
@@ -146,18 +152,96 @@ def expected_file_from_sibling(sibling) -> Optional[ExpectedFile]:
     )
 
 
+_STRATA_TOKENIZER_FILENAMES = frozenset(
+    {
+        "chat_template.jinja",
+        "config.json",
+        "generation_config.json",
+        "special_tokens_map.json",
+        "tiktoken.model",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "tokenizer.model",
+        "vocab.json",
+        "merges.txt",
+    }
+)
+
+
+def _is_strata_tokenizer_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    name = normalized.rsplit("/", 1)[-1].lower()
+    if name.startswith("sha256sums"):
+        return False
+    if normalized.lower().startswith("tokenizer/"):
+        return name in _STRATA_TOKENIZER_FILENAMES or name.endswith(
+            (".json", ".jinja", ".model", ".txt")
+        )
+    return "/" not in normalized and name in _STRATA_TOKENIZER_FILENAMES
+
+
+def _strata_companion_files(siblings: Sequence, pack_path: str) -> tuple[ExpectedFile, ...]:
+    folder = pack_path.replace("\\", "/").rpartition("/")[0]
+    prefix = f"{folder}/" if folder else ""
+    by_kind: dict[str, list] = {"ple": [], "engram": [], "mtp": [], "vision": []}
+    tokenizer_files: list[ExpectedFile] = []
+    for sibling in siblings:
+        name = getattr(sibling, "rfilename", None)
+        if not isinstance(name, str) or not name.replace("\\", "/").startswith(prefix):
+            continue
+        rel = name.replace("\\", "/")[len(prefix) :]
+        if "/" not in rel and is_ple_table_filename(rel):
+            by_kind["ple"].append(sibling)
+        elif "/" not in rel and is_strata_engram_filename(rel):
+            by_kind["engram"].append(sibling)
+        elif "/" not in rel and is_strata_mtp_filename(rel):
+            by_kind["mtp"].append(sibling)
+        elif "/" not in rel and is_strata_vision_filename(rel):
+            by_kind["vision"].append(sibling)
+        elif _is_strata_tokenizer_path(rel) and (ef := expected_file_from_sibling(sibling)):
+            tokenizer_files.append(ef)
+
+    def _name(sibling) -> str:
+        return getattr(sibling, "rfilename", "").lower()
+
+    chosen = list(by_kind["engram"])
+    if by_kind["ple"]:
+        # Q4 is Strata's default PLE table.
+        chosen.append(min(by_kind["ple"], key = lambda s: ("q4" not in _name(s), _name(s))))
+    if by_kind["mtp"]:
+        # The canonical -MTP.strata, not a hashed -MTP-ptq-* copy.
+        chosen.append(
+            min(by_kind["mtp"], key = lambda s: (not _name(s).endswith("-mtp.strata"), _name(s)))
+        )
+    if by_kind["vision"]:
+        chosen.append(min(by_kind["vision"], key = lambda s: ("-v2" not in _name(s), _name(s))))
+    companions = [ef for s in chosen if (ef := expected_file_from_sibling(s)) is not None]
+    return (*companions, *sorted(tokenizer_files, key = lambda f: f.path))
+
+
 def is_companion_gguf_path(path: str) -> bool:
-    """Companion (non-main) GGUF downloaded alongside a variant: the vision mmproj or the separate MTP drafter (Gemma 4)."""
-    return is_gguf_filename(path) and (is_mmproj_filename(path) or is_mtp_drafter_path(path))
+    if is_strata_companion_filename(path) or _is_strata_tokenizer_path(path):
+        return True
+    return is_gguf_filename(path) and (
+        is_mmproj_filename(path) or is_mtp_drafter_path(path) or is_ple_table_filename(path)
+    )
 
 
 def is_main_gguf_variant_path(path: str, variant: str) -> bool:
     """Whether *path* is one of *variant*'s own weight files. Keyed on :func:`gguf_variant_key`, in lockstep with the listers: a row built under one identity and matched under another produces a variant that can be shown but not downloaded."""
+    if is_main_strata_filename(path):
+        wanted = variant.lower()
+        return (
+            gguf_variant_key(path).lower() == wanted
+            or gguf_variant_family(path).lower() == wanted
+            or path.lower() == wanted
+        )
     return (
         is_gguf_filename(path)
         and not is_mmproj_filename(path)
         and not is_mtp_drafter_path(path)
         and not is_imatrix_filename(path)
+        and not is_ple_table_filename(path)
         # The endian predicate reads a quant TOKEN, so hand it the label: given the qualified key it cannot see a parent-only quant and drops the file, leaving the plan with no main files.
         and not is_big_endian_gguf_path(path, extract_quant_label(path))
         and gguf_variant_key(path).lower() == variant.lower()
@@ -503,7 +587,12 @@ def build_gguf_variant_plans(
         if name is None:
             continue
         # Keep companions out of the quant grouping so a drafter never lands in a variant's main files: the root mtp-*.gguf carries a quant label. An imatrix leaves entirely rather than joining companions_expected, since no variant needs llama-quantize's calibration data downloaded.
-        if is_mmproj_filename(name) or is_mtp_drafter_path(name) or is_imatrix_filename(name):
+        if (
+            is_mmproj_filename(name)
+            or is_mtp_drafter_path(name)
+            or is_imatrix_filename(name)
+            or is_ple_table_filename(name)
+        ):
             continue
         quant = gguf_variant_key(name).lower()
         # The endian predicate reads a quant TOKEN, so a qualified key would make it misread the path and drop the file from every plan.
@@ -554,6 +643,19 @@ def build_gguf_variant_plans(
                 siblings,
             ),
             engram_expected,
+        )
+    for sibling in siblings:
+        name = getattr(sibling, "rfilename", None)
+        if not isinstance(name, str) or not is_main_strata_filename(name):
+            continue
+        key = gguf_variant_key(name).lower()
+        if key in plans or (main := expected_file_from_sibling(sibling)) is None:
+            continue
+        plans[key] = plan_from_expected_files(
+            key,
+            (main, *_strata_companion_files(siblings, name)),
+            all_mmproj_filenames = all_mmproj_filenames,
+            all_mmproj_hashes = all_mmproj_hashes,
         )
     return plans
 

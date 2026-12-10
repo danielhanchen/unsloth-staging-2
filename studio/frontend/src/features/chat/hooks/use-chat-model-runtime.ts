@@ -2479,7 +2479,7 @@ export function useChatModelRuntime() {
             // validateModel cannot be aborted, so stop here if a replacement superseded this load.
             if (abortCtrl.signal.aborted) throw new Error("Cancelled");
             const engineOffer =
-              !isGguf && loadEngineFields.engine === "auto"
+              loadEngineFields.engine === "auto"
                 ? validation.managed_engine_offer
                 : null;
             if (engineOffer) {

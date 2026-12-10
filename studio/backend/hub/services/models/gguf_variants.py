@@ -76,6 +76,9 @@ from hub.services.models.common import (
     _is_imatrix_filename,
     _is_mmproj_filename,
     _is_mtp_drafter_path,
+    _is_ple_table_filename,
+    _is_strata_filename,
+    _is_main_strata_filename,
     _iter_gguf_paths,
 )
 from hub.utils.gguf_alternates import repo_alternate_blobs
@@ -2632,6 +2635,8 @@ async def get_gguf_variants_answer(
                         _is_mmproj_filename(f.name)
                         or _is_mtp_drafter_path(rel)
                         or _is_imatrix_filename(f.name)
+                        or _is_ple_table_filename(f.name)
+                        or (_is_strata_filename(rel) and not _is_main_strata_filename(rel))
                     ):
                         continue
                     q = gguf_variant_key(rel)
@@ -2704,7 +2709,8 @@ async def get_gguf_variants_answer(
             return tuple(
                 file
                 for file in requirement.expected_files
-                if _is_mtp_drafter_path(file.path) and not _is_mmproj_filename(file.path)
+                if (_is_mtp_drafter_path(file.path) or _is_ple_table_filename(file.path))
+                and not _is_mmproj_filename(file.path)
             )
 
         def _snapshot_has_companions(by_filename: dict[str, int], companions: tuple) -> bool:

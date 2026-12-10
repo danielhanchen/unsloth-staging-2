@@ -11829,6 +11829,9 @@ def _loaded_satisfies(requested: str) -> bool:
         matches = trained is not None and _norm_path(trained) == _norm_path(active)
     if not matches:
         return False
+    pack_pin = _strata_pack_pin_matches(_managed_engine_gguf_entry(backend), variant)
+    if pack_pin is not None:
+        return pack_pin
     if looks_like_quant(variant):
         served = _managed_engine_gguf_variant(backend)
         return bool(served) and served.lower() == variant.lower()
@@ -13177,6 +13180,8 @@ async def _maybe_auto_switch_model(
                 return False
             if bare or not variant:
                 return True
+            if (pack_pin := _strata_pack_pin_matches(entry, _requested_variant)) is not None:
+                return pack_pin and variant.lower() == _requested_variant.lower()
             # A pinned build alias (local/model:beta-F16) only matches a llama.cpp resident: load it.
             if not looks_like_quant(_requested_variant):
                 return False
@@ -21456,13 +21461,30 @@ def _managed_engine_unsupported_controls(payload, model_info = None) -> bool:
     )
 
 
+def _is_strata_config(config) -> bool:
+    from utils.gguf_names import is_strata_filename
+    return bool(
+        getattr(config, "is_strata", False)
+        or is_strata_filename(getattr(config, "gguf_file", None) or "")
+        or is_strata_filename(getattr(config, "path", None) or "")
+    )
+
+
 def _engine_takes_gguf(engine) -> bool:
     from core.inference.engine_specs import server_engine
     server = server_engine(engine)
     return server is not None and "gguf" in server.formats
 
 
+def _engine_takes_strata(engine) -> bool:
+    from core.inference.engine_specs import server_engine
+    server = server_engine(engine)
+    return server is not None and "strata" in server.formats
+
+
 def _server_engine_takes_gguf(request, config) -> bool:
+    if _is_strata_config(config):
+        return _engine_takes_strata(request.engine)
     return bool(config.is_gguf and _engine_takes_gguf(request.engine))
 
 
@@ -21483,6 +21505,14 @@ def _reject_unsupported_managed_kind(request, config) -> None:
         return
     if _server_engine_takes_gguf(request, config) and not (config.is_lora or config.is_audio):
         return
+    if _is_strata_config(config) and not (config.is_lora or config.is_audio):
+        raise HTTPException(
+            status_code = 400,
+            detail = (
+                "This model was detected as a Strata (.strata) pack. "
+                "Choose Strata for this model."
+            ),
+        )
     detected_kind = (
         "GGUF" if config.is_gguf else "a LoRA adapter" if config.is_lora else "an audio model"
     )
@@ -22258,6 +22288,14 @@ async def _load_model_impl(
                     request, config, False if anonymous_hf_access else request.hf_token
                 )
                 config = _gguf_config_for_server_engine(config, engine_options)
+        if config.is_gguf and _is_strata_config(config):
+            raise HTTPException(
+                status_code = 400,
+                detail = (
+                    "This model is a Strata (.strata) pack and requires the Strata engine. "
+                    "Select Strata in the Engine selector (or install it in Settings > System > Inference engines)."
+                ),
+            )
         if config.is_gguf:
             gguf_intent = _resolve_gguf_load_intent(
                 config,
@@ -23685,7 +23723,7 @@ async def validate_model(
                     local_gguf = config.gguf_file or resolve_local_gguf_path(
                         model_identifier, request.gguf_variant
                     )
-                if local_gguf:
+                if local_gguf and not _is_strata_config(config):
                     if request.include_context_length:
                         # Header walk reads tokenizer arrays (tens of ms); keep it off the event loop.
                         dims = await asyncio.to_thread(read_gguf_staged_dims, local_gguf)
@@ -23705,7 +23743,15 @@ async def validate_model(
                 logger.debug("Header probe failed for %s: %s", model_log_label, e)
 
         managed_engine_offer = None
-        if request.engine == "auto" and not is_gguf:
+        if request.engine == "auto" and _is_strata_config(config):
+            from core.inference.engine_install import ENGINE_NAMES, support_reason
+            if await asyncio.to_thread(support_reason, "strata") is None:
+                managed_engine_offer = {
+                    "quantization": "strata",
+                    "engines": ["strata"],
+                    "names": {"strata": ENGINE_NAMES.get("strata", "Strata")},
+                }
+        elif request.engine == "auto" and not is_gguf:
             managed_engine_offer = await asyncio.to_thread(
                 _offline_guarded,
                 (model_identifier, config.identifier, getattr(config, "base_model", None)),
@@ -43040,6 +43086,21 @@ def _managed_engine_gguf_entry(backend) -> Optional[dict]:
     if not (entry.get("gguf_variant") or entry.get("gguf_hf_repo")):
         return None
     return entry if _managed_engine_alive(backend) else None
+
+
+def _strata_pack_pin_matches(entry, variant) -> Optional[bool]:
+    from core.inference.openai_auto_download import looks_like_quant
+    from utils.gguf_names import is_strata_pack_label
+
+    served = (entry or {}).get("gguf_variant") or ""
+    if (
+        (entry or {}).get("engine") != "strata"
+        or not is_strata_pack_label(served)
+        or not is_strata_pack_label(variant or "")
+        or looks_like_quant(variant)
+    ):
+        return None
+    return served.lower() == variant.lower()
 
 
 def _managed_engine_gguf_variant(backend) -> Optional[str]:
