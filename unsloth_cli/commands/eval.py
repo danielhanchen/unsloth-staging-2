@@ -440,7 +440,7 @@ def _gold_options(value, top = True):
     if isinstance(value, list):
         options = [o for item in value if item is not None for o in _gold_options(item, False)]
         return options or ([str(value)] if top else [])
-    return [str(value).rstrip()]
+    return [str(value).replace("\r\n", "\n").rstrip()]
 
 
 # the task's scorer; doc_to_target is a callable because lm-eval parses bracketed template results as lists
@@ -455,7 +455,7 @@ def doc_to_target(row):
 def process_results(doc, results):
     # few-shot examples still show gold as written
     golds = _gold_options(doc[TARGET_KEY])
-    response = results[0]
+    response = results[0].replace("\\r\\n", "\\n")
     # a single-line option ends at the first newline, where a single-line dataset's stop ends it
     first_line = response.split("\\n")[0]
     for gold in golds:
@@ -602,7 +602,10 @@ def make_dataset_task(
         "fewshot_delimiter": max(stop, "\n\n", key = len),
         "output_type": "generate_until",
         "doc_to_text": _doc_column(input_key),
-        "generation_kwargs": {"until": [stop]},
+        # few-shot shows CRLF golds as written, so a model may answer with CRLF runs
+        "generation_kwargs": {
+            "until": [stop] if stop == "\n" else [stop, stop.replace("\n", "\r\n")]
+        },
         # process_results strips and compares; the filter keeps its name for the exact_match,strip key
         "filter_list": [{"name": "strip", "filter": [{"function": "take_first"}]}],
         "metric_list": [{"metric": "exact_match", "aggregation": "mean", "higher_is_better": True}],
