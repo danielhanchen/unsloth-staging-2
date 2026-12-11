@@ -217,7 +217,20 @@ def first_crash_line(text: str) -> str:
     return ""
 
 
-def unexpected_exit_message(pid, exitcode, text: str) -> str:
+def unexpected_exit_message(
+    pid,
+    exitcode,
+    text: str,
+    cause: str = "",
+) -> str:
+    message = _unexpected_exit_reason(pid, exitcode, text)
+    if cause:
+        # A crash line may already end the sentence.
+        return f"{message} {cause}" if message.endswith((".", "!", "?")) else f"{message}. {cause}"
+    return message
+
+
+def _unexpected_exit_reason(pid, exitcode, text: str) -> str:
     pid_text = str(pid) if pid is not None else "unknown"
     message = (
         "Training process exited unexpectedly "
