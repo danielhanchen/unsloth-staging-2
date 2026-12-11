@@ -35996,6 +35996,35 @@ async def openai_chat_completions(
     return response
 
 
+# Self-hosted servers may serve a smaller window than any catalogue lists.
+_MEMORY_SELF_HOSTED_PROVIDERS = _SERVED_WINDOW_PROVIDERS | {
+    "lemonade",
+    REMOTE_UNSLOTH_PROVIDER_TYPE,
+}
+
+
+async def _connection_memory_window(payload) -> Optional[int]:
+    """Without context_window (auto-compaction off) memory fell back to 4K and kept about one fact."""
+    if payload.context_window:
+        return payload.context_window
+    provider_type = payload.provider_type
+    if not provider_type and payload.provider_id:
+        config = await asyncio.to_thread(providers_db.get_provider, payload.provider_id)
+        provider_type = config["provider_type"] if config else None
+    if not provider_type or provider_type in _MEMORY_SELF_HOSTED_PROVIDERS:
+        return None
+    model = payload.external_model or payload.model
+    if model:
+        from routes.providers import cached_catalog_model_context
+        window = cached_catalog_model_context(provider_type, model)
+        if window:
+            return window
+    from core.chat_memory import MAX_BYTES
+
+    # 16 window tokens per memory byte: room for both full scopes plus their keys.
+    return 16 * 4 * MAX_BYTES
+
+
 async def produce_openai_chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
@@ -36077,7 +36106,7 @@ async def produce_openai_chat_completions(
                 detail = "Audio input is only supported on a local model with audio support.",
             )
         # A hosted request must not inherit an unrelated local model's window.
-        apply_to_request(payload, payload.context_window)
+        apply_to_request(payload, await _connection_memory_window(payload))
         return await _proxy_to_external_provider(payload, request, current_subject)
 
     _mcp_image = await _request_mcp_image(payload, _ui_events)
