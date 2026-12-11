@@ -33,6 +33,8 @@ export type TokenPreviewResponse = {
   alpaca_serialization?: "legacy" | "native" | null;
   vocab_size: number;
   example_text: string | null;
+  max_row_tokens?: number | null;
+  recommended_max_seq_length?: number | null;
 };
 
 type TokenPreviewArgs = {
