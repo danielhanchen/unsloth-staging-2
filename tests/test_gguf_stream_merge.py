@@ -3,10 +3,12 @@
 
 import hashlib
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from torch import nn
 from real_accelerator import has_real_cuda  # tests/_shared, on sys.path via tests/conftest.py
 
 from unsloth.kernels import gguf_reference as ref
@@ -773,6 +775,36 @@ class _RecordedFile:
         return self._handle.readinto(buffer)
 
 
+@pytest.mark.parametrize("rank, cols", [(8, 512), (16, 1000), (64, 256)])
+def test_lora_delta_rows_do_not_depend_on_their_tile(rank, cols):
+    # A float32 matmul rounds one row (gemv) or a few rows differently from the whole matrix (up to ~80% of the
+    # elements), so the requantized bytes would depend on the tile size and the CPU's BLAS path. The float64 delta
+    # leaves ~1 element in 1e8 one ulp off, so allow a handful rather than pin one BLAS build's rounding.
+    gen = torch.Generator().manual_seed(rank)
+    rows = 256
+    layer = SimpleNamespace(
+        lora_A = {"a": nn.Linear(cols, rank, bias = False), "b": nn.Linear(cols, rank, bias = False)},
+        lora_B = {"a": nn.Linear(rank, rows, bias = False), "b": nn.Linear(rank, rows, bias = False)},
+        scaling = {"a": 2.0, "b": 0.5},
+    )
+    with torch.no_grad():
+        for module in (*layer.lora_A.values(), *layer.lora_B.values()):
+            module.weight.copy_(torch.randn(module.weight.shape, generator = gen) * 0.02)
+    cpu = torch.device("cpu")
+    whole = sm._lora_delta(layer, ("a", "b"), cpu)
+    assert whole.dtype == torch.float32 and whole.shape == (rows, cols)
+    for step in (1, 2, 3, 7, 64):
+        tiled = torch.cat(
+            [
+                sm._lora_delta(layer, ("a", "b"), cpu, slice(start, min(start + step, rows)))
+                for start in range(0, rows, step)
+            ]
+        )
+        differ = tiled != whole
+        assert int(differ.sum()) <= 2, (step, int(differ.sum()))
+        torch.testing.assert_close(tiled, whole, rtol = 2**-23, atol = 0)
+
+
 @pytest.mark.parametrize("split", (False, True))
 def test_model_order_targets_stream_in_row_tiles(tmp_path, monkeypatch, split):
     model = _packed_lora(tmp_path, split = split)
@@ -801,7 +833,7 @@ def test_model_order_targets_stream_in_row_tiles(tmp_path, monkeypatch, split):
     for info in tiled:
         nbytes = sm._tensor_nbytes(info)
         rows, cols = int(info["ne"][1]), int(info["ne"][0])
-        tile = max(1, 3 * _HIDDEN // cols) * (nbytes // rows)
+        tile = sm._merge_step("cpu", cols) * (nbytes // rows)
         assert tile < nbytes
         assert nbytes not in sizes, info["name"]
         assert sizes.count(tile) >= 2, info["name"]

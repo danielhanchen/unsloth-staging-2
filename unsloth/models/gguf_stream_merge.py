@@ -943,22 +943,32 @@ def _copy_range(src, dst, offset, count):
         remaining -= done
 
 
+# Devices whose matmul runs in float64 (MPS has no float64; some XPUs emulate it slowly).
+_FLOAT64_DELTA_DEVICES = ("cpu", "cuda")
+
+
 def _lora_delta(
     layer,
     adapters,
     device,
     rows = None,
 ):
+    """Float32 LoRA delta for `rows` of the weight. A float32 matmul picks its kernel (and so its summation order) by
+    shape: one row (gemv) or a few rows round differently from the whole matrix (up to ~80% of elements on MKL's AVX2
+    path). Float32 products are exact in float64, so the tile only moves the last float64 bit; after one rounding to
+    float32 about 1 element in 1e8 still differs by 1 ulp, which practically never flips a requantized byte."""
+    dtype = torch.float64 if torch.device(device).type in _FLOAT64_DELTA_DEVICES else torch.float32
     delta = None
     for adapter in adapters:
-        A = layer.lora_A[adapter].weight.detach().to(device = device, dtype = torch.float32)
+        A = layer.lora_A[adapter].weight.detach().to(device = device, dtype = dtype)
         B = layer.lora_B[adapter].weight.detach()
         if rows is not None:
             B = B[rows]
-        B = B.to(device = device, dtype = torch.float32)
-        term = (B @ A) * float(layer.scaling[adapter])
-        delta = term if delta is None else delta + term
-    return delta
+        B = B.to(device = device, dtype = dtype)
+        term = (B @ A).mul_(float(layer.scaling[adapter]))
+        delta = term if delta is None else delta.add_(term)
+        del term
+    return None if delta is None else delta.to(torch.float32)
 
 
 def _float32_math(device):
@@ -970,6 +980,17 @@ def _float32_math(device):
 
 
 _MERGE_CHUNK_ELEMENTS = 1 << 24
+
+
+def _merge_step(device, cols):
+    """Rows per tile. The float64 delta (and its float32 copy) would raise a tile's peak above the float32 path's, so
+    those devices take half the elements per tile."""
+    elements = _MERGE_CHUNK_ELEMENTS
+    if torch.device(device).type in _FLOAT64_DELTA_DEVICES:
+        elements //= 2
+    return max(1, elements // cols)
+
+
 # Largest merged |weight| each requantized type stores without an infinity. The block types keep their scales and
 # minimums in float16, each bounded by the block's largest |weight|, so float16's maximum is a safe bound for them;
 # float32 holds any finite value and bfloat16 shares float32's exponent range (its largest finite value is below).
@@ -1034,7 +1055,7 @@ def _merged_tensor_bytes(
     order = _row_order(packed, source, rows, config, info["name"])
     del source, raw
     blocks = torch.empty_like(packed)
-    step = max(1, _MERGE_CHUNK_ELEMENTS // cols)
+    step = _merge_step(device, cols)
     with _float32_math(device):
         for start in range(0, rows, step):
             part = slice(start, min(start + step, rows))
@@ -1094,7 +1115,7 @@ def _write_merged_tensor(
         raise StreamMergeFallback(
             f"{info['name']}: the loaded blocks are not the source tensor's shape"
         )
-    step = max(1, _MERGE_CHUNK_ELEMENTS // cols)
+    step = _merge_step(device, cols)
     buffer = bytearray(min(step, rows) * row_bytes)
     src.seek(info["offset"])
     with _float32_math(device):
