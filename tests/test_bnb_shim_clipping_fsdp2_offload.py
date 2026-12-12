@@ -109,9 +109,7 @@ def history(bits = 32):
     return opt, w
 
 def finish():
-    # Results printed and the group torn down: skip interpreter teardown, which can hit std::terminate on a
-    # joinable Gloo thread ("terminate called without an active exception", exit -6) and fail a rank that had
-    # finished. Only reached on success; an exception above still exits nonzero.
+    # os._exit skips interpreter teardown, where a joinable Gloo thread can std::terminate (exit -6) a finished rank.
     if dist.get_rank() == 0:
         print("OUT " + json.dumps(out), flush = True)
     dist.barrier()
