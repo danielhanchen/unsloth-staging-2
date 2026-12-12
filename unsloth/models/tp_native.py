@@ -4714,7 +4714,11 @@ class _VocabParallelSoftmaxStats(torch.autograd.Function):
     def forward(ctx, z, raw_target, owned, group, vocab, want):
         # raw_target: target id - this rank's first id (may fall outside the slice).
         local_target = torch.where(owned, raw_target, 0)
-        with torch.no_grad():
+        # Row stats are replicated and immutable: replay skips the TP collectives.
+        replay = want.get("_replay")
+        if replay:
+            m, log_s, entropy, logp, mean, lssp, top1 = (t.detach() for t in replay)
+        else:
             global_max = _all_reduce_max(z.amax(-1), group)
             m = torch.where(torch.isfinite(global_max), global_max, torch.zeros_like(global_max))
             d = z - m.unsqueeze(-1)
@@ -4763,6 +4767,19 @@ class _VocabParallelSoftmaxStats(torch.autograd.Function):
                 k += 1
             if want["is_top1"]:
                 top1 = (stats[k] > 0) & (stats[k + 1] == 0)
+            if replay is not None:
+                # Clone differentiable outputs so caller in-place writes can't reach the replay cache.
+                replay.extend(
+                    (
+                        m,
+                        log_s,
+                        entropy.clone(),
+                        logp.clone(),
+                        mean.detach(),
+                        lssp.detach(),
+                        top1.detach(),
+                    )
+                )
         ctx.save_for_backward(z, m, log_s, entropy, logp, local_target, owned)
         ctx.mark_non_differentiable(mean, lssp, top1)
         ctx.set_materialize_grads(False)
@@ -4918,7 +4935,8 @@ def vocab_parallel_log_probs_and_entropy(
             lo,
             width,
             vocab,
-            want,
+            # Fresh replay cache per checkpoint, incl. a retained graph's later backward; no cache under torch.compile.
+            dict(want, _replay = []) if grad_on and not torch.compiler.is_compiling() else want,
             None if keep is None else keep[start : start + tile_rows],
         )
         if grad_on:
