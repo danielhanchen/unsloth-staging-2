@@ -108,6 +108,18 @@ def history(bits = 32):
     opt.zero_grad(set_to_none = True)
     return opt, w
 
+def finish():
+    # Results printed and the group torn down: skip interpreter teardown, which can hit std::terminate on a
+    # joinable Gloo thread ("terminate called without an active exception", exit -6) and fail a rank that had
+    # finished. Only reached on success; an exception above still exits nonzero.
+    if dist.get_rank() == 0:
+        print("OUT " + json.dumps(out), flush = True)
+    dist.barrier()
+    dist.destroy_process_group()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
 def resume_resized(fmt, saved_world):
     w = weight()
     opt = make([w], 32, 5)
@@ -144,10 +156,7 @@ if mode == "kernel":  # the stand-in blind to the marker, as the bitsandbytes CU
             load(opt, w, fmt, resaved)
             out[f"kernel_resaved_{{fmt}}_{{bits}}"] = first_move(opt, w)
 if mode != "main":
-    if dist.get_rank() == 0:
-        print("OUT " + json.dumps(out), flush = True)
-    dist.destroy_process_group()
-    sys.exit(0)
+    finish()
 
 # 1. resume a clipping-off checkpoint with percentile clipping on
 for bits in (8, 32):
@@ -224,9 +233,7 @@ for key, bad in [("percentile_clipping", b) for b in {_BAD!r}] + [("optim_bits",
         x_step = int(opt.state.get(x, {{}}).get("step", 0)),
     )
     manager.initialize()
-if dist.get_rank() == 0:
-    print("OUT " + json.dumps(out), flush = True)
-dist.destroy_process_group()
+finish()
 """
 )
 
