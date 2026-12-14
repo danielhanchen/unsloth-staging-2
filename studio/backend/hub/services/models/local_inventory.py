@@ -10,6 +10,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import json
+import math
 import os
 import re
 import stat
@@ -1266,8 +1267,42 @@ def _scan_source(label: str, scanner, path: Path) -> List[LocalModelInfo]:
         return []
 
 
+_CUSTOM_FOLDER_SCAN_TIMEOUT_ENV = "UNSLOTH_STUDIO_CUSTOM_FOLDER_SCAN_TIMEOUT_S"
+_CUSTOM_FOLDER_SCAN_TIMEOUT_DEFAULT_S = 10.0
+# The Hub aborts /api/hub/local at 30s and slow rows are classified after their scan, so the waits of one listing
+# share this, else slow folders add up to a failed list instead of skipped folders.
+_CUSTOM_FOLDER_SCAN_TIMEOUT_MAX_S = 20.0
+# Past that shared deadline a folder still gets this long, so a healthy one is not skipped for its neighbours.
+_CUSTOM_FOLDER_SCAN_FLOOR_S = 1.0
+
+
+def _custom_folder_scan_timeout_s() -> float:
+    raw = os.environ.get(_CUSTOM_FOLDER_SCAN_TIMEOUT_ENV, "")
+    if not raw.strip():
+        return _CUSTOM_FOLDER_SCAN_TIMEOUT_DEFAULT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning(
+            "Ignoring %s=%r: not a number of seconds", _CUSTOM_FOLDER_SCAN_TIMEOUT_ENV, raw
+        )
+        return _CUSTOM_FOLDER_SCAN_TIMEOUT_DEFAULT_S
+    clamped = min(max(value, 1.0), _CUSTOM_FOLDER_SCAN_TIMEOUT_MAX_S)
+    if clamped != value:
+        logger.warning(
+            "%s=%s is outside 1-%.0fs; using %.0fs",
+            _CUSTOM_FOLDER_SCAN_TIMEOUT_ENV,
+            raw,
+            _CUSTOM_FOLDER_SCAN_TIMEOUT_MAX_S,
+            clamped,
+        )
+    return clamped
+
+
 # A thread per scan under a budget: a fixed pool lets a few hung mounts starve every healthy folder.
-_CUSTOM_FOLDER_SCAN_TIMEOUT_S = 10.0
+_CUSTOM_FOLDER_SCAN_TIMEOUT_S = _custom_folder_scan_timeout_s()
 _custom_folder_scans: dict[str, tuple[float, concurrent.futures.Future]] = {}
 _custom_folder_scans_lock = threading.Lock()
 
@@ -1307,26 +1342,40 @@ def _submit_custom_folder_scan(row_path: str, work) -> Optional[concurrent.futur
         return future
 
 
-def _abandon_custom_folder_scan(row_path: str, future: concurrent.futures.Future) -> None:
+def _abandon_custom_folder_scan(
+    row_path: str, future: concurrent.futures.Future, waited: float
+) -> None:
     logger.warning(
         "Scan folder %s took over %.0fs; skipped this listing",
         short_path_for_log(row_path),
-        _CUSTOM_FOLDER_SCAN_TIMEOUT_S,
+        waited,
     )
+    with _custom_folder_scans_lock:
+        # Given up early by a shared deadline: count it as past budget, or the next listing starts a second
+        # scan on the same hung mount.
+        if _custom_folder_scans.get(row_path, (0.0, None))[1] is future:
+            _custom_folder_scans[row_path] = (-math.inf, future)
     record_scan_slow(row_path)
     future.add_done_callback(lambda _f: clear_scan_slow(row_path))
 
 
-def run_custom_folder_bounded_sync(row_path: str, work):
-    """``work()`` for one custom folder, or None when it was skipped for being slow. Blocks, so call it off the
-    event loop."""
+def run_custom_folder_bounded_sync(
+    row_path: str,
+    work,
+    deadline: Optional[float] = None,
+):
+    """``work()`` for one custom folder, or None when it was skipped for being slow. ``deadline`` (monotonic)
+    shortens the wait to what is left of a listing. Blocks, so call it off the event loop."""
     future = _submit_custom_folder_scan(row_path, work)
     if future is None:
         return None
+    timeout = _CUSTOM_FOLDER_SCAN_TIMEOUT_S
+    if deadline is not None:
+        timeout = min(timeout, max(deadline - time.monotonic(), _CUSTOM_FOLDER_SCAN_FLOOR_S))
     try:
-        return future.result(timeout = _CUSTOM_FOLDER_SCAN_TIMEOUT_S)
+        return future.result(timeout = timeout)
     except concurrent.futures.TimeoutError:
-        _abandon_custom_folder_scan(row_path, future)
+        _abandon_custom_folder_scan(row_path, future, timeout)
         return None
 
 
@@ -1404,12 +1453,15 @@ def _collect_models_from_default_sources(
         state_repositories.extend(
             ("model", model_id, cache_dir) for _repo, model_id, _updated in discovered
         )
+    custom_deadline = time.monotonic() + _CUSTOM_FOLDER_SCAN_TIMEOUT_MAX_S
     for folder in custom_folders:
         folder_path = Path(normalize_path(folder["path"])).expanduser()
         # Carry the registered path: the status registry is keyed on the row, not on the normalized Path this scan walks.
         row_path = str(folder["path"])
         hf_caches = run_custom_folder_bounded_sync(
-            row_path, lambda path = folder_path: _discover_custom_folder_hf_caches(path)
+            row_path,
+            lambda path = folder_path: _discover_custom_folder_hf_caches(path),
+            custom_deadline,
         )
         if hf_caches is None:
             continue
@@ -1500,6 +1552,7 @@ def _collect_models_from_default_sources(
                 lambda path = folder_path, caches = hf_caches, rec = recursive: scan_folder(
                     path, caches, rec
                 ),
+                custom_deadline,
             )
             if custom_models is None:
                 continue

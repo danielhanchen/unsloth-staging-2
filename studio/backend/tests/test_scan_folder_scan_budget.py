@@ -6,8 +6,11 @@
 import asyncio
 import concurrent.futures
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -188,3 +191,121 @@ def test_a_hung_folder_cannot_stall_the_hub_folder_list(monkeypatch, tmp_path):
         assert _status("/mnt/nas") == STATUS_SLOW
     finally:
         release.set()
+
+
+def test_one_listing_shares_the_folder_budget(monkeypatch):
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_FLOOR_S", 0.1)
+    release = threading.Event()
+    deadline = time.monotonic() + 1.5
+    started = time.monotonic()
+    try:
+        for path in ("/mnt/nas1", "/mnt/nas2"):
+            assert (
+                local_inventory.run_custom_folder_bounded_sync(
+                    path, lambda: release.wait(10), deadline
+                )
+                is None
+            )
+        # 1.0s + the 0.5s left; two budgets of their own would be 2.0s.
+        assert time.monotonic() - started < 1.8
+        assert local_inventory.run_custom_folder_bounded_sync("/ok", lambda: ["row"], deadline) == [
+            "row"
+        ]
+        assert _status("/mnt/nas2") == STATUS_SLOW
+    finally:
+        release.set()
+
+
+def test_a_folder_cut_short_by_the_deadline_is_not_rescanned_while_stuck(monkeypatch):
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_FLOOR_S", 0.1)
+    release = threading.Event()
+    calls = []
+
+    def stuck():
+        calls.append(1)
+        release.wait(10)
+
+    try:
+        past = time.monotonic() - 1
+        assert local_inventory.run_custom_folder_bounded_sync("/mnt/nas", stuck, past) is None
+        started = time.monotonic()
+        assert local_inventory.run_custom_folder_bounded_sync("/mnt/nas", stuck) is None
+        assert time.monotonic() - started < 1
+        assert len(calls) == 1
+    finally:
+        release.set()
+
+
+def test_collect_waits_once_for_all_slow_custom_folders(monkeypatch, tmp_path):
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_TIMEOUT_MAX_S", 1.5)
+    monkeypatch.setattr(local_inventory, "_CUSTOM_FOLDER_SCAN_FLOOR_S", 0.1)
+    release = threading.Event()
+    real_discover = local_inventory._discover_custom_folder_hf_caches
+
+    def discover(path):
+        if path.name.startswith("nas"):
+            release.wait(10)
+        return real_discover(path)
+
+    monkeypatch.setattr(local_inventory, "_discover_custom_folder_hf_caches", discover)
+    folders = []
+    for name in ("nas1", "nas2", "nas3"):
+        (tmp_path / name).mkdir()
+        folders.append({"path": str(tmp_path / name)})
+    sources = local_inventory._LocalInventorySources(
+        tmp_path / "hub", tmp_path / "legacy", tmp_path / "default", (), (), (), (), ()
+    )
+    started = time.monotonic()
+    try:
+        local_inventory._collect_models_from_default_sources(tmp_path / "models", sources, folders)
+        # 1.0s + 0.5s + the 0.1s floor; a budget per folder would be 3.0s.
+        assert time.monotonic() - started < 2.5
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, 10.0),
+        ("  ", 10.0),
+        ("15", 15.0),
+        ("2.5", 2.5),
+        ("0", 1.0),
+        ("-5", 1.0),
+        ("120", 20.0),
+        ("garbage", 10.0),
+        ("inf", 10.0),
+        ("nan", 10.0),
+    ],
+)
+def test_custom_folder_scan_timeout_from_env(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("UNSLOTH_STUDIO_CUSTOM_FOLDER_SCAN_TIMEOUT_S", raising = False)
+    else:
+        monkeypatch.setenv("UNSLOTH_STUDIO_CUSTOM_FOLDER_SCAN_TIMEOUT_S", raw)
+    assert local_inventory._custom_folder_scan_timeout_s() == expected
+
+
+def test_scan_timeout_env_sets_the_folder_budget_at_startup(tmp_path):
+    probe = (
+        "import time\n"
+        "from hub.services.models import local_inventory as li\n"
+        "start = time.monotonic()\n"
+        "out = li.run_custom_folder_bounded_sync('/mnt/nas', lambda: time.sleep(3) or 'rows')\n"
+        "print(out, time.monotonic() - start < 2.5)\n"
+    )
+    env = {
+        **os.environ,
+        "UNSLOTH_STUDIO_CUSTOM_FOLDER_SCAN_TIMEOUT_S": "1",
+        "UNSLOTH_STUDIO_HOME": str(tmp_path / "home"),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+    }
+    run = subprocess.run(
+        [sys.executable, "-c", probe], env = env, capture_output = True, text = True, timeout = 120
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip().splitlines()[-1].split() == ["None", "True"]
