@@ -1140,7 +1140,28 @@ def test_an_update_reclaims_only_the_copies_it_superseded(monkeypatch, tmp_path)
     a = repo / "snapshots" / ("a" * 40)
     # The older root went; every file the root job skips, and every precision folder, stayed.
     assert not any((a / name).exists() for name in ("config.json", "model.safetensors", *old))
-    assert all((a / name).exists() for name in (*eight, *others))
+    _missing = [n for n in (*eight, *others) if not (a / n).exists()]
+    if _missing:
+        import os as _os
+        from hub.services.models.deletion import _snapshot_blob_reference_counts as _rc
+
+        _lines = [
+            f"missing={_missing}",
+            "blobs="
+            + repr(
+                sorted(
+                    (b.name[:8], b.read_bytes() if b.exists() else None)
+                    for b in (repo / "blobs").iterdir()
+                )
+            ),
+        ]
+        for _l in sorted((repo / "snapshots").rglob("*")):
+            if _l.is_symlink():
+                _lines.append(
+                    f"{_l.relative_to(repo)} -> {_os.readlink(_l)!r} exists={_l.exists()} res={_l.resolve()}"
+                )
+        _lines.append("counts=" + repr({str(k): v for k, v in _rc(repo).items()}))
+        raise AssertionError("WINDIAG\n" + "\n".join(_lines))
     assert blobs() == {b"{}", b"e", b"f2", b"r2", b"m2", b"q2", *others.values()}
     # A repo not named as MLX keeps today's behaviour.
     assert w._reclaim_replaced_mlx_root("o/plain-model") is None
