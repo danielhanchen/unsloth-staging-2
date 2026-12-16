@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from core.inference._html_to_md import html_to_markdown
+from core.inference.tools import _render_page
+
+_FAQ = {
+    "Can I upgrade only myself?": "Upgrades apply to the whole Workspace.",
+    "What payment methods do you accept?": "All major credit cards.",
+    "What is your refund policy?": "A full refund within 30 days.",
+}
+_INTRO = " ".join(f"Pricing sentence {i} about the plans on offer." for i in range(8))
+
+
+def _faq_page(trigger: str, hide: str) -> str:
+    items = "".join(
+        f'<div class="faq-item"><{trigger} type="button" aria-expanded="{i == 0}" aria-controls="a{i}">'
+        f'<span>{question}</span><svg><path d="M0 0"/></svg></{trigger.split()[0]}>'
+        f'<div id="a{i}"{"" if i == 0 else hide}><p>{answer}</p></div></div>'
+        for i, (question, answer) in enumerate(_FAQ.items())
+    )
+    return (
+        "<html><body><main><h1>Pricing</h1>"
+        f"<p>{_INTRO}</p><h2>Frequently asked questions</h2><div>{items}</div>"
+        "<p>Free forever. No credit card.</p></main></body></html>"
+    )
+
+
+def _assert_faq_in_order(out: str) -> None:
+    at = 0
+    for question, answer in _FAQ.items():
+        q = out.index(question, at)
+        at = out.index(answer, q)
+    assert at < out.index("Free forever.")
+
+
+@pytest.mark.parametrize("trigger", ["button", 'div role="button"'])
+@pytest.mark.parametrize("hide", [" hidden", ' style="display:none"', ' aria-hidden="true"'])
+@pytest.mark.parametrize("main_content", [True, False])
+def test_accordion_questions_and_collapsed_answers_are_read(trigger, hide, main_content):
+    _assert_faq_in_order(html_to_markdown(_faq_page(trigger, hide), main_content = main_content))
+
+
+def test_fetched_faq_page_reaches_the_model_with_every_question_and_answer():
+    page = ("html", "https://example.com/pricing", _faq_page("button", " hidden"))
+    _assert_faq_in_order(_render_page(page, 20000))
+
+
+def test_menus_and_plain_buttons_stay_dropped():
+    html = (
+        f"<main><p>{_INTRO}</p>"
+        '<button aria-expanded="false" aria-haspopup="menu" aria-controls="m">Products</button>'
+        '<ul id="m" hidden><li>Menu entry</li></ul>'
+        '<button aria-expanded="false">Tooltip</button><button>Sign up</button>'
+        '<div id="other" hidden><p>Unrelated hidden text.</p></div>'
+        "<h4><span>Create Artifacts</span>"
+        '<button aria-expanded="false" aria-controls="x">More information</button></h4>'
+        '<div id="x"><p>Body text.</p></div>'
+        "<table><tr><th>Plan</th><th>Price</th></tr><tr><td>Mail"
+        '<button aria-expanded="false" aria-controls="r">Expand features</button></td><td>$4</td></tr>'
+        "</table></main>"
+    )
+    out = html_to_markdown(html, main_content = True)
+    assert "#### Create Artifacts" in out
+    assert "Body text." in out
+    assert "| Mail | $4 |" in out
+    for dropped in (
+        "Products",
+        "Menu entry",
+        "Tooltip",
+        "Sign up",
+        "Unrelated",
+        "More information",
+        "Expand features",
+    ):
+        assert dropped not in out
+
+
+@pytest.mark.parametrize(
+    "button",
+    [
+        '<button hidden aria-expanded="false" aria-controls="old">Question</button>',
+        '<div hidden><button aria-expanded="false" aria-controls="old">Question</button></div>',
+        '<div style="display:none"><button aria-expanded="false" aria-controls="old">Q</button></div>',
+    ],
+)
+@pytest.mark.parametrize("main_content", [True, False])
+def test_hidden_trigger_does_not_reveal_its_panel(button, main_content):
+    html = f'<main><p>{_INTRO}</p>{button}<div id="old" hidden><p>Old answer</p></div></main>'
+    assert "Old answer" not in html_to_markdown(html, main_content = main_content)
+
+
+@pytest.mark.parametrize("main_content", [True, False])
+def test_unclosed_hidden_trigger_keeps_following_content(main_content):
+    html = (
+        f"<main><p>{_INTRO}</p>"
+        '<button hidden aria-expanded="false" aria-controls="a">Old<button>Next</button>'
+        "<p>After the buttons.</p></main>"
+    )
+    assert "After the buttons." in html_to_markdown(html, main_content = main_content)
+
+
+@pytest.mark.parametrize("panel", ["<nav", "<div"])
+@pytest.mark.parametrize("main_content", [True, False])
+def test_menu_toggle_does_not_block_the_noscript_fallback(panel, main_content):
+    html = (
+        '<html><body><button aria-expanded="false" aria-controls="navigation">Menu</button>'
+        f'{panel} id="navigation" hidden><nav><a href="/">Home</a></nav></{panel[1:]}>'
+        f'<div id="root"></div><noscript><article><p>{_INTRO}</p></article></noscript></body></html>'
+    )
+    assert "Pricing sentence 7" in html_to_markdown(html, main_content = main_content)
+
+
+def test_disclosed_article_does_not_replace_the_main_content():
+    answer = " ".join(f"Answer sentence {i} explains the refund terms." for i in range(8))
+    html = (
+        f"<html><body><main><h1>Pricing</h1><p>{_INTRO}</p>"
+        '<button aria-expanded="false" aria-controls="a">What is your refund policy?</button>'
+        f'<article id="a" hidden><p>{answer}</p></article>'
+        "<p>Free forever. No credit card.</p></main></body></html>"
+    )
+    out = html_to_markdown(html, main_content = True)
+    for kept in (
+        "Pricing sentence 0",
+        "What is your refund policy?",
+        "Answer sentence 7",
+        "Free forever.",
+    ):
+        assert kept in out
+
+
+def test_heading_question_in_a_disclosed_panel_survives_an_article_pass():
+    import core.inference._html_to_md as h2m
+
+    html = (
+        f"<html><body><main><h1>Help</h1><p>{_INTRO}</p>"
+        '<button aria-expanded="false" aria-controls="p">Billing</button>'
+        '<div id="p" hidden><h3><button aria-expanded="false" aria-controls="q">Inner question</button></h3>'
+        '<div id="q"><p>Inner answer.</p></div></div>'
+        f"<article><p>Short card.</p></article><p>{_INTRO}</p></main></body></html>"
+    )
+    h2m._TITLE_BUTTON_CACHE.clear()
+    assert "### Inner question\n\nInner answer." in html_to_markdown(html, main_content = True)
+
+
+@pytest.mark.parametrize("main_content", [True, False])
+def test_many_menu_toggles_do_not_block_the_noscript_fallback(main_content):
+    toggles = "".join(
+        f'<button aria-expanded="false" aria-controls="n{i}">Menu section number {i}</button>'
+        f'<nav id="n{i}" hidden><a href="/{i}">Link</a></nav>'
+        for i in range(15)
+    )
+    html = (
+        f'<html><body>{toggles}<div id="root"></div>'
+        f"<noscript><article><p>{_INTRO}</p></article></noscript></body></html>"
+    )
+    assert "Pricing sentence 7" in html_to_markdown(html, main_content = main_content)
+
+
+def test_unterminated_noscript_starts_stay_linear():
+    import time
+
+    label = "Menu " * 60
+    html = (
+        f'<button aria-expanded="false" aria-controls="n">{label}</button>' + "<noscript>x" * 8000
+    )
+    started = time.perf_counter()
+    html_to_markdown(html, main_content = True)
+    assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize("main_content", [True, False])
+def test_header_menu_toggle_stays_dropped(main_content):
+    html = (
+        '<html><body><header><a href="/">Logo</a>'
+        '<button aria-expanded="false" aria-controls="mm">Open main menu</button>'
+        '<div id="mm" hidden><ul><li><a href="/p">Products</a></li></ul></div></header>'
+        f"<p>{_INTRO}</p></body></html>"
+    )
+    out = html_to_markdown(html, main_content = main_content)
+    assert "Open main menu" not in out and "Products" not in out
+    assert "Pricing sentence 7" in out
+
+
+@pytest.mark.parametrize("main_content", [True, False])
+def test_table_row_expander_keeps_its_row_hidden(main_content):
+    html = (
+        f"<html><body><p>{_INTRO}</p><table><tr><th>Name</th></tr>"
+        '<tr><td>Mail<button aria-expanded="false" aria-controls="r">Expand</button></td></tr>'
+        '<tr id="r" hidden><td>Secret row</td></tr></table></body></html>'
+    )
+    out = html_to_markdown(html, main_content = main_content)
+    assert "Secret row" not in out and "Expand" not in out
+
+
+@pytest.mark.parametrize("main_content", [True, False])
+def test_panel_inside_heading_keeps_its_question(main_content):
+    import core.inference._html_to_md as h2m
+
+    html = (
+        f"<html><body><p>{_INTRO}</p><h3>"
+        '<button aria-expanded="false" aria-controls="a">Question</button>'
+        '<span id="a" hidden>Answer</span></h3><p>After.</p></body></html>'
+    )
+    h2m._TITLE_BUTTON_CACHE.clear()
+    assert "### Question" in html_to_markdown(html, main_content = main_content)

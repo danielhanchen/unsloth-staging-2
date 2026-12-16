@@ -132,6 +132,16 @@ def _span_attr(attr_dict: dict, name: str) -> int:
     return value if value >= 0 else 1
 
 
+def _disclosure_targets(tag: str, attr_dict: dict) -> list[str]:
+    if (
+        (tag != "button" and not _has_role(attr_dict, "button"))
+        or "aria-expanded" not in attr_dict
+        or (attr_dict.get("aria-haspopup") or "false").strip().lower() != "false"
+    ):
+        return []
+    return (attr_dict.get("aria-controls") or "").split()
+
+
 def _is_aria_heading(attr_dict: dict) -> bool:
     """Any role token counts: WAI-ARIA's first-token rule needs the full role table, so match loosely."""
     role = attr_dict.get("role")
@@ -1102,6 +1112,8 @@ class _MarkdownRenderer(HTMLParser):
         self.tab_labels: dict[str, str] = {}  # tab id -> its text, from _TabLabelScan
         self.panel_labels: dict[str, str] = {}
         self.order_labels: dict[tuple[int, int], str] = {}
+        self._disclosure_panels: set[str] = set()
+        self.scope_hid_disclosure = False
         self._title_scan: _TitleButtonScan | None = None
         self._site_links = site_links
         self._out: list[str] = []
@@ -1956,8 +1968,12 @@ class _MarkdownRenderer(HTMLParser):
         tag = tag.lower()
         attr_dict = dict(attrs)
         hidden = aria_heading = None
+        if self._disclosure_panels and attr_dict.get("id") in self._disclosure_panels:
+            hidden = False
         if self._title_scan is not None:
-            hidden = bool(attr_dict) and _is_hidden_element(attr_dict)
+            # a panel inside the heading stays hidden to the scan, or it outvotes its own title
+            if hidden is None or self._heading_marks:
+                hidden = bool(attr_dict) and _is_hidden_element(attr_dict)
             aria_heading = bool(attr_dict) and _is_aria_heading(attr_dict)
             self._title_scan.starttag(tag, attr_dict, self.getpos(), hidden, aria_heading)
         title_button = (
@@ -2017,7 +2033,22 @@ class _MarkdownRenderer(HTMLParser):
         if self._in_table:
             self._prepare_table_start(tag)
 
-        if tag in _SKIP_TAGS and not (title_button and self._heading_marks):
+        disclosure = _disclosure_targets(tag, attr_dict) if attr_dict else []
+        # header toggles are site menus; table row expanders stay dropped with their button
+        if disclosure and (
+            self._hidden_marks
+            or (_is_hidden_element(attr_dict) if hidden is None else hidden)
+            or self._in_table
+            or self._open_at.get("header")
+        ):
+            disclosure = []
+        elif disclosure and self._text_suppressed():
+            self.scope_hid_disclosure = True
+            disclosure = []
+        self._disclosure_panels.update(disclosure)
+        if tag in _SKIP_TAGS and not (
+            (title_button and self._heading_marks) or (disclosure and not self._heading_marks)
+        ):
             if tag == "math" and not self._text_suppressed() and not _is_hidden_element(attr_dict):
                 self._math = [[]]
                 self._math_tex = (attr_dict.get("alttext") or "").strip()
@@ -2652,9 +2683,11 @@ def _new_renderer(
     renderer = build(frozenset(), scan)
     scan.finish()
     keep = frozenset(scan.keep)
-    if len(_TITLE_BUTTON_CACHE) >= _TITLE_BUTTON_CACHE_SIZE:
-        _TITLE_BUTTON_CACHE.clear()  # safe under concurrent fetches, unlike evicting one by one
-    _TITLE_BUTTON_CACHE[key] = keep
+    # a panel hidden only by this pass's scope was not scanned, so a wider pass must scan again
+    if not renderer.scope_hid_disclosure:
+        if len(_TITLE_BUTTON_CACHE) >= _TITLE_BUTTON_CACHE_SIZE:
+            _TITLE_BUTTON_CACHE.clear()  # safe under concurrent fetches, unlike evicting one by one
+        _TITLE_BUTTON_CACHE[key] = keep
     # only a page that has accordion titles pays a second pass
     return build(keep, None) if keep else renderer
 
@@ -2881,6 +2914,9 @@ _MAIN_START = re.compile(r"<main", re.IGNORECASE)
 # absent text = no generated span cells, so a pass needs no span-free scoring re-render
 _SPAN_ATTR = re.compile(r"(?:col|row)span", re.IGNORECASE)
 _NOSCRIPT_TAG = re.compile(r"<(/?)noscript\b", re.IGNORECASE)
+# a page whose only text is disclosure labels still falls back to its noscript copy
+_ARIA_EXPANDED = re.compile(r"\baria-expanded\b", re.IGNORECASE)
+_ANY_TAG = re.compile(r"<[^<>]*>")
 # html.unescape raises past int()'s digit limit (never below 640), leading zeros included.
 _LONG_DECIMAL_REF = re.compile(r"&#([0-9]{641,})")
 
@@ -2891,19 +2927,22 @@ def _short_decimal_ref(match: re.Match[str]) -> str:
     return "&#" + (digits if len(digits) < 8 else "65533")
 
 
-def html_to_markdown(
-    source_html: str,
-    *,
-    main_content: bool = False,
-    site_links: SiteLinks | None = None,
-    max_span_chars: int | None = None,
+def _noscript_text_chars(source_html: str) -> int:
+    total = 0
+    start = None
+    for match in _NOSCRIPT_TAG.finditer(source_html):
+        if not match.group(1):
+            start = match.end() if start is None else start
+        elif start is not None:
+            body = source_html[start : match.start()]
+            total += len("".join(_ANY_TAG.sub(" ", body).split()))
+            start = None
+    return total
+
+
+def _render_body(
+    source_html: str, main_content: bool, site_links: SiteLinks | None, span_limit: int
 ) -> str:
-    """convert HTML to Markdown; main_content prefers a dominant article or main subtree, site_links records same-site links without changing output, and max_span_chars limits generated table cells."""
-    source_html = source_html.replace("\r\n", "\n").replace("\r", "\n")
-    source_html = _LONG_DECIMAL_REF.sub(_short_decimal_ref, source_html)
-    span_limit = 2 * len(source_html)
-    if max_span_chars is not None:
-        span_limit = min(span_limit, max_span_chars)
     rendered = ""
     full_rendered = ""
     if main_content:
@@ -2950,7 +2989,36 @@ def html_to_markdown(
             rendered = full_rendered
     else:
         rendered = _render(source_html, None, site_links = site_links, span_char_limit = span_limit)
-    if not rendered.strip() and _NOSCRIPT_TAG.search(source_html):
+    return rendered
+
+
+def html_to_markdown(
+    source_html: str,
+    *,
+    main_content: bool = False,
+    site_links: SiteLinks | None = None,
+    max_span_chars: int | None = None,
+) -> str:
+    """convert HTML to Markdown; main_content prefers a dominant article or main subtree, site_links records same-site links without changing output, and max_span_chars limits generated table cells."""
+    source_html = source_html.replace("\r\n", "\n").replace("\r", "\n")
+    source_html = _LONG_DECIMAL_REF.sub(_short_decimal_ref, source_html)
+    span_limit = 2 * len(source_html)
+    if max_span_chars is not None:
+        span_limit = min(span_limit, max_span_chars)
+    rendered = _render_body(source_html, main_content, site_links, span_limit)
+    if _NOSCRIPT_TAG.search(source_html) and (
+        not rendered.strip()
+        or (
+            _ARIA_EXPANDED.search(source_html) is not None
+            and (
+                _visible_chars(rendered) < _MIN_MAIN_CONTENT_CHARS
+                or _noscript_text_chars(source_html) >= _MIN_MAIN_CONTENT_CHARS
+            )
+            and not _render_body(
+                _ARIA_EXPANDED.sub("data-expanded", source_html), main_content, None, span_limit
+            ).strip()
+        )
+    ):
         # read whole: scoped, a link card's <article> inside one post would stand in for the thread
         exposed = _NOSCRIPT_TAG.sub(r"<\1div", source_html)
         if main_content:
