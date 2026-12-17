@@ -175,6 +175,16 @@ def modes(materials: list[str], lens_modes: list[str]) -> list[dict]:
             "expect": [f"data-palette={cov.PALETTE_MEASURED}"],
         }
     )
+    for palette in cov.PALETTE_EFFECTS:
+        out.append(
+            {
+                "name": cov.palette_mode(palette),
+                "base": "default",
+                # Holiday palettes only stay on (and dress the app) in season (holiday/season.ts).
+                "set": {**DEFAULT, "palette": palette, "season": "christmas"},
+                "expect": [f"data-palette={palette}"],
+            }
+        )
     out.append(
         {
             "name": f"{GLASS}+strength-max",
@@ -990,6 +1000,26 @@ def auth_token(claims: dict | None = None) -> str:
     return f"gate.{payload}.gate"
 
 
+# Out of season the app swaps a holiday palette back to the normal theme (holiday-store.ts
+# useHolidaySeason) and drops its decor, so a holiday mode runs on a clock in the Christmas phase
+# (season.ts phaseOn: Dec 1 - Jan 6): unchanged when the real date is in it, else Dec 20 of this year.
+# The clock keeps ticking; only Date moves (performance.now and timers are untouched).
+CHRISTMAS_SHIM = """(() => {
+  const Real = Date;
+  const now = new Real();
+  const m = now.getMonth(), d = now.getDate();
+  if (m === 11 || (m === 0 && d <= 6)) return;
+  const offset = new Real(now.getFullYear(), 11, 20, 12).getTime() - now.getTime();
+  const shifted = () => Real.now() + offset;
+  // A Proxy, not a subclass: Date() called without new must still return a string.
+  globalThis.Date = new Proxy(Real, {
+    construct: (t, a, nt) => Reflect.construct(t, a.length ? a : [shifted()], nt),
+    apply: () => new Real(shifted()).toString(),
+    get: (t, p, r) => (p === "now" ? shifted : Reflect.get(t, p, r)),
+  });
+})"""
+
+
 def material_storage(mode: dict) -> str:
     state = {
         "material": mode["material"],
@@ -1069,6 +1099,8 @@ class Page:
             init["unsloth_appearance_customization"] = custom_storage(mode["set"]["custom"])
         if mode["set"].get("palette"):
             init["palette"] = mode["set"]["palette"]
+        if mode["set"].get("season") == "christmas":
+            self.ctx.add_init_script(f"{CHRISTMAS_SHIM}()")
         self.ctx.add_init_script(
             "(() => { const v = %s; for (const k in v) localStorage.setItem(k, v[k]); })()"
             % json.dumps(init)
@@ -1114,6 +1146,15 @@ class Page:
                     raise RuntimeError(
                         f"mode {mode['name']}: the blurred wallpaper never baked (live filter still on the artwork)"
                     ) from exc
+        if mode["set"].get("season") == "christmas":
+            # data-palette is set from localStorage before the app reads the clock, so check the clock.
+            clock = page.evaluate(
+                "() => { const n = new Date(); return [n.getMonth(), n.getDate()]; }"
+            )
+            if not (clock[0] == 11 or (clock[0] == 0 and clock[1] <= 6)):
+                raise RuntimeError(
+                    f"mode {mode['name']}: page clock {clock} is out of the Christmas phase"
+                )
         if mode.get("expect"):
             # A setting that did not reach the page would measure the default look and pass silently.
             want = list(mode["expect"])
