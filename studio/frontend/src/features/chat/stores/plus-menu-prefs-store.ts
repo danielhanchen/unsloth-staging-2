@@ -25,7 +25,9 @@ export type PlusMenuItemId =
   | "exportChat"
   | "projects"
   | "characters"
-  | "assistants";
+  | "assistants"
+  | "connectedApps"
+  | "skillList";
 
 export type PlusMenuHeadingId = `heading:${string}`;
 export type PlusMenuEntry = PlusMenuItemId | PlusMenuHeadingId;
@@ -76,6 +78,8 @@ export const PLUS_MENU_ORDER: PlusMenuEntry[] = [
   "assistants",
   "compareChat",
   "exportChat",
+  "connectedApps",
+  "skillList",
 ];
 
 // A menu still on the first headed default moves to the current one.
@@ -108,12 +112,18 @@ const DEFAULT_PINS: Record<PlusMenuItemId, boolean> = {
   exportChat: true,
   characters: true,
   assistants: true,
+  connectedApps: true,
+  skillList: true,
 };
 
 export function plusMenuAtDefaults(
   pins: Record<PlusMenuItemId, boolean>,
   order: readonly PlusMenuEntry[],
-  look: { showDescriptions?: boolean; widthPercent?: number; headingLabels?: Record<string, string> } = {},
+  look: {
+    showDescriptions?: boolean;
+    widthPercent?: number;
+    headingLabels?: Record<string, string>;
+  } = {},
 ): boolean {
   return (
     look.showDescriptions !== false &&
@@ -284,7 +294,11 @@ export interface PlusMenuPrefsState {
   togglePinnedPrompt: (id: string) => void;
   pinnedListIds: string[];
   togglePinnedList: (id: string) => void;
+  /** Connected app server ids, most recently used first. */
+  recentConnectorIds: string[];
 }
+
+const RECENT_CONNECTORS_MAX = 30;
 
 export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
   persist(
@@ -352,6 +366,7 @@ export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
             ? state.pinnedPromptIds.filter((x) => x !== id)
             : [...state.pinnedPromptIds, id],
         })),
+      recentConnectorIds: [],
       pinnedListIds: [],
       togglePinnedList: (id) =>
         set((state) => ({
@@ -384,6 +399,9 @@ export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
           layout: typeof saved?.layout === "number" ? saved.layout : current.layout,
           pinnedPromptIds: saved?.pinnedPromptIds ?? [],
           pinnedListIds: saved?.pinnedListIds ?? [],
+          recentConnectorIds: Array.isArray(saved?.recentConnectorIds)
+            ? saved.recentConnectorIds.filter((id): id is string => typeof id === "string").slice(0, RECENT_CONNECTORS_MAX)
+            : [],
         };
       },
     },
@@ -391,3 +409,36 @@ export const usePlusMenuPrefsStore = create<PlusMenuPrefsState>()(
 );
 
 syncAcrossWindows(usePlusMenuPrefsStore);
+
+export function noteConnectorUse(serverId: string): void {
+  const recent = usePlusMenuPrefsStore.getState().recentConnectorIds;
+  if (recent[0] === serverId) return;
+  usePlusMenuPrefsStore.setState({
+    recentConnectorIds: [serverId, ...recent.filter((id) => id !== serverId)].slice(0, RECENT_CONNECTORS_MAX),
+  });
+}
+
+export function mcpToolServerId(toolName: unknown): string | null {
+  if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return null;
+  const id = toolName.slice(5).split("__")[0];
+  return id || null;
+}
+
+export function noteMcpToolUse(toolName: unknown): void {
+  const id = mcpToolServerId(toolName);
+  if (id) noteConnectorUse(id);
+}
+
+/** Connected apps and the skill list render as their own section wherever they sit in the order. */
+export const PLUS_MENU_SECTIONS: ReadonlySet<string> = new Set(["connectedApps", "skillList"]);
+
+export function plusRowSegments(rows: readonly string[]): { section: boolean; keys: string[] }[] {
+  const segments: { section: boolean; keys: string[] }[] = [];
+  for (const key of rows) {
+    const section = PLUS_MENU_SECTIONS.has(key);
+    const last = segments[segments.length - 1];
+    if (!section && last && !last.section) last.keys.push(key);
+    else segments.push({ section, keys: [key] });
+  }
+  return segments;
+}

@@ -287,3 +287,59 @@ test("Slack imports only a labelled client pair", () => {
   assert.equal(parseSlackCredentials("Client ID: 123.456\nSigning Secret: " + secret), null);
   assert.equal(parseSlackCredentials("Client ID: 123.456\nClient Secret: " + secret + "\nOther"), null);
 });
+
+test("the + menu suggests Gmail, Drive, Calendar, Docs, Slack and Discord until each is added", async () => {
+  const { menuSuggestedConnectors } = await import("../src/features/connectors/connector-model.ts");
+  const entry = (id: string, category = "popular") => ({
+    id, name: id, description: `${id} things. More.`, category, url: `https://${id}.example/mcp`, auth: "oauth",
+    docs_url: null, token_header: null, token_prefix: null, token_hint: null, token_url: null, needs_client: false, client_hint: null,
+  });
+  const catalog = [entry("notion"), entry("discord"), entry("slack"), entry("gmail", "google"), entry("google-drive", "google")] as never[];
+  assert.deepEqual(menuSuggestedConnectors([], catalog).map((e: { id: string }) => e.id), ["gmail", "google-drive", "slack", "discord"]);
+  const slack = { id: "s", display_name: "Slack", url: "https://slack.example/mcp", headers: {}, is_enabled: true, use_oauth: true, connector_id: "slack" } as never;
+  assert.deepEqual(menuSuggestedConnectors([slack], catalog).map((e: { id: string }) => e.id), ["gmail", "google-drive", "discord"]);
+  assert.deepEqual(menuSuggestedConnectors([], catalog, "disc").map((e: { id: string }) => e.id), ["discord"]);
+});
+
+test("an app not yet added says Add, in the + menu, its add page and the Google page", () => {
+  assert.equal(en.settings.connectors.add, "Add");
+  assert.match(readSrc("features/connectors/connector-connect.tsx"), /: !editing\s*\? t\("settings\.connectors\.add"\)/);
+  assert.match(readSrc("features/connectors/google-workspace.tsx"), /data-google-connect=\{entry\.id\}\s*>\s*\{t\("settings\.connectors\.add"\)\}/);
+  assert.match(readSrc("features/chat/mcp-composer-button.tsx"), /data-mcp-suggested=\{entry\.id\}[\s\S]{0,400}t\("settings\.connectors\.add"\)/);
+});
+
+test("the + menu shows the 5 most recently used apps, and drops the suggestions once 2 apps are added", async () => {
+  const { rankMenuConnectors, menuSuggestedConnectors } = await import("../src/features/connectors/connector-model.ts");
+  const server = (id: string) => ({ id, display_name: id, url: `https://${id}.example/mcp`, headers: {}, is_enabled: true, use_oauth: true }) as never;
+  const rows = ["a", "b", "c", "d", "e", "f", "g"].map((id) => ({ server: server(id) as { id: string } }));
+  assert.deepEqual(rankMenuConnectors(rows as never[], ["f", "c"]).map((r: { server: { id: string } }) => r.server.id), ["f", "c", "a", "b", "d"]);
+  assert.equal(rankMenuConnectors(rows as never[], [], "x").length, 7);
+  const entry = (id: string) => ({ id, name: id, description: "x", category: "popular", url: `https://${id}.example/mcp`, auth: "oauth" }) as never;
+  const catalog = [entry("slack"), entry("discord")];
+  assert.equal(menuSuggestedConnectors([server("a")], catalog).length, 2);
+  assert.equal(menuSuggestedConnectors([server("a"), server("b")], catalog).length, 0);
+  assert.equal(menuSuggestedConnectors([server("a"), server("b")], catalog, "slack").length, 1);
+});
+
+test("a tool call or a menu pick marks a connected app as used", async () => {
+  const { mcpToolServerId } = await import("../src/features/chat/stores/plus-menu-prefs-store.ts");
+  assert.equal(mcpToolServerId("mcp__abc123__search"), "abc123");
+  assert.equal(mcpToolServerId("web_search"), null);
+  assert.match(readSrc("features/chat/api/chat-adapter.ts"), /if \(toolEvent\.type === "tool_start"\) noteMcpToolUse\(toolEvent\.tool_name\);/);
+  assert.match(readSrc("features/chat/mcp-composer-button.tsx"), /if \(opts\.existing\) noteConnectorUse\(opts\.existing\.id\);/);
+});
+
+test("the MCP submenu lists what is on and local servers; examples that are off sit under More; apps live in Connected apps", () => {
+  const src = readSrc("features/chat/mcp-composer-button.tsx");
+  assert.match(src, /const localServers = customServers\.filter\(\(server\) => !isRemoteServer\(server\)\);/);
+  assert.match(src, /\{shownPresets\.map\(renderPresetRow\)\}\s*\{blenderEnabled \? renderBlenderRow\(\) : null\}\s*\{editorIds\.filter\(editorEnabled\)\.map\(renderEditorRow\)\}\s*\{localServers\.map/);
+  assert.match(src, /<McpMoreSubContent>\s*\{morePresets\.map\(renderPresetRow\)\}\s*\{blenderEnabled \? null : renderBlenderRow\(\)\}/);
+});
+
+test("with apps added, the MCP submenu lists the recent ones under their own Connected apps heading", () => {
+  const src = readSrc("features/chat/mcp-composer-button.tsx");
+  assert.match(src, /const appRows = renderAppRows\("", true\);/);
+  assert.match(src, /\{appRows\.length > 0 \? \(\s*<>\s*<DropdownMenuSeparator \/>\s*<DropdownMenuLabel>\{t\("settings\.tabs\.connectors"\)\}<\/DropdownMenuLabel>\s*\{appRows\}/);
+  assert.match(src, /data-mcp-connectors="">\s*\{t\("settings\.connectors\.manageApps"\)\}/);
+  assert.equal(en.settings.connectors.manageApps, "Manage connected apps");
+});
