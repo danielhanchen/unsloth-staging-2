@@ -70,6 +70,7 @@ _HERMES_ENV_KEY = "UNSLOTH_API_KEY"
 _HERMES_PROVIDER = "unsloth-studio"
 _HERMES_LEGACY_PROVIDER = "unsloth"
 _HERMES_MCP_MANIFEST = "unsloth_mcp_servers.json"
+_HERMES_USER_FILES = ("memories", "skills", "SOUL.md")
 # Skip the installer's interactive setup wizard: `unsloth start hermes` runs this hint unattended and then writes its own session-scoped Hermes config, so the wizard's global API-key/model prompts would block the launch and point the user at a different provider than the one Unsloth just configured. Both installers expose a skip flag: `-SkipSetup` (PowerShell) and `--skip-setup` (POSIX, passed to the piped script via `bash -s --`). Pin both the fetched script and the repository checkout it performs to the same full commit so a later change to either upstream branch cannot silently replace code that Unsloth executes with the user's privileges.
 _HERMES_INSTALL_COMMIT = "f1af945f6c576eccb126fa955edc9be258b33020"
 _HERMES_INSTALL_BASE = (
@@ -7243,7 +7244,8 @@ def _hermes_mcp_servers(home: Path) -> Optional[dict]:
     return servers if isinstance(servers, dict) else {}
 
 
-def _with_user_hermes_mcp_servers(config: dict, home: Path) -> None:
+def _hermes_source_home(home: Path) -> Optional[tuple]:
+    """(user home, configured root, recipe home) Hermes reads natively, or None when that is `home` itself."""
     home_key = home.resolve(strict = False)
     configured = os.environ.get("HERMES_HOME", "").strip()
     built = None
@@ -7258,7 +7260,16 @@ def _with_user_hermes_mcp_servers(config: dict, home: Path) -> None:
         configured = ""
         source = _hermes_user_home()
         if source.resolve(strict = False) == home_key:
-            return
+            return None
+    return source, configured, built
+
+
+def _with_user_hermes_mcp_servers(config: dict, home: Path) -> None:
+    found = _hermes_source_home(home)
+    if found is None:
+        return
+    source, configured, built = found
+    home_key = home.resolve(strict = False)
     servers = _hermes_mcp_servers(source)
     if servers is None:
         return
@@ -7288,6 +7299,73 @@ def _with_user_hermes_mcp_servers(config: dict, home: Path) -> None:
         json.dumps({"origin": configured, "servers": sorted(servers), "env": owned}) + "\n",
         encoding = "utf-8",
     )
+
+
+def _is_hermes_link(path: Path, entry: Path) -> bool:
+    try:
+        return path.samefile(entry)
+    except OSError:
+        return False
+
+
+def _adopt_hermes_entries(old: Path, entry: Path) -> None:
+    # Files learned in a saved home move to the user's home; the user's copy wins a clash.
+    if not os.path.lexists(entry):
+        if old.is_dir():
+            shutil.copytree(old, entry, symlinks = True)
+        else:
+            shutil.copy2(old, entry, follow_symlinks = False)
+    elif (
+        old.is_dir()
+        and entry.is_dir()
+        and not old.is_symlink()
+        and not (entry / "SKILL.md").exists()
+    ):
+        # Merge skill categories, never two versions of one skill.
+        for child in old.iterdir():
+            _adopt_hermes_entries(child, entry / child.name)
+
+
+def _link_hermes_user_files(home: Path, source: Path) -> None:
+    """Point the session's memories, skills and SOUL.md at the user's Hermes home so they are read and kept."""
+    for name in _HERMES_USER_FILES:
+        entry, target = source / name, home / name
+        try:
+            if name != "SOUL.md":
+                entry.mkdir(parents = True, exist_ok = True, mode = 0o700)
+            if _is_hermes_link(target, entry):
+                continue
+            if target.is_symlink() or _is_junction(target):
+                # A link left by an earlier launch, e.g. for another profile.
+                target.unlink()
+            elif os.path.lexists(target):
+                # A saved home from before this change keeps what Hermes learned there.
+                if not (
+                    name == "SOUL.md"
+                    and entry.is_file()
+                    and target.read_bytes() == entry.read_bytes()
+                ):
+                    _adopt_hermes_entries(target, entry)
+                    backup, n = target.with_name(f"{name}.unsloth-old"), 1
+                    while os.path.lexists(backup):
+                        backup, n = target.with_name(f"{name}.unsloth-old{n}"), n + 1
+                    target.rename(backup)
+                    typer.echo(f"Warning: moved {target} to {backup}.", err = True)
+                else:
+                    target.unlink()
+            if not entry.exists():
+                continue
+            try:
+                target.symlink_to(entry, target_is_directory = entry.is_dir())
+            except OSError:
+                # Windows without symlink rights: junctions for directories, hard links for files.
+                if entry.is_dir():
+                    if not _create_directory_junction(entry, target):
+                        raise
+                else:
+                    os.link(entry, target)
+        except OSError as exc:
+            typer.echo(f"Warning: couldn't link {entry} into the Hermes session: {exc}", err = True)
 
 
 def _hermes_env_key(line: str) -> str:
@@ -9830,14 +9908,18 @@ def hermes(
             )
         return
     with _session_config("hermes", launch, persist = persist) as home:
-        # HERMES_HOME relocates hermes' whole home dir (config.yaml, sessions, state) like CODEX_HOME, so the user's ~/.hermes is left untouched for the session.
-        write_hermes_config(
-            base,
-            entry,
-            home / "config.yaml",
-            server_options.request_body(),
-            keep_mcp_servers = True,
-        )
+        # HERMES_HOME relocates hermes' whole home dir (config.yaml, sessions, state) like CODEX_HOME; only the user's memories, skills and SOUL.md are shared.
+        with _locked_file(home / ".setup.lock"):
+            write_hermes_config(
+                base,
+                entry,
+                home / "config.yaml",
+                server_options.request_body(),
+                keep_mcp_servers = True,
+            )
+            found = _hermes_source_home(home)
+            if found is not None:
+                _link_hermes_user_files(home, found[0])
         env = {_HERMES_ENV_KEY: key, "HERMES_HOME": str(home)}
         _run(base, entry, env, command, launch = launch, install_hint = install_hint)
 

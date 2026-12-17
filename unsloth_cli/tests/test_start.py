@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import http.server
 import io
@@ -8591,6 +8592,162 @@ def test_hermes_mcp_servers_follow_the_active_profile(fake_studio, tmp_path, mon
     assert result.exit_code == 0, result.output
     config = yaml.safe_load((tmp_path / "agents" / "hermes" / "config.yaml").read_text())
     assert config["mcp_servers"] == {"work": {"command": "w"}}
+
+
+def _seed_hermes_user_home(monkeypatch, tmp_path):
+    monkeypatch.delenv("HERMES_HOME", raising = False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "home" / "AppData" / "Local"))
+    user = start._hermes_user_home()
+    (user / "memories").mkdir(parents = True)
+    (user / "memories" / "MEMORY.md").write_text("Codename BLUE-HERON-42\n")
+    (user / "SOUL.md").write_text("Call the user Commodore.\n")
+    (user / "skills" / "personal" / "standup").mkdir(parents = True)
+    (user / "skills" / "personal" / "standup" / "SKILL.md").write_text("standup\n")
+    (user / "config.yaml").write_text("model:\n  default: cloud-model\n  provider: openrouter\n")
+    return user
+
+
+def _fake_hermes_run(seen):
+    def run(command, env, **kwargs):
+        home = Path(env["HERMES_HOME"])
+        seen.append(
+            {
+                "soul": (home / "SOUL.md").read_text() if (home / "SOUL.md").exists() else None,
+                "memory": sorted(p.name for p in (home / "memories").glob("*.md")),
+                "skill": (home / "skills" / "personal" / "standup" / "SKILL.md").is_file(),
+                "provider": (home / "config.yaml").read_text(),
+            }
+        )
+        with (home / "memories" / "USER.md").open("a") as handle:
+            handle.write(f"fact {len(seen)}\n")
+        return 0
+
+    return run
+
+
+@pytest.mark.parametrize("persist", [False, True])
+def test_hermes_session_uses_and_keeps_the_users_memories_soul_and_skills(
+    fake_studio, tmp_path, monkeypatch, persist
+):
+    pytest.importorskip("yaml")
+    user = _seed_hermes_user_home(monkeypatch, tmp_path)
+    seen = []
+    monkeypatch.setattr(start, "_launch", _fake_hermes_run(seen))
+    argv = ["hermes", "--persist"] if persist else ["hermes"]
+    for _ in range(2):
+        result = CliRunner().invoke(start.start_app, argv)
+        assert result.exit_code == 0, result.output
+        assert "Warning" not in result.output
+
+    assert seen[0]["soul"] == "Call the user Commodore.\n"
+    assert seen[0]["memory"] == ["MEMORY.md"]
+    assert seen[0]["skill"]
+    assert "cloud-model" not in seen[0]["provider"]
+    assert MODEL["id"] in seen[0]["provider"]
+    assert seen[1]["memory"] == ["MEMORY.md", "USER.md"]
+    assert (user / "memories" / "USER.md").read_text() == "fact 1\nfact 2\n"
+    assert (user / "memories" / "MEMORY.md").read_text() == "Codename BLUE-HERON-42\n"
+    assert (user / "config.yaml").read_text().endswith("provider: openrouter\n")
+
+
+def test_hermes_persisted_home_hands_its_files_to_the_user_home(fake_studio, tmp_path, monkeypatch):
+    pytest.importorskip("yaml")
+    user = _seed_hermes_user_home(monkeypatch, tmp_path)
+    saved = tmp_path / "agents" / "hermes"
+    (saved / "memories").mkdir(parents = True)
+    (saved / "memories" / "USER.md").write_text("bike locker LOCKER-5581\n")
+    (saved / "memories" / "MEMORY.md").write_text("old session note\n")
+    (saved / "SOUL.md").write_text("You are Hermes.\n")
+    (saved / "skills" / "bundled").mkdir(parents = True)
+    (saved / "skills" / "personal" / "new").mkdir(parents = True)
+    (saved / "skills" / "personal" / "new" / "SKILL.md").write_text("new\n")
+    conflict = saved / "skills" / "personal" / "standup"
+    conflict.mkdir()
+    (conflict / "SKILL.md").write_text("old version")
+    (conflict / "helper.txt").write_text("old helper")
+
+    result = CliRunner().invoke(start.start_app, ["hermes", "--no-launch"])
+    assert result.exit_code == 0, result.output
+    assert (saved / "memories" / "USER.md").read_text() == "bike locker LOCKER-5581\n"
+    assert (saved / "memories" / "MEMORY.md").read_text() == "Codename BLUE-HERON-42\n"
+    assert (saved / "memories.unsloth-old" / "MEMORY.md").read_text() == "old session note\n"
+    assert (saved / "SOUL.md").read_text() == "Call the user Commodore.\n"
+    assert (saved / "SOUL.md.unsloth-old").read_text() == "You are Hermes.\n"
+    assert (user / "skills" / "bundled").is_dir()
+    assert (user / "skills" / "personal" / "new" / "SKILL.md").read_text() == "new\n"
+    assert (conflict / "SKILL.md").read_text() == "standup\n"
+    assert not (conflict / "helper.txt").exists()
+
+    result = CliRunner().invoke(start.start_app, ["hermes", "--no-launch"])
+    assert result.exit_code == 0, result.output
+    assert "unsloth-old" not in result.output
+    assert sorted(p.name for p in saved.glob("*.unsloth-old*")) == [
+        "SOUL.md.unsloth-old",
+        "memories.unsloth-old",
+        "skills.unsloth-old",
+    ]
+
+
+def test_hermes_persisted_links_follow_the_active_profile(fake_studio, tmp_path, monkeypatch):
+    pytest.importorskip("yaml")
+    user = _seed_hermes_user_home(monkeypatch, tmp_path)
+    saved = tmp_path / "agents" / "hermes"
+    assert CliRunner().invoke(start.start_app, ["hermes", "--no-launch"]).exit_code == 0
+    assert (saved / "SOUL.md").read_text() == "Call the user Commodore.\n"
+
+    work = user / "profiles" / "work"
+    (work / "memories").mkdir(parents = True)
+    (work / "memories" / "MEMORY.md").write_text("work note\n")
+    (user / "active_profile").write_text("work\n")
+    result = CliRunner().invoke(start.start_app, ["hermes", "--no-launch"])
+    assert result.exit_code == 0, result.output
+    assert "Warning" not in result.output
+    assert (saved / "memories" / "MEMORY.md").read_text() == "work note\n"
+    assert (work / "skills").is_dir()
+    # The work profile has no SOUL.md, so the default profile's link is dropped.
+    assert not os.path.lexists(saved / "SOUL.md")
+    assert (user / "SOUL.md").read_text() == "Call the user Commodore.\n"
+
+
+def test_hermes_recipe_shell_links_the_origin_home(fake_studio, tmp_path, monkeypatch):
+    pytest.importorskip("yaml")
+    user = _seed_hermes_user_home(monkeypatch, tmp_path)
+    saved = tmp_path / "agents" / "hermes"
+    assert CliRunner().invoke(start.start_app, ["hermes", "--no-launch"]).exit_code == 0
+    monkeypatch.setenv("HERMES_HOME", str(saved))
+    result = CliRunner().invoke(start.start_app, ["hermes", "--no-launch"])
+    assert result.exit_code == 0, result.output
+    for name in ("memories", "skills", "SOUL.md"):
+        assert (saved / name).samefile(user / name)
+
+
+def test_hermes_user_files_without_symlink_rights(fake_studio, tmp_path, monkeypatch):
+    pytest.importorskip("yaml")
+    user = _seed_hermes_user_home(monkeypatch, tmp_path)
+
+    def junction(source, target):
+        os.symlink(source, target, target_is_directory = True)
+        return True
+
+    def denied(self, *args, **kwargs):
+        raise OSError(errno.EPERM, "symlink privilege not held")
+
+    if os.name != "nt":
+        # Windows runs the real mklink /J and hard link fallbacks.
+        monkeypatch.setattr(start, "_create_directory_junction", junction)
+    monkeypatch.setattr(Path, "symlink_to", denied)
+    seen = []
+    monkeypatch.setattr(start, "_launch", _fake_hermes_run(seen))
+    for _ in range(2):
+        result = CliRunner().invoke(start.start_app, ["hermes", "--persist"])
+        assert result.exit_code == 0, result.output
+        assert "Warning" not in result.output
+    assert seen[1]["soul"] == "Call the user Commodore.\n"
+    assert seen[1]["memory"] == ["MEMORY.md", "USER.md"]
+    saved = tmp_path / "agents" / "hermes"
+    assert (saved / "SOUL.md").samefile(user / "SOUL.md")
 
 
 @pytest.mark.parametrize(("found", "warned"), [("v20.19.5", True), ("v22.19.0", False)])
