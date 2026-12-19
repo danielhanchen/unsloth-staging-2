@@ -612,10 +612,42 @@ def test_primary_install_falls_back_to_legacy_when_the_probe_finds_no_built_in_c
 ):
     installed = _auto_primary(monkeypatch, tmp_path, tier)
     assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
+    ladder = [pin.version for pin in installer.mxc_runtime.BASE_CONTAINER_PINS]
     legacy = installer.mxc_runtime.LEGACY_PIN.version
-    primary = installer.mxc_runtime.PRIMARY_PIN.version
-    assert installed == ([primary, legacy] if falls_back else [primary])
+    assert installed == ([*ladder, legacy] if falls_back else ladder[:1])
     assert installer.mxc_runtime.demoted_by_probe((1, 29000, 1)) is falls_back
+    expected = set(ladder) if falls_back else set()
+    assert installer.mxc_runtime.demoted_versions((1, 29000, 1)) == expected
+
+
+def test_the_installer_keeps_the_newest_release_this_windows_runs(tmp_path, monkeypatch, capsys):
+    runtime = installer.mxc_runtime
+    # This Windows cannot run the primary pin but runs the previous BaseContainer release.
+    tiers = {
+        runtime.PRIMARY_PIN.version: None,
+        runtime.BASE_CONTAINER_PINS[1].version: "base-container",
+    }
+    installed = _auto_primary(
+        monkeypatch, tmp_path, probe = lambda _root, pin = None: tiers[pin.version]
+    )
+    assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
+    assert installed == [runtime.PRIMARY_PIN.version, runtime.BASE_CONTAINER_PINS[1].version]
+    assert runtime.demoted_versions((1, 29000, 1)) == {runtime.PRIMARY_PIN.version}
+    out = capsys.readouterr().out
+    assert f"cannot run MXC {runtime.PRIMARY_PIN.version}" in out
+    assert f"MXC {runtime.BASE_CONTAINER_PINS[1].version} installed and validated" in out
+
+
+def test_the_ladder_starts_below_a_release_already_demoted_here(tmp_path, monkeypatch):
+    runtime = installer.mxc_runtime
+    ladder = runtime.BASE_CONTAINER_PINS
+    installed = _auto_primary(monkeypatch, tmp_path, tier = None)
+    monkeypatch.setattr(runtime, "target_pin", lambda: ladder[1])
+    runtime.record_probe_demotion("tier: None", versions = (ladder[0].version,))
+    assert installer.main(["--install-dir", str(tmp_path / "rt")]) == 0
+    assert installed == [pin.version for pin in (*ladder[1:], runtime.LEGACY_PIN)]
+    # The earlier demotion is kept alongside the new ones.
+    assert runtime.demoted_versions((1, 29000, 1)) == {pin.version for pin in ladder}
 
 
 def test_a_probe_that_cannot_run_never_demotes(tmp_path, monkeypatch):
