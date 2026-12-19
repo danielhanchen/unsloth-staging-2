@@ -1,0 +1,6 @@
+studio/backend/tests/test_diffusion_int8_cutlass.py
+studio/backend/tests/test_diffusion_int8_sm100.py
+studio/backend/tests/test_kernel_install.py
+studio/backend/tests/test_logging_middleware.py
+studio/backend/tests/test_msvc_env_7595.py
+studio/backend/tests/test_pdf_ocr_regressions.py
