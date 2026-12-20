@@ -38752,6 +38752,11 @@ async def produce_openai_chat_completions(
         system_prompt, chat_messages, extracted_image_b64 = _extract_content_parts(
             payload.messages, keep_tool_images = True
         )
+    _keep_late_system = (
+        await _late_system_lead_async(payload.messages, llama_backend) if using_gguf else None
+    )
+    if _keep_late_system is not None:
+        system_prompt = _leading_system_prompt(payload.messages)
     if using_gguf and not _has_system_turn(payload.messages):
         # Ollama applies a Modelfile SYSTEM only when the request has no system turn of its own.
         system_prompt = await asyncio.to_thread(_resident_ollama_system_prompt, llama_backend)
@@ -38848,7 +38853,8 @@ async def produce_openai_chat_completions(
             llama_backend.is_vision,
             _gguf_replayed_image_parts,
         )
-        gguf_messages = _set_or_prepend_system_message(gguf_messages, system_prompt)
+        gguf_messages = _place_system_prompt(gguf_messages, system_prompt, _keep_late_system)
+        _keep_late_system = _placed_lead(_keep_late_system, system_prompt)
         gguf_messages = _without_promoted_thought_echo(llama_backend, payload, gguf_messages)
         image_b64 = None
         for audio_b64, audio_format in prepared_audio:
@@ -39034,7 +39040,8 @@ async def produce_openai_chat_completions(
                 tools = True,
                 controls = _date_controls,
             )
-            gguf_messages = _set_or_prepend_system_message(gguf_messages, system_prompt)
+            gguf_messages = _place_system_prompt(gguf_messages, system_prompt, _keep_late_system)
+            _keep_late_system = _placed_lead(_keep_late_system, system_prompt)
             # ── Tool-use system prompt nudge ──────────────────────
             _nudge = _build_tool_action_nudge(
                 tools = tools_to_use,
@@ -39059,7 +39066,9 @@ async def produce_openai_chat_completions(
                     system_prompt = system_prompt.rstrip() + "\n\n" + _nudge
                 else:
                     system_prompt = _nudge
-                gguf_messages = _set_or_prepend_system_message(gguf_messages, system_prompt)
+                gguf_messages = _place_system_prompt(
+                    gguf_messages, system_prompt, _keep_late_system
+                )
 
             from core.inference.tools import mcp_match_exchange
 
@@ -49953,9 +49962,8 @@ def _append_to_system_message(messages: list[dict], addition: str) -> list[dict]
     if not addition:
         return messages
     copied = [dict(msg) for msg in messages]
-    for msg in copied:
-        if msg.get("role") not in ("system", "developer"):
-            continue
+    # Leading turns only: a system turn kept later in the conversation is not the prompt.
+    for msg in copied[: _leading_system_count(copied)]:
         content = msg.get("content", "")
         if isinstance(content, str):
             msg["content"] = content.rstrip() + "\n\n" + addition
@@ -50741,6 +50749,9 @@ async def chat_count_tokens(
     if not _takes_passthrough:
         openai_messages = _coalesce_consecutive_user_turns(openai_messages)
     _system_prompt, _, _ = await _extract_content_parts_async(payload.messages)
+    _keep_late_system = await _late_system_lead_async(payload.messages, llama_backend)
+    if _keep_late_system is not None:
+        _system_prompt = _leading_system_prompt(payload.messages)
     if not _has_system_turn(payload.messages):
         _system_prompt = await asyncio.to_thread(_resident_ollama_system_prompt, llama_backend)
     # the verbatim passthrough carries no date line, so counting one here would overcount it.
@@ -50750,14 +50761,12 @@ async def chat_count_tokens(
         _system_prompt = _apply_current_date_prompt(
             _system_prompt, request, controls = _date_controls
         )
-    openai_messages = _set_or_prepend_system_message(openai_messages, _system_prompt)
+    openai_messages = _place_system_prompt(openai_messages, _system_prompt, _keep_late_system)
+    _keep_late_system = _placed_lead(_keep_late_system, _system_prompt)
 
     # A pending turn (unanswered user or tool result) lets the loop splice in RAG this cannot see.
-    if (
-        payload.rag_scope
-        and openai_messages
-        and openai_messages[-1].get("role") in ("user", "tool")
-    ):
+    _last_turn = next((m for m in reversed(openai_messages) if not _is_system_turn(m)), None)
+    if payload.rag_scope and _last_turn is not None and _last_turn.get("role") in ("user", "tool"):
         raise HTTPException(
             status_code = 503,
             detail = "Cannot count tokens for a pending turn that would retrieve documents.",
@@ -50848,7 +50857,7 @@ async def chat_count_tokens(
         _count_client_tools = _client_tools_beside_studio_tools(payload, tools_to_use)
         if tools_to_use or _count_client_tools:
             openai_tools = tools_to_use + _count_client_tools
-            openai_messages = _set_or_prepend_system_message(
+            openai_messages = _place_system_prompt(
                 openai_messages,
                 _apply_current_date_prompt(
                     _user_system_prompt,
@@ -50858,6 +50867,7 @@ async def chat_count_tokens(
                     tools = True,
                     controls = _date_controls,
                 ),
+                _keep_late_system,
             )
             _count_nudge = await _apply_rag_nudge(
                 _build_tool_action_nudge(
@@ -51882,6 +51892,67 @@ def _set_or_prepend_system_message(
     if len(names) == 1 and (name := names.pop()):
         system["name"] = name
     return [system, *others]
+
+
+def _is_system_turn(message) -> bool:
+    role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+    return role in ("system", "developer")
+
+
+def _leading_system_count(messages) -> int:
+    count = 0
+    for message in messages or []:
+        if not _is_system_turn(message):
+            break
+        count += 1
+    return count
+
+
+def _has_late_system_turn(messages) -> bool:
+    messages = list(messages or [])
+    return any(_is_system_turn(m) for m in messages[_leading_system_count(messages) :])
+
+
+def _late_system_lead(messages, llama_backend) -> Optional[int]:
+    """The client's leading system-turn count when later system turns stay in place (#24554), else None."""
+    if not _has_late_system_turn(messages):
+        return None
+    probe = getattr(llama_backend, "renders_late_system_turns", None)
+    if not (callable(probe) and probe()):
+        return None
+    return _leading_system_count(messages)
+
+
+async def _late_system_lead_async(messages, llama_backend) -> Optional[int]:
+    if not _has_late_system_turn(messages):
+        return None
+    return await asyncio.to_thread(_late_system_lead, messages, llama_backend)
+
+
+def _placed_lead(lead: Optional[int], system_prompt: str) -> Optional[int]:
+    """The leading count after _place_system_prompt merged the prefix, for a later re-placement."""
+    return 1 if lead is not None and system_prompt else lead
+
+
+def _leading_system_prompt(messages) -> str:
+    return _extract_content_parts(list(messages)[: _leading_system_count(messages)])[0]
+
+
+def _place_system_prompt(
+    messages: Optional[list[dict]], system_prompt: str, lead: Optional[int]
+) -> list[dict]:
+    """With a lead the prompt replaces only the client's leading system turns; later ones stay put.
+
+    The client's count, not the normalized one: dropping an empty assistant turn can make a late turn adjacent."""
+    if lead is None:
+        return _set_or_prepend_system_message(messages, system_prompt)
+    messages = messages or []
+    lead = min(lead, _leading_system_count(messages))
+    late = [
+        {**m, "role": "system"} if m.get("role") == "developer" else dict(m)
+        for m in messages[lead:]
+    ]
+    return [*_set_or_prepend_system_message(messages[:lead], system_prompt), *late]
 
 
 def _anthropic_chat_sampling(payload) -> dict:
@@ -55376,9 +55447,12 @@ def _build_openai_passthrough_body(
         payload, vision = bool(getattr(llama_backend, "is_vision", False))
     )
     system_prompt, _, _ = _extract_content_parts(payload.messages)
+    keep_late = _late_system_lead(payload.messages, llama_backend)
+    if keep_late is not None:
+        system_prompt = _leading_system_prompt(payload.messages)
     if llama_backend is not None and not _has_system_turn(payload.messages):
         system_prompt = _resident_ollama_system_prompt(llama_backend)
-    messages = _set_or_prepend_system_message(messages, system_prompt)
+    messages = _place_system_prompt(messages, system_prompt, keep_late)
     if llama_backend is not None:
         messages = _without_promoted_thought_echo(llama_backend, payload, messages)
     # Markup is broken in _build_passthrough_payload, shared with both /v1/messages (#7066).
@@ -55511,6 +55585,7 @@ async def _build_openai_passthrough_body_async(
     if (
         _request_has_image(payload)
         or _preserve_probe_pending(llama_backend)
+        or _has_late_system_turn(payload.messages)
         or is_ollama_manifest_ref(getattr(llama_backend, "model_identifier", None) or "")
     ):
         return await asyncio.to_thread(
