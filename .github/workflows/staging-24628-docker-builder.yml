@@ -1,0 +1,71 @@
+name: 'docker builder stage #24628'
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: docker-builder-24628-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - side: base
+            ref: ef43a1d44cb9b02dcfc3f4a90a716d3e1b88790e
+          - side: head
+            ref: ${{ github.event.pull_request.head.sha || github.sha }}
+    name: '${{ matrix.side }} linux/${{ matrix.arch }}'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Reclaim disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache "$AGENT_TOOLSDIRECTORY" \
+                      /usr/local/.ghcup /usr/share/swift \
+                      /usr/local/share/powershell /usr/local/lib/node_modules \
+                      /usr/local/julia* /opt/microsoft /usr/share/miniconda \
+                      /opt/az /usr/local/share/boost /usr/local/share/chromium || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: buildx --target builder (${{ matrix.side }} ${{ matrix.arch }})
+        run: |
+          git log -1 --format='%H %s'
+          grep -nE '^ARG (VLLM_VERSION|UV_VERSION)|transformers\[kernels' docker/Dockerfile || true
+          set +e
+          docker buildx build -f docker/Dockerfile --target builder --platform linux/${{ matrix.arch }} \
+            --progress plain . 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "build rc=$rc"
+          echo '--- sidecar lines'
+          grep -E '>> (sidecar|sidecars|FATAL|installing vLLM)' build.log | sed -E 's/^#[0-9]+ [0-9.]+ //' || true
+          echo "$rc" > rc.txt
+          if [ "${{ matrix.side }}" = head ]; then
+            [ "$rc" = 0 ] || { echo "::error::head builder stage failed rc=$rc"; exit 1; }
+            grep -qF '>> sidecars kept: 5.5.0 5.10.2 floor=5.5.0' build.log || { echo "::error::expected line not found: >> sidecars kept: 5.5.0 5.10.2 floor=5.5.0"; exit 1; }
+            echo "OK: found '>> sidecars kept: 5.5.0 5.10.2 floor=5.5.0'"
+          else
+            echo "base arm is evidence only (rc=$rc)"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: always()
+        with:
+          name: builder-${{ matrix.side }}-${{ matrix.arch }}
+          path: |
+            build.log
+            rc.txt
