@@ -1,0 +1,187 @@
+name: "desktop-24780 macos-26"
+on:
+  push:
+    branches: ["pr-24780-native-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  macos-base:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: base Rust unit tests (macos)
+    # macos-26 not macos-15: same hardware class, shorter queue; re-measure if queues change.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: unslothai/unsloth
+          ref: 20156558a1ae9ef0835fd3e2089842c8dc4091b2
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '24'
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable @ 2026-03-27
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          # Save only on main: PR-scoped caches only serve that PR and evict main's shared copy.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: studio/src-tauri -> target
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Lockfile supply-chain audit (pre-install scan)
+        run: python scripts/lockfile_supply_chain_audit.py
+
+      # tauri-build resolves frontendDist at compile time, so dist/ must exist first.
+      - name: Frontend build (npm ci, vite)
+        working-directory: studio/frontend
+        run: |
+          npm ci --no-fund --no-audit
+          npm run build
+
+      - name: Rust unit tests (studio/src-tauri)
+        working-directory: studio/src-tauri
+        run: cargo test --no-fail-fast
+
+      # The browser guard is under `not(debug_assertions)`, so check the release profile.
+      - name: Rust release type check (studio/src-tauri)
+        working-directory: studio/src-tauri
+        run: cargo check --all-targets --release
+
+      # Reuses the test profile's dependencies; the launch below needs the app itself.
+      - name: Debug build (studio/src-tauri)
+        working-directory: studio/src-tauri
+        run: cargo build
+
+      # WKWebView reports a dead WebContent process; the app must reload the main window.
+      - name: Renderer crash reloads the window
+        run: |
+          set -u
+          BIN="$PWD/studio/src-tauri/target/debug/unsloth-studio"
+          LOG="$RUNNER_TEMP/recovery.log"
+          "$BIN" > "$LOG" 2>&1 &
+          APP=$!
+          finish() { kill -TERM "$APP" 2>/dev/null || true; sleep 2; kill -KILL "$APP" 2>/dev/null || true; }
+          fail() { echo "::error::$1"; tail -60 "$LOG"; finish; exit 1; }
+          renderers() { pgrep -f 'com.apple.WebKit.WebContent' || true; }
+          count() { grep -c "$1" "$LOG" 2>/dev/null || true; }
+          wait_for() {
+            n=$(( $1 * 2 )); shift
+            for _ in $(seq 1 "$n"); do "$@" && return 0; sleep 0.5; done
+            return 1
+          }
+          page_booted() { [ "$(count 'desktop_preflight completed')" -gt "$1" ]; }
+          logged() { [ "$(count "$1")" -ge 1 ]; }
+          new_renderer() { for p in $(renderers); do case " $old " in *" $p "*) ;; *) return 0 ;; esac; done; return 1; }
+
+          wait_for 120 page_booted 0 || fail "the page never ran its first preflight"
+          old="$(renderers | tr '\n' ' ')"
+          [ -n "$old" ] || fail "no WebContent process to kill"
+          boots="$(count 'desktop_preflight completed')"
+          echo "killing WebContent process(es): $old"
+          kill -KILL $old
+          wait_for 60 logged "reloading the main window" || fail "no reload was logged after the WebContent process died"
+          wait_for 60 new_renderer || fail "no new WebContent process"
+          wait_for 120 page_booted "$boots" || fail "the reloaded page never ran its preflight"
+          kill -0 "$APP" 2>/dev/null || fail "the app exited after the renderer crash"
+          echo "WebContent exit -> reload, page booted again"
+          finish
+
+  macos-head:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: head Rust unit tests (macos)
+    # macos-26 not macos-15: same hardware class, shorter queue; re-measure if queues change.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: unslothai/unsloth
+          ref: 5d4f9d40f2c42f7001736fb63917df1b6abd7867
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '24'
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable @ 2026-03-27
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          # Save only on main: PR-scoped caches only serve that PR and evict main's shared copy.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: studio/src-tauri -> target
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Lockfile supply-chain audit (pre-install scan)
+        run: python scripts/lockfile_supply_chain_audit.py
+
+      # tauri-build resolves frontendDist at compile time, so dist/ must exist first.
+      - name: Frontend build (npm ci, vite)
+        working-directory: studio/frontend
+        run: |
+          npm ci --no-fund --no-audit
+          npm run build
+
+      - name: Rust unit tests (studio/src-tauri)
+        working-directory: studio/src-tauri
+        run: cargo test --no-fail-fast
+
+      # The browser guard is under `not(debug_assertions)`, so check the release profile.
+      - name: Rust release type check (studio/src-tauri)
+        working-directory: studio/src-tauri
+        run: cargo check --all-targets --release
+
+      # Reuses the test profile's dependencies; the launch below needs the app itself.
+      - name: Debug build (studio/src-tauri)
+        working-directory: studio/src-tauri
+        run: cargo build
+
+      # WKWebView reports a dead WebContent process; the app must reload the main window.
+      - name: Renderer crash reloads the window
+        run: |
+          set -u
+          BIN="$PWD/studio/src-tauri/target/debug/unsloth-studio"
+          LOG="$RUNNER_TEMP/recovery.log"
+          "$BIN" > "$LOG" 2>&1 &
+          APP=$!
+          finish() { kill -TERM "$APP" 2>/dev/null || true; sleep 2; kill -KILL "$APP" 2>/dev/null || true; }
+          fail() { echo "::error::$1"; tail -60 "$LOG"; finish; exit 1; }
+          renderers() { pgrep -f 'com.apple.WebKit.WebContent' || true; }
+          count() { grep -c "$1" "$LOG" 2>/dev/null || true; }
+          wait_for() {
+            n=$(( $1 * 2 )); shift
+            for _ in $(seq 1 "$n"); do "$@" && return 0; sleep 0.5; done
+            return 1
+          }
+          page_booted() { [ "$(count 'desktop_preflight completed')" -gt "$1" ]; }
+          logged() { [ "$(count "$1")" -ge 1 ]; }
+          new_renderer() { for p in $(renderers); do case " $old " in *" $p "*) ;; *) return 0 ;; esac; done; return 1; }
+
+          wait_for 120 page_booted 0 || fail "the page never ran its first preflight"
+          old="$(renderers | tr '\n' ' ')"
+          [ -n "$old" ] || fail "no WebContent process to kill"
+          boots="$(count 'desktop_preflight completed')"
+          echo "killing WebContent process(es): $old"
+          kill -KILL $old
+          wait_for 60 logged "reloading the main window" || fail "no reload was logged after the WebContent process died"
+          wait_for 60 new_renderer || fail "no new WebContent process"
+          wait_for 120 page_booted "$boots" || fail "the reloaded page never ran its preflight"
+          kill -0 "$APP" 2>/dev/null || fail "the app exited after the renderer crash"
+          echo "WebContent exit -> reload, page booted again"
+          finish
+
