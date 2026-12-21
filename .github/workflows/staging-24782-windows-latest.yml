@@ -1,0 +1,109 @@
+name: "probe-24782 windows-latest"
+on:
+  push:
+    branches: ["pr-24782-onewin-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install 'playwright>=1.45,<2'
+          python -m playwright install chromium
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: unslothai/unsloth
+          ref: 1c15917582153d046ea27513392393aa58e5805c
+          path: base
+          persist-credentials: false
+      - name: Build base
+        working-directory: base/studio/frontend
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npx vite build
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: unslothai/unsloth
+          ref: b0b8825c85fc169a76312c26cde28352be6612f2
+          path: head
+          persist-credentials: false
+      - name: Build head
+        working-directory: head/studio/frontend
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npx vite build
+      - name: Exercise Hub and Audio on the same Windows host
+        run: |
+          python -u - <<'PY'
+
+          import sys, time, json, re
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          sys.path.insert(0,str(Path("base/tests/studio").resolve()))
+          import _area_matrix as am
+          am.http.server.ThreadingHTTPServer.request_queue_size=512
+          am._SpaHandler.extensions_map.update({".js":"text/javascript",".css":"text/css",".mjs":"text/javascript"})
+          errors=[]
+          with sync_playwright() as pw:
+              for arm in ["base","base","base","base","head","head","base"]:
+                  server,url=am.serve_app(Path(arm,"studio/frontend/dist").resolve())
+                  browser=pw.chromium.launch()
+                  try:
+                      x=am.Page(browser,url,3,next(m for m in am.app_modes() if m["name"]=="default"),am.settings_tabs())
+                      p=x.page
+                      p.route(re.compile("https://[^/]+/api/(models|datasets)"),lambda r:r.fulfill(json=[], headers={"Access-Control-Allow-Origin":"*"}))
+                      def go(route):
+                          p.evaluate("s=>{history.pushState({},'',s);dispatchEvent(new PopStateEvent('popstate'))}",route)
+                      samples=[]
+                      for i in range(6):
+                          start=time.perf_counter()
+                          go("/hub")
+                          p.locator("[data-tour=hub-catalog]").first.wait_for()
+                          trigger=p.get_by_role('button',name='Filters',exact=True).first
+                          trigger.click()
+                          pop=p.locator('.hub-composer-menu:visible').first
+                          pop.wait_for()
+                          assert '/hub' in p.url and pop.inner_text().strip()
+                          p.keyboard.press('Escape')
+                          pop.wait_for(state='hidden')
+                          hub=time.perf_counter()
+                          if i==5:
+                              row=p.get_by_test_id("nav-row-holiday")
+                              row.hover()
+                              p.get_by_test_id("nav-row-holiday-hide").click()
+                              row.wait_for(state="hidden")
+                          start_audio=time.perf_counter()
+                          go("/audio")
+                          p.get_by_role("button",name="Text to Speech",exact=True).first.wait_for()
+                          p.get_by_role("button",name="Clone",exact=True).first.click()
+                          p.get_by_role("button",name="Text to Speech",exact=True).first.click()
+                          assert '/audio' in p.url
+                          samples.append([round(1000*(hub-start)),round(1000*(time.perf_counter()-start_audio))])
+                      print("UI_RESULT",arm,samples,flush=True)
+                      x.close()
+                  except Exception as e:
+                      print("UI_ERROR",arm,str(e)[:900],p.url,p.locator("body").inner_text()[:400],flush=True)
+                      errors.append(arm)
+                  finally:
+                      browser.close()
+                      server.shutdown()
+                      server.server_close()
+          assert not errors,errors
+          PY
