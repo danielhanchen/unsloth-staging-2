@@ -8508,10 +8508,13 @@ def _dspark_default_draft_n_max(architecture: Optional[str]) -> int:
 # Pinned llama.cpp keep-alive (unslothai/llama.cpp#610): a sleep kernel on a low-priority stream stops Windows down-clocking
 # the GPU between decode submissions; it stops 0.2 s after the last graph. One discrete GPU, full offload only: on 2+
 # devices it slows decode, so _cuda_keepalive_off_env turns ours back to 0 when a retry widens the mask. A user
-# GGML_CUDA_KEEPALIVE wins; UNSLOTH_WIN_CUDA_KEEPALIVE=0 turns ours off.
+# GGML_CUDA_KEEPALIVE wins; UNSLOTH_WIN_CUDA_KEEPALIVE=0 turns ours off, =1 turns it on for any card.
 _WIN_CUDA_KEEPALIVE_ENV = "UNSLOTH_WIN_CUDA_KEEPALIVE"
 _GGML_CUDA_KEEPALIVE_ENV = "GGML_CUDA_KEEPALIVE"
 _WIN_CUDA_KEEPALIVE_DEFAULT = True
+# The default covers GeForce cards only, the class it was measured on (RTX 5090: decode +1.5-5.6%). On an RTX PRO 6000
+# Blackwell it cut Qwen4 MTP decode 3-4x (#24671), which the 5090 does not show in the same launch shape.
+_WIN_CUDA_KEEPALIVE_GPU_RE = re.compile(r"\bgeforce\b")
 # On by default: +16-29% pp8k on a Windows RTX 5090, decode within ~1%.
 _WIN_CUDA_KEEPALIVE_PROMPT_PAUSE_ENV = "UNSLOTH_WIN_CUDA_KEEPALIVE_PROMPT_PAUSE"
 _GGML_CUDA_KEEPALIVE_PROMPT_PAUSE_ENV = "GGML_CUDA_KEEPALIVE_PROMPT_PAUSE"
@@ -8534,14 +8537,26 @@ def _env_switch(env: Mapping[str, str], name: str, default: bool) -> bool:
 
 
 def _win_cuda_keepalive_value(
-    env: Mapping[str, str], *, platform: str, backend: str, full_offload: bool, n_gpus: int
+    env: Mapping[str, str],
+    *,
+    platform: str,
+    backend: str,
+    full_offload: bool,
+    n_gpus: int,
+    geforce: bool,
 ) -> Optional[str]:
-    """GGML_CUDA_KEEPALIVE value to give llama-server, or None to leave its env as it is."""
+    """GGML_CUDA_KEEPALIVE value to give llama-server, or None to leave its env as it is. ``geforce``: every selected
+    GPU is a GeForce card; the default skips other cards, an explicit UNSLOTH_WIN_CUDA_KEEPALIVE=1 does not."""
     if platform != "win32" or backend != "cuda" or not full_offload or n_gpus != 1:
         return None
     if _GGML_CUDA_KEEPALIVE_ENV in env:
         return None
-    if not _env_switch(env, _WIN_CUDA_KEEPALIVE_ENV, _WIN_CUDA_KEEPALIVE_DEFAULT):
+    raw = str(env.get(_WIN_CUDA_KEEPALIVE_ENV) or "").strip().lower()
+    if raw in _SWITCH_OFF:
+        return None
+    if raw in _SWITCH_ON:
+        return "1"
+    if not _WIN_CUDA_KEEPALIVE_DEFAULT or not geforce:
         return None
     return "1"
 
@@ -22499,15 +22514,21 @@ class LlamaCppBackend:
     )
 
     @staticmethod
-    def _all_selected_gpus_match(pattern, gpu_indices = None) -> bool:
-        """True iff every selected NVIDIA GPU name matches pattern (mixed, consumer, ROCm or CPU is False); maps physical ids to mask-relative ordinals for lookup."""
+    def _all_selected_gpus_match(
+        pattern,
+        gpu_indices = None,
+        *,
+        need_torch = True,
+    ) -> bool:
+        """True iff every selected NVIDIA GPU name matches pattern (mixed, consumer, ROCm or CPU is False); maps physical ids to mask-relative ordinals for lookup.
+        need_torch=False also answers on chat-only installs (no CUDA torch) from the driver-API names."""
         try:
-            import torch
-
-            if getattr(torch.version, "hip", None) is not None:
-                return False  # ROCm reuses torch.cuda.*; not a CUDA part
-            if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
-                return False
+            if need_torch:
+                import torch
+                if getattr(torch.version, "hip", None) is not None:
+                    return False  # ROCm reuses torch.cuda.*; not a CUDA part
+                if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
+                    return False
             info = LlamaCppBackend._cuda_device_info() or []
 
             # Mirror _get_gpu_free_memory; unset or unparsable CUDA_VISIBLE_DEVICES keeps physical id == ordinal.
@@ -50159,8 +50180,7 @@ class LlamaCppBackend:
                     if not threads_overridden:
                         env.setdefault("OMP_NUM_THREADS", "2")
                     # Keep the GPU out of its idle clock between decode submissions (see _win_cuda_keepalive_value).
-                    _win_keepalive = _win_cuda_keepalive_value(
-                        env,
+                    _win_ka_args = dict(
                         platform = sys.platform,
                         backend = self._mtp_draft_gpu_backend(binary),
                         full_offload = full_offload_tuning_active,
@@ -50168,6 +50188,21 @@ class LlamaCppBackend:
                             gpu_indices if gpu_indices is not None else (_detected_gpus or ())
                         ),
                     )
+                    _win_keepalive = _win_cuda_keepalive_value(
+                        env,
+                        geforce = LlamaCppBackend._all_selected_gpus_match(
+                            _WIN_CUDA_KEEPALIVE_GPU_RE, gpu_indices, need_torch = False
+                        ),
+                        **_win_ka_args,
+                    )
+                    if (
+                        _win_keepalive is None
+                        and _win_cuda_keepalive_value(env, geforce = True, **_win_ka_args) is not None
+                    ):
+                        logger.info(
+                            "GGML_CUDA_KEEPALIVE left unset: it is on by default only for GeForce cards (%s=1 turns it on)",
+                            _WIN_CUDA_KEEPALIVE_ENV,
+                        )
                     if _win_keepalive is not None:
                         _win_keepalive_ours = True
                         env[_GGML_CUDA_KEEPALIVE_ENV] = _win_keepalive
