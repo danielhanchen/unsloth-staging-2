@@ -48,7 +48,7 @@ jobs:
         include:
           - os: ubuntu-latest
             suite: browsers
-          - os: macos-latest
+          - os: macos-15-intel
             suite: browsers
           - os: windows-latest
             suite: browsers
