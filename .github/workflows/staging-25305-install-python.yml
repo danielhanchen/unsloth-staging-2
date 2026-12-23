@@ -1,0 +1,100 @@
+name: staging-25305 install python
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+jobs:
+  install:
+    name: ${{ matrix.image }} ${{ matrix.arm }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:trixie']
+        arm: [before]
+    env:
+      HOME: /root
+      BEFORE: 76007840ad95f16738c2f790d7da811fec5b754f
+      AFTER: f8fbd6c14b1613f8ce66de8d2b07133b2d4c3c08
+      UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+      UNSLOTH_VERBOSE: '1'
+      VPY: /root/.unsloth/studio/unsloth_studio/bin/python
+    steps:
+      - name: A distro with its own Python and no -dev package
+        run: |
+          set -e
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl python3 >/dev/null
+          . /etc/os-release; echo "$PRETTY_NAME"; python3 --version
+          find /usr/include -name Python.h | grep . && { echo "::error::Python.h is already here"; exit 1; } || echo "no Python.h in the distro"
+          raw=https://raw.githubusercontent.com/unslothai/unsloth
+          curl -fsSL "$raw/$BEFORE/install.sh" -o before.sh; curl -fsSL "$raw/$AFTER/install.sh" -o after.sh
+          wc -l before.sh after.sh; cmp -s before.sh after.sh && { echo "::error::same installer twice"; exit 1; } || true
+          cat > helper.py <<'P'
+          # Triton's own build call for its C helper (backends/nvidia/driver.py), with an empty stand-in for the NVIDIA driver library.
+          import importlib.machinery, importlib.util, os, subprocess, sys, sysconfig, tempfile
+          import torch, triton
+          from triton.runtime.build import compile_so_from_file
+          inc = sysconfig.get_paths()["include"]
+          print("RESULT interpreter", os.path.realpath(sys.executable), sys.version.split()[0])
+          print("RESULT Python.h", os.path.isfile(os.path.join(inc, "Python.h")), inc)
+          print("RESULT torch", torch.__version__, "triton", triton.__version__)
+          d = tempfile.mkdtemp(); subprocess.run(["gcc", "-shared", "-o", d + "/libcuda.so.1", "-x", "c", "/dev/null"], check = True)
+          nv = os.path.join(os.path.dirname(triton.__file__), "backends", "nvidia")
+          try:
+              so = compile_so_from_file(os.path.join(nv, "driver.c"), "cuda_utils", [d], [os.path.join(nv, "include")], ["libcuda.so.1"])
+              os.environ["LD_LIBRARY_PATH"] = d; import ctypes; ctypes.CDLL(d + "/libcuda.so.1"); sys.setdlopenflags(os.RTLD_LAZY)
+              l = importlib.machinery.ExtensionFileLoader("cuda_utils", so); m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("cuda_utils", so, loader = l)); l.exec_module(m)
+              assert hasattr(m, "ARG_KERNEL"); print("RESULT helper built-and-loaded")
+          except Exception as e:
+              print("RESULT helper failed", type(e).__name__, str(e)[:200])
+          P
+      - name: Full install
+        run: |
+          set -o pipefail
+          cat ${{ matrix.arm }}.sh | sh 2>&1 | tee install.log | tail -400
+          test -x "$VPY"
+          find /usr/include -name Python.h | grep . && { echo "::error::the installer added Python.h to the distro"; exit 1; } || true
+      - name: Triton's helper
+        run: |
+          set -e
+          "$VPY" -c 'import triton' 2>/dev/null || { U=$(command -v uv || ls /root/.local/bin/uv); "$U" pip install -q --python "$VPY" triton==3.8.0; echo "triton was not installed on this machine without a GPU: added 3.8.0"; }
+          "$VPY" helper.py | tee result.txt
+          want=built-and-loaded; [ "${{ matrix.image }}-${{ matrix.arm }}" = debian:trixie-before ] && want=failed
+          grep -q "RESULT helper $want" result.txt || { echo "::error::expected the helper: $want"; exit 1; }
+          case "${{ matrix.image }}-${{ matrix.arm }}" in
+            debian:trixie-before) grep -q 'interpreter /usr/bin/python3.13' result.txt && grep -q 'Python.h False' result.txt ;;
+            *) grep -q 'interpreter /root/.*/cpython-3.13' result.txt && grep -q 'Python.h True' result.txt ;;
+          esac
+      - name: A re-run that fails half way brings the old environment back
+        run: |
+          state() { readlink -f "$VPY"; ls -A "$(dirname "$VPY")/../lib/python3.13/site-packages" | sha256sum; "$VPY" -c 'import torch, triton; print("imports", torch.__version__)'; }
+          state > old.txt; cat old.txt
+          for arm in before after; do
+            # The failure comes right after the new environment exists, before any package is in it.
+            sed '/^# Two independent Apple Silicon venv guards/i echo "INJECTED failure with $(readlink -f "$VENV_DIR/bin/python")"; false' $arm.sh > $arm-fails.sh
+            [ "$(diff $arm.sh $arm-fails.sh | grep -c '^>')" = 1 ] || { echo "::error::nothing injected"; exit 1; }
+            rc=0; sh $arm-fails.sh < /dev/null > $arm-fails.log 2>&1 || rc=$?
+            tail -15 $arm-fails.log
+            grep -q '^INJECTED failure' $arm-fails.log || { echo "::error::the run never reached the injected failure"; exit 1; }
+            echo "RESULT half-way failure, $arm installer: rc=$rc, new environment was $(sed -n 's/^INJECTED failure with //p' $arm-fails.log)"
+            [ "$rc" != 0 ] || { echo "::error::the installer reported success"; exit 1; }
+            state > now.txt; diff old.txt now.txt || { echo "::error::the old environment did not come back"; exit 1; }
+            find /root/.unsloth/studio -maxdepth 1 -name '*.rollback.*' | grep . && { echo "::error::a rollback copy was left behind"; exit 1; }
+            echo "RESULT old environment back after the $arm installer: $(head -1 now.txt)"
+          done
+          grep -q '^INJECTED failure with /root/.*/cpython-3.13' after-fails.log
+      - name: A complete re-run builds a new environment on uv's Python
+        run: |
+          set -o pipefail
+          a=$(readlink -f "$VPY"); cat after.sh | sh 2>&1 | tail -60; b=$(readlink -f "$VPY")
+          echo "RESULT re-run $a -> $b"
+          [ "$a" = /usr/bin/python3.13 ] || { echo "::error::did not start on the distro Python"; exit 1; }
+          case "$b" in /root/*/cpython-3.13*) ;; *) echo "::error::expected uv's Python"; exit 1 ;; esac
+          "$VPY" -c 'import triton' 2>/dev/null || { U=$(command -v uv || ls /root/.local/bin/uv); "$U" pip install -q --python "$VPY" triton==3.8.0; }
+          "$VPY" helper.py | tee rerun.txt; grep -q 'RESULT helper built-and-loaded' rerun.txt
