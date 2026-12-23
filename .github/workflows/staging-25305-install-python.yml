@@ -16,12 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ['debian:trixie']
-        arm: [before]
+        image: ['debian:trixie', 'ubuntu:24.04']
+        arm: [before, after]
     env:
       HOME: /root
       BEFORE: 76007840ad95f16738c2f790d7da811fec5b754f
-      AFTER: f8fbd6c14b1613f8ce66de8d2b07133b2d4c3c08
+      AFTER: 10211fac34dd8cd3bd9a59868200319baff5ad1c
       UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
       UNSLOTH_VERBOSE: '1'
       VPY: /root/.unsloth/studio/unsloth_studio/bin/python
@@ -72,6 +72,7 @@ jobs:
             *) grep -q 'interpreter /root/.*/cpython-3.13' result.txt && grep -q 'Python.h True' result.txt ;;
           esac
       - name: A re-run that fails half way brings the old environment back
+        if: matrix.image == 'debian:trixie' && matrix.arm == 'before'
         run: |
           state() { readlink -f "$VPY"; ls -A "$(dirname "$VPY")/../lib/python3.13/site-packages" | sha256sum; "$VPY" -c 'import torch, triton; print("imports", torch.__version__)'; }
           state > old.txt; cat old.txt
@@ -90,6 +91,7 @@ jobs:
           done
           grep -q '^INJECTED failure with /root/.*/cpython-3.13' after-fails.log
       - name: A complete re-run builds a new environment on uv's Python
+        if: matrix.image == 'debian:trixie' && matrix.arm == 'before'
         run: |
           set -o pipefail
           a=$(readlink -f "$VPY"); cat after.sh | sh 2>&1 | tail -60; b=$(readlink -f "$VPY")
@@ -98,3 +100,15 @@ jobs:
           case "$b" in /root/*/cpython-3.13*) ;; *) echo "::error::expected uv's Python"; exit 1 ;; esac
           "$VPY" -c 'import triton' 2>/dev/null || { U=$(command -v uv || ls /root/.local/bin/uv); "$U" pip install -q --python "$VPY" triton==3.8.0; }
           "$VPY" helper.py | tee rerun.txt; grep -q 'RESULT helper built-and-loaded' rerun.txt
+      - name: Dead download server, and uv.toml's python-preference
+        if: matrix.image == 'debian:trixie' && matrix.arm == 'after'
+        run: |
+          sed '/^# Two independent Apple Silicon venv guards/i echo "INJECTED stop with $(readlink -f "$VENV_DIR/bin/python") retries=$(printenv UV_HTTP_RETRIES)"; false' after.sh > stop.sh
+          [ "$(diff after.sh stop.sh | grep -c '^>')" = 1 ] || { echo "::error::nothing injected"; exit 1; }
+          go() { t=$(date +%s); sh stop.sh < /dev/null > stop.log 2>&1 || true; echo "RESULT $1: $(grep '^INJECTED' stop.log) after $(( $(date +%s) - t ))s"; }
+          export UV_PYTHON_INSTALL_DIR=/root/empty-python
+          UV_PYTHON_INSTALL_MIRROR=http://10.255.255.1/x go "dead server"; grep -E 'could not set up|failed' stop.log | head -5
+          grep -q '^INJECTED stop with /usr/bin/python3.13 retries=5' stop.log && grep -q 'could not set up its own Python' stop.log || { tail -40 stop.log; exit 1; }
+          mkdir -p /root/.config/uv; echo 'python-preference = "only-system"' > /root/.config/uv/uv.toml
+          go "uv.toml only-system"
+          grep -q '^INJECTED stop with /usr/bin/python3.13 retries=5' stop.log && ! grep -q 'could not set up its own Python' stop.log || { tail -40 stop.log; exit 1; }
