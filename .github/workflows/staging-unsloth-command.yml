@@ -1,0 +1,56 @@
+name: staging unsloth command after an update
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+jobs:
+  update:
+    name: ${{ matrix.how }}
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        how: [pypi, local-git, local-archive]
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOME: /root
+      UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+      UNSLOTH_VERBOSE: '1'
+      U: /root/.unsloth/studio/unsloth_studio/bin/unsloth
+      VPY: /root/.unsloth/studio/unsloth_studio/bin/python
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git >/dev/null
+      - name: Install the released version
+        run: |
+          set -o pipefail; cd /root
+          curl -fsSL https://unsloth.ai/install.sh -o install.sh; sh install.sh < /dev/null 2>&1 | tail -40
+      - name: The command before and after each update
+        run: |
+          set +e; cd /root
+          if [ "${{ matrix.how }}" = local-git ]; then git clone -q --depth 1 https://github.com/unslothai/unsloth /root/src
+          elif [ "${{ matrix.how }}" = local-archive ]; then mkdir /root/src; curl -fsSL https://github.com/unslothai/unsloth/archive/refs/heads/main.tar.gz | tar xz -C /root/src --strip-components 1; fi
+          look() {
+            (cd /tmp; "$U" --version > /tmp/v.log 2>&1; a=$?; "$U" studio --help > /tmp/h.log 2>&1; b=$?; echo "RESULT $1: --version rc=$a, studio --help rc=$b, $(tail -1 /tmp/v.log | cut -c1-140)"
+            "$VPY" - <<'P'
+          import importlib.metadata as md, importlib.util as u, os, sys, glob, sysconfig
+          sp = sysconfig.get_paths()["purelib"]
+          print("RESULT   version", md.version("unsloth"), "| direct_url", (md.distribution("unsloth").read_text("direct_url.json") or "none")[:160])
+          for n in ("unsloth_cli", "studio", "studio.backend", "studio.backend.utils"):
+              try: m = u.find_spec(n); print("RESULT  ", n, m and (m.origin, list(m.submodule_search_locations or [])))
+              except Exception as e: print("RESULT  ", n, type(e).__name__, e)
+          print("RESULT   site-packages:", [os.path.basename(p) for p in glob.glob(sp + "/*unsloth*") + glob.glob(sp + "/studio*")])
+          for p in glob.glob(sp + "/studio") + glob.glob(sp + "/studio/backend"): print("RESULT  ", p, sorted(os.listdir(p))[:40])
+          P
+            )
+          }
+          look installed
+          for n in 1 2; do
+            if [ "${{ matrix.how }}" = pypi ]; then "$U" studio update < /dev/null > /root/update.log 2>&1; rc=$?
+            else STUDIO_LOCAL_REPO=/root/src "$U" studio update --local < /dev/null > /root/update.log 2>&1; rc=$?; fi
+            echo "RESULT update $n rc=$rc"; tail -5 /root/update.log; look "after update $n"
+          done
