@@ -16489,6 +16489,9 @@ def execute_tool(
         if not query and not url and not _clean_image_queries(image_queries):
             return "No query provided."
         start = _web_search_start(arguments)
+        own_file, read_it = _own_file(url or query, session_id, result_reader, is_url = bool(url))
+        if url and own_file:
+            return f"Error: {own_file}{_NOT_READ}, not a web page. {read_it}"
         if started_read is not None:
             return fit_output(started_read.result(start))
         return fit_output(
@@ -16501,6 +16504,9 @@ def execute_tool(
                 include_images = search_images,
                 image_queries = image_queries,
                 start = start,
+                note = f"\n\n{own_file}{_NOT_READ}, and this search did not read it. {read_it}"
+                if own_file
+                else "",
             ),
         )
     # Both run with the session's sandbox as cwd, so a chat deleted mid-call must not unlink it from under them.
@@ -20353,6 +20359,80 @@ def _note_text_search_outcome(found: bool, error, timeout) -> None:
         _text_search_failed_at = None if empty else time.monotonic()
 
 
+_ADDRESS_IN_QUERY = re.compile(
+    r"(?<!site:)(?:https?://|(?<![\w@./-])(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|dev|ai|app)/)"
+    r"[^\s\"'<>`“”，。；：！？、（）【】《》「」]+",
+    re.IGNORECASE,
+)
+
+
+_NOT_OPENED = "\n\nThis was a search: it did not open "
+_NOT_READ = " is a file in your working folder"
+_SEARCH_NOTE = re.compile(rf"{_NOT_OPENED}|\n\n\S+{_NOT_READ}")
+
+
+def _not_opened(query: str, website_policy) -> str:
+    from .web_access_policy import check_url_access
+
+    match = _ADDRESS_IN_QUERY.search(query)
+    if match is None:
+        return ""
+    address = match.group()
+    while address[-1] in ".,;:!?]}*" or (
+        address[-1] == ")" and address.count(")") > address.count("(")
+    ):
+        address = address[:-1]
+    if "://" not in address:
+        address = f"https://{address}"
+    if not check_url_access(address, website_policy)[0]:
+        return ""
+    return f'{_NOT_OPENED}{address}. To open it, call web_search with {{"url": "{address}"}}.'
+
+
+_FILE_IN_QUERY = re.compile(
+    r"(?<![\w@:/.-])(?:\.?/)?((?:[\w-]+/)*[\w-]+(?:\.[\w-]+)*\.[a-z]\w{0,7})(?![\w/-])", re.I
+)
+
+
+def _own_file(
+    text: str,
+    session_id,
+    reader: str | None,
+    is_url: bool = False,
+) -> "tuple[str, str]":
+    if is_url:
+        whole = _FILE_IN_QUERY.fullmatch(text.removeprefix("file://"))
+        names = [whole[1]] if whole else []
+    else:
+        names = list(dict.fromkeys(_FILE_IN_QUERY.findall(text)))
+    if not names or not reader:
+        return "", ""
+    try:
+        folder = resolve_sandbox_workdir(session_id)
+    except Exception:  # a project folder that is gone must not fail a web search
+        return "", ""
+    for name in names[:8]:
+        path = os.path.join(folder, name)
+        if os.path.isfile(path) and _contained_in_root(path, folder):
+            # cmd reads the / of `type src/app.js` as a switch.
+            show = f"cat {name}" if _posix_tools_available() else "type " + name.replace("/", "\\")
+            call = (
+                {"command": show}
+                if reader == "terminal"
+                else {"code": f"print(open('{name}').read())"}
+            )
+            return name, f"To read it, call {reader} with {json.dumps(call, ensure_ascii = False)}."
+    return "", ""
+
+
+def is_own_file_url(url: str, session_id) -> bool:
+    return bool(_own_file(url.strip(), session_id, "python", is_url = True)[0])
+
+
+def found_nothing(web_result: str) -> bool:
+    return _SEARCH_NOTE.split(web_result, 1)[0].strip() in EMPTY_SEARCH_RESULTS
+
+
 def _search_snippets(parts, footer):
     separator = "\n\n---\n\n"
     room = _request_result_room()
@@ -20393,6 +20473,7 @@ def _web_search(
     include_images: bool = False,
     image_queries = None,
     start: int = 0,
+    note: str = "",
 ) -> str:
     """search approved tiers, fetch a URL, or return registered ``[[img:<id>]]`` images alone."""
     if url and url.strip():
@@ -20429,6 +20510,7 @@ def _web_search(
     if cancel_event is not None and cancel_event.is_set():
         return "Search cancelled."
     sweep = None
+    not_opened = _not_opened(query, website_policy) or note
     try:
         from .web_access_policy import check_url_access, scope_search_query
 
@@ -20519,9 +20601,12 @@ def _web_search(
             raise last_error
         if not results:
             return _empty_result_with_requested_images(
-                EMPTY_SEARCH_RESULTS[1]
-                if rejected_results and restricted
-                else EMPTY_SEARCH_RESULTS[0],
+                (
+                    EMPTY_SEARCH_RESULTS[1]
+                    if rejected_results and restricted
+                    else EMPTY_SEARCH_RESULTS[0]
+                )
+                + not_opened,
                 subjects,
                 include_images,
                 timeout,
@@ -20542,7 +20627,7 @@ def _web_search(
             parts.append((f"Title: {title}\nURL: {href}\nSnippet: ", snippet))
         if not parts:
             return _empty_result_with_requested_images(
-                EMPTY_SEARCH_RESULTS[1],
+                EMPTY_SEARCH_RESULTS[1] + not_opened,
                 subjects,
                 include_images,
                 timeout,
@@ -20555,7 +20640,7 @@ def _web_search(
             "To get the full page content, call web_search with "
             'the url parameter (e.g. {"url": "<URL>"}).'
         )
-        text = _search_snippets(parts, footer)
+        text = _search_snippets(parts, footer + not_opened)
         if wikipedia_fallback:
             text = (
                 "General web search was unavailable or returned no usable results. "
@@ -20585,7 +20670,7 @@ def _web_search(
         # ddgs raises on an empty sweep; attach requested images only to empty results, not genuine errors.
         if failure == EMPTY_SEARCH_RESULTS[0]:
             return _empty_result_with_requested_images(
-                failure,
+                failure + not_opened,
                 subjects,
                 include_images,
                 timeout,
@@ -20593,7 +20678,7 @@ def _web_search(
                 website_policy,
                 sweep,
             )
-        return failure
+        return failure + not_opened
 
 
 # Bounds the credential scan; no search engine uses a query this long.
