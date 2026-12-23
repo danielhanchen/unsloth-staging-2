@@ -1,0 +1,346 @@
+diff --git a/tests/test_fsdp2_sharded_load_embedding_gloo.py b/tests/test_fsdp2_sharded_load_embedding_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..92f85cb0dd6dbfb6e895131bb67d2a25e6fddc6e
+--- /dev/null
++++ b/tests/test_fsdp2_sharded_load_embedding_gloo.py
+@@ -0,0 +1,169 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""A checkpoint larger than the GPU is loaded sharded under native FSDP2: each rank holds its rows of the embedding.
++FastLanguageModel compared the tokenizer's length with those rows, took the table for too short and grew it with
++uninitialized memory, so every rank looked tokens up in the wrong rows and trained on garbage without an error."""
++
++import multiprocessing
++import os
++
++if multiprocessing.parent_process() is not None or getattr(
++    multiprocessing.current_process(), "_inheriting", False
++):
++    os.environ["CUDA_VISIBLE_DEVICES"] = ""  # spawned gloo ranks: CPU only, also on GPU hosts
++
++import datetime  # noqa: E402
++import sys  # noqa: E402
++
++import pytest  # noqa: E402
++import torch  # noqa: E402
++
++pytest.importorskip("bitsandbytes")  # patch_model_and_tokenizer needs it
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_tp_native_gloo import _free_port  # noqa: E402
++
++WORLD, VOCAB, TOKENS = 2, 96, 90
++keeps_tables_whole = pytest.mark.skipif(
++    tuple(int(x) for x in torch.__version__.split(".")[:2]) < (2, 7),
++    reason = "native FSDP2 keeps the embedding whole with fully_shard(ignored_params), torch 2.7+",
++)
++
++
++def _tokenizer(tokens, pad):
++    import transformers
++    from tokenizers import Tokenizer, models
++
++    vocab = {f"t{i}": i for i in range(tokens)}
++    return transformers.PreTrainedTokenizerFast(
++        tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "t0")),
++        unk_token = "t0",
++        eos_token = "t1",
++        pad_token = f"t{pad}",
++    )
++
++
++def _config(tied, pad):
++    import transformers
++    return transformers.Qwen3Config(
++        vocab_size = VOCAB, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 2,
++        num_key_value_heads = 2, head_dim = 16, tie_word_embeddings = tied, pad_token_id = pad, eos_token_id = 1,
++    )  # fmt: skip
++
++
++def _load(folder, tokenizer):
++    """What FastLanguageModel.from_pretrained runs on the weights: transformers' load, then its own steps on the table."""
++    import transformers
++    from unsloth.models.llama import FastLlamaModel
++    from unsloth.tokenizer_utils import (
++        _sync_pad_token_id,
++        check_tokenizer,
++        zero_pad_embedding_rows,
++    )
++
++    model = transformers.AutoModelForCausalLM.from_pretrained(folder, dtype = torch.float32)
++    for p in model.parameters():
++        p.data = (
++            p.data.clone()
++        )  # a GPU load copies the rows out of the file, so they can be resized
++    model, _ = FastLlamaModel.post_patch(model, tokenizer, correct_dtype = torch.float32)
++    check_tokenizer(model, tokenizer, model_name = folder)
++    model.config.pad_token_id = None
++    _sync_pad_token_id(model, tokenizer)
++    assert model.config.pad_token_id == tokenizer.pad_token_id
++    zero_pad_embedding_rows(model, tokenizer)
++    return model
++
++
++def _rank(rank, port, folder, tokens, pad, full_finetuning):
++    os.environ.update(MASTER_ADDR = "127.0.0.1", MASTER_PORT = str(port), RANK = str(rank), WORLD_SIZE = str(WORLD),
++                      LOCAL_RANK = str(rank), LOCAL_WORLD_SIZE = str(WORLD))  # fmt: skip
++    import conftest  # noqa: F401  # the suite's CPU stand-in for CUDA, so that unsloth.models.llama imports
++    import torch.distributed as dist
++    from unsloth.models import fsdp2_load, fsdp2_native
++
++    torch.set_num_threads(2)
++    dist.init_process_group(
++        "gloo", rank = rank, world_size = WORLD, timeout = datetime.timedelta(seconds = 120)
++    )
++    try:
++        with fsdp2_load.fsdp2_sharded_loading() as state:
++            try:
++                model = _load(folder, _tokenizer(tokens, pad))
++            except RuntimeError as error:
++                torch.save(str(error), f"{folder}/rank{rank}.pt")
++                return
++        assert state["models"]
++        held = model.get_input_embeddings().weight.shape[0]
++        for name, p in model.named_parameters():
++            p.requires_grad_(full_finetuning or "q_proj" in name)
++        fsdp2_native.shard_model(
++            model, fsdp2_native.FSDP2Config(param_dtype = torch.float32, device = "cpu")
++        )
++        with torch.no_grad():
++            logits = model(input_ids = torch.arange(tokens)[None]).logits
++        torch.save((held, logits), f"{folder}/rank{rank}.pt")
++    finally:
++        dist.destroy_process_group()
++
++
++def _run(
++    tmp_path,
++    tied = False,
++    tokens = TOKENS,
++    pad = 2,
++    full_finetuning = False,
++):
++    import transformers
++
++    torch.manual_seed(0)
++    transformers.Qwen3ForCausalLM(_config(tied, pad)).save_pretrained(tmp_path)
++    ctx, port = multiprocessing.get_context("spawn"), _free_port()
++    ranks = [
++        ctx.Process(target = _rank, args = (r, port, str(tmp_path), tokens, pad, full_finetuning))
++        for r in range(WORLD)
++    ]
++    for p in ranks:
++        p.start()
++    for p in ranks:
++        p.join(300)
++    assert [p.exitcode for p in ranks] == [0] * WORLD
++    return [torch.load(f"{tmp_path}/rank{r}.pt", weights_only = False) for r in range(WORLD)]
++
++
++@keeps_tables_whole
++# The padding row belongs to the first rank (2) or to the second.
++@pytest.mark.parametrize(
++    "tied,pad,full_finetuning",
++    [(False, 2, False), (False, VOCAB // WORLD + 2, True), (True, VOCAB // WORLD + 2, False)],
++)
++def test_sharded_load_gives_the_outputs_of_a_full_load(tmp_path, tied, pad, full_finetuning):
++    ranks = _run(tmp_path, tied = tied, pad = pad, full_finetuning = full_finetuning)
++    model = _load(str(tmp_path), _tokenizer(TOKENS, pad))
++    with torch.no_grad():
++        expected = model(input_ids = torch.arange(TOKENS)[None]).logits
++    for held, logits in ranks:
++        torch.testing.assert_close(logits, expected, atol = 1e-5, rtol = 1e-5)
++        assert held == VOCAB // WORLD
++
++
++def test_the_rows_of_the_whole_table_count():
++    from unsloth.models import fsdp2_load
++    from unsloth.models.loader import _resize_vocab
++
++    whole, part = (torch.nn.Parameter(torch.zeros(rows, 4)) for rows in (8, 4))
++    part._unsloth_fsdp2_preload = {"shape": (8, 4), "rows": (4, 8), "world": 2, "rank": 1}
++    assert fsdp2_load.table_rows(whole) == fsdp2_load.table_rows(part) == 8
++    assert [fsdp2_load.local_row(part, row) for row in (3, 4, 7, 8)] == [None, 0, 3, None]
++    assert [fsdp2_load.local_row(whole, row) for row in (3, 8)] == [3, None]
++    model = torch.nn.Module()
++    table = torch.nn.Embedding(8, 4)
++    table.weight = part
++    model.get_input_embeddings = lambda: table
++    with pytest.raises(RuntimeError, match = "UNSLOTH_FSDP2_SHARDED_LOAD=0"):
++        _resize_vocab(model, 9)
++
++
++def test_a_tokenizer_longer_than_the_whole_table_is_refused(tmp_path):
++    for error in _run(tmp_path, tokens = VOCAB + 1):
++        assert "UNSLOTH_FSDP2_SHARDED_LOAD=0" in error
+diff --git a/unsloth/models/fsdp2_load.py b/unsloth/models/fsdp2_load.py
+index 0e1b7399bb45a7db1971b627a6cb49e3af1028e2..f8c846684379ee2fc39e0b4ce7494f4e6ab6d778 100644
+--- a/unsloth/models/fsdp2_load.py
++++ b/unsloth/models/fsdp2_load.py
+@@ -875,10 +875,53 @@ def _preload(p):
+     return getattr(p, _PRELOAD, None) if isinstance(p, torch.Tensor) else None
+ 
+ 
++def table_rows(weight):
++    """Rows of the whole table, also where this rank holds only its chunk of them."""
++    info = _preload(weight)
++    return weight.shape[0] if info is None else info["shape"][0]
++
++
++def local_row(weight, row):
++    """Where a tensor keeps `row` of the whole table: `row` itself, or its place in this rank's chunk. None if absent."""
++    info = _preload(weight)
++    if info is None:
++        return row if 0 <= row < weight.shape[0] else None
++    start, stop = info["rows"]
++    return row - start if start <= row < stop else None
++
++
+ def has_preloaded_shards(model):
+     return any(_preload(p) is not None for p in model.parameters())
+ 
+ 
++def keep_sharded_embedding(model, tokenizer):
++    """True when the input embedding holds only this rank's rows. The loader must then leave it alone: it compares
++    the tokenizer's length with the rows it sees, and would grow the chunk with uninitialized rows and rebuild it
++    without its tag, so every rank looked tokens up in the wrong rows."""
++    embedding = model.get_input_embeddings()
++    weight = getattr(embedding, "weight", None)
++    if not _sharded_chunk(weight):
++        return False
++    tokens, rows = len(getattr(tokenizer, "tokenizer", tokenizer) or ()), table_rows(weight)
++    if tokens > rows:
++        refuse_new_rows(model, tokens)
++    # As the loader sets it on the embedding it rebuilds.
++    pad = getattr(model.config, "pad_token_id", None)
++    embedding.padding_idx = pad if isinstance(pad, int) and 0 <= pad < rows else None
++    return True
++
++
++def refuse_new_rows(model, rows):
++    """Rows cannot be added to a table of which this rank holds only a part."""
++    weight = getattr(model.get_input_embeddings(), "weight", None)
++    if _sharded_chunk(weight):
++        raise RuntimeError(
++            f"Unsloth: the vocabulary has to grow to {rows} rows, but the checkpoint's embedding has "
++            f"{table_rows(weight)} and native FSDP2 sharded loading gave this rank only a part of them. Set "
++            "UNSLOTH_FSDP2_SHARDED_LOAD=0 to load the whole model on every rank first."
++        )
++
++
+ def _refuse_weight_dependent_lora_init(model):
+     configs = {}
+     m, seen = model, 0
+diff --git a/unsloth/models/llama.py b/unsloth/models/llama.py
+index c286d6dcbeede18729cace11f095316ebd99c517..ef18623e3b3b83885cebc5391a0e3f45aeb2d229 100644
+--- a/unsloth/models/llama.py
++++ b/unsloth/models/llama.py
+@@ -5436,8 +5436,14 @@ class FastLlamaModel:
+             cast_host_read_tables(model, False, correct_dtype)
+         except Exception:
+             pass
++        from .fsdp2_load import keep_sharded_embedding
++
+         model, tokenizer = patch_model_and_tokenizer(
+-            model, tokenizer, downcast_rope = True, correct_dtype = correct_dtype
++            model,
++            tokenizer,
++            downcast_rope = True,
++            fix_embeddings = not keep_sharded_embedding(model, tokenizer),
++            correct_dtype = correct_dtype,
+         )
+         return model, tokenizer
+ 
+diff --git a/unsloth/models/loader.py b/unsloth/models/loader.py
+index 5fd14c6587f448294562950e4516c49fb4fd56ff..1ca18988d06b7f4c8fa65731c3e42bff8b2c26db 100644
+--- a/unsloth/models/loader.py
++++ b/unsloth/models/loader.py
+@@ -45,6 +45,7 @@ from .inkling2_default_load import (
+     inkling2_resolver_target,
+ )
+ from .onthefly_quant import onthefly_fp4_active, onthefly_lowbit_load
++from .fsdp2_load import refuse_new_rows, table_rows
+ from .fsdp2_load import sharded_load_env as fsdp2_sharded_load_env
+ from .float8_training import (
+     convert_model_to_float8_training,
+@@ -740,10 +741,11 @@ def _output_vocab_rows(output):
+         out_features = getattr(output, "out_features", None)
+         if isinstance(out_features, int):
+             return out_features
+-    return output.weight.shape[0]
++    return table_rows(output.weight)
+ 
+ 
+ def _resize_vocab(model, new_size):
++    refuse_new_rows(model, new_size)
+     try:
+         getter = getattr(model, "get_output_embeddings", None)
+         output = getter() if callable(getter) else None
+@@ -793,7 +795,7 @@ def _replay_added_rows(model, gguf_load = False):
+         base = first[0] if isinstance(first, list) and first else None
+         if type(base) is not int:
+             return False
+-        rows = model.get_input_embeddings().weight.shape[0]
++        rows = table_rows(model.get_input_embeddings().weight)
+         output = model.get_output_embeddings()
+         out_rows = _output_vocab_rows(output) if output is not None else base
+     except Exception:
+@@ -850,7 +852,7 @@ def _grow_vocab_for_adapter(model, adapter_name, **hub_kwargs):
+     if rows is None:
+         return False
+     try:
+-        current = model.get_input_embeddings().weight.shape[0]
++        current = table_rows(model.get_input_embeddings().weight)
+         # patch_model_and_tokenizer grows only the input embedding to len(tokenizer), so lm_head can still be short.
+         output = model.get_output_embeddings()
+         if output is not None:
+diff --git a/unsloth/tokenizer_utils.py b/unsloth/tokenizer_utils.py
+index dae447cafa49750665166a4e879ae3d467197877..2eac513a3a5bfc2d5b16a383b41930928732dbbb 100644
+--- a/unsloth/tokenizer_utils.py
++++ b/unsloth/tokenizer_utils.py
+@@ -189,17 +189,20 @@ def zero_pad_embedding_rows(model, tokenizer):
+     if getattr(lm_head, "_unsloth_packed_lm_head", False):
+         lm_head = None
+     lm_head_weight = getattr(lm_head, "weight", None)
++    from .models.fsdp2_load import local_row
++
+     with torch.no_grad():
+         for module in model.modules():
+             if (
+                 type(module) is torch.nn.Embedding
+                 and module.padding_idx == pad_token_id
+-                and pad_token_id < module.weight.shape[0]
++                # A rank of a sharded load holds only its rows of the table.
++                and (row := local_row(module.weight, pad_token_id)) is not None
+                 and (
+                     lm_head_weight is None or module.weight.data_ptr() != lm_head_weight.data_ptr()
+                 )
+             ):
+-                module.weight[pad_token_id] = 0
++                module.weight[row] = 0
+ 
+ 
+ def _strip_bos_from_chat_template_text(chat_template, gap = ""):
+@@ -1261,8 +1264,10 @@ def _sync_pad_token_id(model, tokenizer):
+     pad_id = getattr(inner, "pad_token_id", None)
+     if type(pad_id) is not int or pad_id < 0:
+         return model
++    from .models.fsdp2_load import table_rows
++
+     try:
+-        rows = model.get_input_embeddings().weight.shape[0]
++        rows = table_rows(model.get_input_embeddings().weight)
+     except Exception:
+         return model
+     if pad_id >= rows:
+@@ -1947,7 +1952,9 @@ def check_tokenizer(
+     if tokenizer.__repr__().split("(", 1)[0] in IGNORED_TOKENIZER_CHECKING:
+         return tokenizer
+ 
+-    max_embedding_size = model.model.embed_tokens.weight.shape[0]
++    from .models.fsdp2_load import table_rows
++
++    max_embedding_size = table_rows(model.model.embed_tokens.weight)
+     added_tokens_fast = tokenizer.added_tokens_decoder
+     added_tokens_fast = {index: str(value) for index, value in added_tokens_fast.items()}
+     sorted_keys = sorted(added_tokens_fast)

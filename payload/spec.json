@@ -1,0 +1,153 @@
+{
+ "arms": [
+  {
+   "pkg": "unsloth",
+   "url": "https://github.com/unslothai/unsloth",
+   "sha": "12e8f11d7806d68003222198d56751d5daf237de"
+  },
+  {
+   "pkg": "unsloth",
+   "url": "https://github.com/unslothai/unsloth",
+   "sha": "12e8f11d7806d68003222198d56751d5daf237de",
+   "patch": "arm1.patch"
+  }
+ ],
+ "with": [
+  {
+   "pkg": "unsloth_zoo",
+   "url": "https://github.com/unslothai/unsloth-zoo",
+   "sha": "52708e36839fdcdca718e41d350972a3a46ecbd4"
+  }
+ ],
+ "envs": [
+  [
+   "transformers==5.27.1"
+  ],
+  [
+   "transformers==4.57.6",
+   "peft==0.18.0",
+   "trl==0.24.0"
+  ]
+ ],
+ "shards": [
+  [
+   "tests/test_deepseek_v41_native.py",
+   "tests/test_ep_packed_experts_gloo.py",
+   "tests/test_frozen_table_tp_gloo.py",
+   "tests/test_fsdp2_gguf_mixed_scale_chunks.py",
+   "tests/test_fsdp2_native_adamw_4bit_gloo.py",
+   "tests/test_fsdp2_native_sharded_load_gloo.py",
+   "tests/test_fsdp2_native_windows_rocm_gloo.py",
+   "tests/test_fsdp2_sharded_gather_peak.py",
+   "tests/test_fsdp2_sharded_load_compressed_tensors_gloo.py",
+   "tests/test_fsdp2_sharded_quantize_on_load_gloo.py",
+   "tests/test_gguf_added_rows_replay.py",
+   "tests/test_gguf_head_adapter_vocab_no_decode.py",
+   "tests/test_pp_gguf_stage_load_gloo.py",
+   "tests/test_pp_load_allocator_warmup_gloo.py",
+   "tests/test_pp_load_moe_gloo.py",
+   "tests/test_tp_inkling2_qlora_experts_gloo.py",
+   "tests/test_ulysses_inkling2_fsdp2_gloo.py"
+  ],
+  [
+   "tests/test_adapter_vocab_growth.py",
+   "tests/test_ep_expert_shapes_gloo.py",
+   "tests/test_fastmodel_pad_fallback_sync.py",
+   "tests/test_fsdp2_native_io_tables_gloo.py",
+   "tests/test_fsdp2_sharded_load_embedding_gloo.py",
+   "tests/test_onthefly_fp4_sharded_load.py",
+   "tests/test_parallel_inkling2_prequantized_gloo.py",
+   "tests/test_parallel_preflight_gloo.py",
+   "tests/test_pp_load_skip_offstage_reads_gloo.py",
+   "tests/test_sharded_load_bnb4_gloo.py",
+   "tests/test_sharded_load_meta_hub_kernels_gloo.py",
+   "tests/test_tokenizers_v1_compat.py",
+   "tests/test_tp_env_gloo.py",
+   "tests/test_tp_kv_replicated_gloo.py",
+   "tests/test_tp_native_gloo.py",
+   "tests/test_trainable_token_adapter_grows_vocab.py"
+  ],
+  [
+   "tests/test_check_tokenizer_unrepairable_raises.py",
+   "tests/test_ep_adapter_sharded_load_gloo.py",
+   "tests/test_ep_converter_expert_stacks_gloo.py",
+   "tests/test_ep_one_expert_load_sites_gloo.py",
+   "tests/test_frozen_table_fsdp2_gloo.py",
+   "tests/test_frozen_table_pp_gloo.py",
+   "tests/test_fsdp2_gather_receive_budget_gloo.py",
+   "tests/test_fsdp2_gguf_chunk_dora_refusal.py",
+   "tests/test_fsdp2_gguf_mixed_scale_modules_to_save_gloo.py",
+   "tests/test_gguf_packed_parallel_gloo.py",
+   "tests/test_gguf_packed_parallel_routes.py",
+   "tests/test_parallel_auto.py",
+   "tests/test_pp_load_gloo.py",
+   "tests/test_pp_load_quantize_on_load_gloo.py",
+   "tests/test_pp_load_vlm_text_only_gloo.py",
+   "tests/test_sharded_load_host_tables.py"
+  ]
+ ],
+ "opts": [],
+ "reqs": [
+  "typer>=0.19.0,<0.29",
+  "rich",
+  "pydantic",
+  "pyyaml",
+  "json5>=0.9.25",
+  "nest-asyncio",
+  "huggingface-hub>=0.34.0",
+  "structlog>=24.1.0",
+  "click>=8.0",
+  "certifi>=2026.10.19",
+  "wheel>=0.42.0",
+  "packaging",
+  "numpy",
+  "tqdm",
+  "psutil",
+  "protobuf",
+  "sentencepiece>=0.2.0,<0.2.3 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+  "sentencepiece>=0.2.0 ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<=5.2.0",
+  "accelerate>=0.34.1",
+  "peft>=0.18.0,!=0.11.0",
+  "huggingface_hub>=0.34.0",
+  "hf_transfer ; sys_platform != 'win32' or platform_machine != 'ARM64'",
+  "diffusers>=0.39.0 ; python_version >= '3.10'",
+  "diffusers ; python_version < '3.10'",
+  "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
+  "trl>=0.18.2,!=0.19.0,<=1.20.0",
+  "sentence-transformers",
+  "torch>=2.4.0,<2.16.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "torchao>=0.13.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "triton>=3.0.0 ; ('linux' in sys_platform)",
+  "accelerate>=0.34.1 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "trl>=0.18.2,!=0.19.0,<=1.20.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "peft>=0.18.0,!=0.11.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "cut_cross_entropy ; python_version >= '3.10' and (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "einops ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "mlx==0.33.0 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and python_version >= '3.11' and '23.' not in platform_release",
+  "mlx==0.32.5 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and (python_version < '3.11' or '23.' in platform_release)",
+  "mlx-lm>=0.31.3,<=0.32.2 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
+  "mlx-vlm>=0.6.4,<=0.8.6 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
+  "packaging>=24.1",
+  "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
+  "sentencepiece>=0.2.0",
+  "pillow",
+  "regex",
+  "msgspec",
+  "typing_extensions",
+  "filelock",
+  "requests>=2.32.4",
+  "torch",
+  "torchvision",
+  "torchao",
+  "bitsandbytes",
+  "transformers",
+  "trl",
+  "peft",
+  "accelerate",
+  "einops",
+  "pytest>=8,<9.2",
+  "pytest-xdist>=3"
+ ],
+ "timeout_min": 60
+}
