@@ -1,0 +1,82 @@
+name: staging python headers through studio update
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+jobs:
+  update:
+    name: debian 13 update ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    container: debian:trixie
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOME: /root
+      UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+      UNSLOTH_VERBOSE: '1'
+      UNSLOTH_TORCH_INDEX_FAMILY: cu130
+      VPY: /root/.unsloth/studio/unsloth_studio/bin/python
+    steps:
+      - name: A distro with its own Python and no -dev package
+        run: |
+          set -e
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git python3 >/dev/null
+          find /usr/include -name Python.h | grep . && exit 1 || echo "no Python.h in the distro"; df -h / | tail -1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install as it was before the installer chose uv's Python
+        run: |
+          set -eo pipefail
+          curl -fsSL https://raw.githubusercontent.com/unslothai/unsloth/76007840ad95f16738c2f790d7da811fec5b754f/install.sh -o /root/before.sh
+          sh /root/before.sh < /dev/null 2>&1 | tail -80
+          test "$(readlink -f "$VPY")" = /usr/bin/python3.13
+          "$VPY" -c 'import torch; print("RESULT torch", torch.__version__); assert torch.version.cuda'
+          "$VPY" -c 'import triton; print("RESULT triton", triton.__version__)'
+      - name: The change, as the update brings it
+        run: |
+          set -e
+          kit=$PWD/.github/kit; uname -m
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth /root/src; cd /root/src
+          git checkout -q 9ecb458814988a8bb4a100eed25acb97f6790234; git apply "$kit/headers.patch"; git status --short
+          cat > /root/helper.py <<'P'
+          import ctypes, importlib.machinery, importlib.util, logging, os, subprocess, sys, tempfile
+          logging.basicConfig(level = logging.INFO); sys.path.insert(0, os.environ["SRC"] + "/studio/backend")
+          from core import _linux_cc
+          print("RESULT compiler", _linux_cc.ensure_linux_c_compiler(), "| extra include", os.environ.get("TRITON_CUDART_PATH"))
+          import triton
+          from triton.runtime.build import compile_so_from_file
+          d = tempfile.mkdtemp(); os.environ["TRITON_CACHE_DIR"] = tempfile.mkdtemp()
+          subprocess.run(["gcc", "-shared", "-o", d + "/libcuda.so.1", "-x", "c", "/dev/null"], check = True)
+          nv = os.path.join(os.path.dirname(triton.__file__), "backends", "nvidia")
+          try:
+              so = compile_so_from_file(os.path.join(nv, "driver.c"), "cuda_utils", [d], [os.path.join(nv, "include")], ["libcuda.so.1"])
+              ctypes.CDLL(d + "/libcuda.so.1"); sys.setdlopenflags(os.RTLD_LAZY)
+              l = importlib.machinery.ExtensionFileLoader("cuda_utils", so); m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("cuda_utils", so, loader = l)); l.exec_module(m)
+              assert hasattr(m, "ARG_KERNEL"); print("RESULT helper built-and-loaded")
+          except Exception as e:
+              print("RESULT helper failed", type(e).__name__, str(e)[:120])
+          P
+          SRC=/root/src "$VPY" /root/helper.py 2>&1 | tee before.txt; grep -q 'RESULT helper failed' before.txt; grep -q 'Python.h: No such file' before.txt
+      - name: unsloth studio update
+        run: |
+          set +e
+          export STUDIO_LOCAL_REPO=/root/src
+          for n in 1 2; do
+            /root/.unsloth/studio/unsloth_studio/bin/unsloth studio update --local < /dev/null > /root/update$n.log 2>&1; rc=$?
+            echo "RESULT update $n rc=$rc"; grep -nE 'Python\.h|C headers' /root/update$n.log; tail -6 /root/update$n.log; [ $rc = 0 ] || { echo "::error::update $n failed"; tail -120 /root/update$n.log; ls -la /root/.unsloth/studio/unsloth_studio/bin | head -40; exit 1; }
+          done
+          test "$(readlink -f "$VPY")" = /usr/bin/python3.13 || { echo "::error::the update changed the Python"; exit 1; }
+          [ "$(grep -c 'added the C headers' /root/update1.log)" = 1 ] && [ "$(grep -c 'added the C headers' /root/update2.log)" = 0 ]
+      - name: Triton's helper after the update
+        run: |
+          find /usr/include -name Python.h | grep . && exit 1; du -sh /root/.unsloth/studio/unsloth_studio/include/unsloth-python3.13
+          SRC=/root/src "$VPY" /root/helper.py 2>&1 | tee after.txt; grep -q 'RESULT helper built-and-loaded' after.txt
+          "$VPY" -c 'import torch; print("RESULT torch", torch.__version__)'
