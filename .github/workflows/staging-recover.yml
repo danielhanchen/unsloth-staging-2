@@ -1,0 +1,72 @@
+name: staging recover a broken update --local
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+jobs:
+  recover:
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arm: broken-then-main, sha: '72dd967d9a7b546b026b97e3e6ef9b126f791efc', broken: '1'}
+          - {arm: broken-then-pr, sha: '81a9d57638c36a7ad22237ca92051a808136c36d', broken: '1'}
+          - {arm: fresh-pr, sha: '81a9d57638c36a7ad22237ca92051a808136c36d', broken: ''}
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOME: /root
+      ARM: ${{ matrix.arm }}
+      SHA: ${{ matrix.sha }}
+      BROKEN: ${{ matrix.broken }}
+      OLD: '42d9d9f29b5a5d3187198deecabd9659da1652ee'
+      UNSLOTH_VERBOSE: '1'
+      VENV: /root/.unsloth/studio/unsloth_studio
+      STUDIO_LOCAL_REPO: /root/src
+    steps:
+      - name: Released install.sh and a checkout from before 25350
+        run: |
+          set -eo pipefail
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git python3 >/dev/null
+          curl -fsSL https://unsloth.ai/install.sh -o /root/install.sh; sha256sum /root/install.sh
+          sh /root/install.sh < /dev/null > /root/install.log 2>&1 || { tail -120 /root/install.log; exit 1; }
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth /root/src
+          git -C /root/src fetch -q origin "$SHA" "$OLD"
+          cat > /root/h.sh <<'S'
+          msg="No module named 'studio.backend.utils'"
+          run() { n=$1; shift; rc=0; "$@" < /dev/null > "/root/$n.log" 2>&1 || rc=$?; e=no; grep -qF "$msg" "/root/$n.log" && e=yes; echo "RESULT $ARM | $n rc=$rc import-error=$e | $(grep -v '^ *$' "/root/$n.log" | tail -1 | cut -c1-150)"; }
+          folder() { s=$(echo "$VENV"/lib/python3*/site-packages/studio); if [ -d "$s" ]; then echo "RESULT $ARM | folder $1: present, $(find "$s" -type f | wc -l) files, __init__.py $([ -f "$s/__init__.py" ] && echo yes || echo no)"; else echo "RESULT $ARM | folder $1: gone"; fi; }
+          at() { git -C /root/src checkout -q "$1"; test "$(git -C /root/src rev-parse HEAD)" = "$1"; echo "RESULT $ARM | checkout $1: installer removal=$(grep -c 'def _remove_leftover_studio_package' /root/src/studio/install_python_stack.py) startup check=$([ -f /root/src/unsloth_cli/_studio_package.py ] && echo 1 || echo 0)"; }
+          S
+          . /root/h.sh; run release-version "$VENV/bin/unsloth" --version; folder release
+      - name: Break it with the old update
+        if: matrix.broken == '1'
+        run: |
+          . /root/h.sh; at "$OLD"; cd /root
+          run old-update "$VENV/bin/unsloth" studio update --local; [ $rc = 0 ] || { tail -120 /root/old-update.log; exit 1; }
+          folder old-update
+          run old-version "$VENV/bin/unsloth" --version; [ $rc != 0 ] && [ $e = yes ] || { echo "::error::setup void, the install is not broken"; exit 1; }
+      - name: Bring the checkout forward and measure
+        run: |
+          set +e; . /root/h.sh; at "$SHA"; cd /root
+          run version "$VENV/bin/unsloth" --version
+          run update-1 "$VENV/bin/unsloth" studio update --local; u=$rc; tail -4 /root/update-1.log; folder update-1
+          run version-after-1 "$VENV/bin/unsloth" --version
+          run update-2 "$VENV/bin/unsloth" studio update --local; folder update-2
+          run help-after-2 "$VENV/bin/unsloth" -h
+          grep -hiE "leftover|could not remove|traceback" /root/update-1.log /root/update-2.log | head
+          "$VENV/bin/python" -I -c 'import studio.backend.utils as u; print("RESULT plain python imports", u.__file__)' 2>&1 | tail -1
+          [ $u = 0 ] && echo "RESULT $ARM | RECOVERED by the command" || echo "RESULT $ARM | NOT RECOVERED by the command"
+          exit 0
+      - name: Does running the installer again help
+        if: matrix.arm == 'broken-then-main'
+        run: |
+          set +e; . /root/h.sh; cd /root
+          run installer-again sh /root/install.sh; folder installer-again
+          run version-after-installer "$VENV/bin/unsloth" --version; exit 0
