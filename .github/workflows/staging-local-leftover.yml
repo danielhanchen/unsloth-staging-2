@@ -1,0 +1,57 @@
+name: staging local update leftover
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+jobs:
+  update:
+    name: local and back
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOME: /root
+      UNSLOTH_STUDIO_DISABLE_PUBLIC_CHECK: '1'
+      UNSLOTH_VERBOSE: '1'
+      U: /root/.unsloth/studio/unsloth_studio/bin/unsloth
+      SP: /root/.unsloth/studio/unsloth_studio/lib/python3.13/site-packages
+      OXC: studio/backend/core/data_recipe/oxc-validator/node_modules
+      BASE: 4e10d1a3cf41f276b9c1d70ad97532d3ae976424
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Released version, then a checkout with the change
+        run: |
+          set -eo pipefail; kit=$PWD/.github/kit; cd /root
+          curl -fsSL https://unsloth.ai/install.sh -o install.sh; sh install.sh < /dev/null 2>&1 | tail -20
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth /root/src; cd /root/src; git checkout -q $BASE; git apply "$kit/leftover.patch"; git status --short
+      - name: Local, local, released, local
+        run: |
+          set +e; cd /root; bad=0
+          "$SP/../../../bin/python" - <<'P'
+          import csv, os
+          sp = os.environ["SP"]; own = {os.path.normpath(os.path.join(sp, r[0])) for d in os.listdir(sp) if d.startswith("unsloth-") and d.endswith(".dist-info") for r in csv.reader(open(f"{sp}/{d}/RECORD"))}
+          left = [os.path.relpath(os.path.join(r, f), sp) for r, _, fs in os.walk(sp + "/studio") for f in fs if os.path.join(r, f) not in own]
+          print("RESULT files the package does not own:", len(left), "| in node_modules", sum("/node_modules/" in x for x in left), "| __pycache__", sum("__pycache__" in x for x in left))
+          for x in left:
+              if "/node_modules/" not in x and "__pycache__" not in x: print("RESULT   ", x)
+          P
+          step() {
+            want=$1; shift; "$@" < /dev/null > /root/u.log 2>&1; rc=$?
+            v=$(cd /tmp; "$U" --version 2>&1 | tail -1); "$U" studio --help > /dev/null 2>&1; h=$?
+            where=$(cd /tmp; "$SP/../../../bin/python" -c 'import studio; print(studio.__file__)' 2>&1 | tail -1)
+            echo "RESULT $want: update rc=$rc, --version: $v, studio --help rc=$h, studio from $where, npm in checkout $(ls /root/src/$OXC 2>/dev/null | wc -l), npm in site-packages $(ls $SP/$OXC 2>/dev/null | wc -l)"
+            root=/root/src/studio/; [ $want = released ] && root=$SP/studio/
+            if [ $rc != 0 ] || [ $h != 0 ] || [ "$where" != "${root}__init__.py" ]; then echo "::error::$want"; tail -40 /root/u.log; bad=1; fi
+          }
+          export STUDIO_LOCAL_REPO=/root/src
+          step local "$U" studio update --local; step local "$U" studio update --local
+          step released env -u STUDIO_LOCAL_REPO "$U" studio update
+          step local "$U" studio update --local
+          exit $bad
