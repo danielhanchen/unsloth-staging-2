@@ -1,0 +1,195 @@
+diff --git a/studio/backend/core/training/trainer.py b/studio/backend/core/training/trainer.py
+index 523aefb601fc77f53972c94efeb51dc018e43dd9..3997c9be1899a9189e38c1c1905d8e537edcc1d6 100644
+--- a/studio/backend/core/training/trainer.py
++++ b/studio/backend/core/training/trainer.py
+@@ -1936,6 +1936,15 @@ class UnslothTrainer:
+                         return False
+ 
+             device_map = get_device_map(gpu_ids)
++            if (
++                device_map == "sequential"
++                and not self._offload_layers
++                and torch.cuda.is_available()
++                and torch.cuda.device_count() == 1
++            ):
++                # The same placement on one card, but a named "sequential" stops Core from keeping the per-layer table
++                # of Gemma 3n / 4 E models in host RAM when the card has no room for it.
++                device_map = "unsloth"
+             logger.info(
+                 f"Using device_map='{device_map}' ({get_visible_gpu_count()} GPU(s) visible)"
+             )
+diff --git a/studio/backend/core/training/worker.py b/studio/backend/core/training/worker.py
+index 3304914c0eac5e299eea956f27be75b92f1d4705..8f5456481559a75de56c609211bb7fc9b74a0605 100644
+--- a/studio/backend/core/training/worker.py
++++ b/studio/backend/core/training/worker.py
+@@ -2080,8 +2080,11 @@ def _device_budget_gb(
+ 
+ 
+ def _offload_plan_shape(config: dict) -> dict:
+-    """The per-device batch and LoRA rank an Auto offload plan sizes its training reserve for."""
+-    return {"batch_size": config.get("batch_size"), "lora_rank": config.get("lora_r")}
++    """The rows per forward and LoRA rank an Auto offload plan sizes its training reserve for."""
++    rows = config.get("batch_size")
++    if rows and config.get("rl_method") in ("dpo", "orpo"):
++        rows *= 2  # chosen and rejected run in one forward
++    return {"batch_size": rows, "lora_rank": config.get("lora_r")}
+ 
+ 
+ def _visible_gpu_count() -> int:
+@@ -5442,9 +5445,6 @@ def run_training_process(*, event_queue: Any, stop_queue: Any, config: dict) ->
+         if is_preference
+         else None
+     )
+-    if is_preference:
+-        # Not planned for paired forwards yet; the route refuses it, this keeps a stale config safe.
+-        config["offload_layers"] = 0
+     if is_grpo:
+         # Layer offload is not planned for generation, and vLLM must be loaded with the model.
+         config["offload_layers"] = 0
+diff --git a/studio/backend/routes/training.py b/studio/backend/routes/training.py
+index 107f7eb2e03882d41e4bd918c2be95a2b6ea26df..d593ac0c3b6aaadf2e7dc8b8a611d0915ac9cf13 100644
+--- a/studio/backend/routes/training.py
++++ b/studio/backend/routes/training.py
+@@ -2597,10 +2597,6 @@ def _validate_preference_request(request: TrainingStartRequest) -> None:
+         raise _grpo_refusal(
+             f"Drafter training follows supervised fine-tuning; it is not available with {label}."
+         )
+-    if request.offload_layers:
+-        raise _grpo_refusal(
+-            f"Layer offloading is not planned for {label} yet; set offload_layers to 0."
+-        )
+     if request.lora_base_precision != "default" or request.qat_scheme is not None:
+         raise _grpo_refusal(
+             f"{label} trains on a 16-bit or 4-bit (QLoRA) base; lora_base_precision and qat_scheme are not "
+diff --git a/studio/backend/tests/test_audio_vlm_train_load.py b/studio/backend/tests/test_audio_vlm_train_load.py
+index 426bc537c1709d77ba102b1acd93b15f68d2ed09..d3de2c16d8fa3b3f5aed53a4d3d9d6ba58128515 100644
+--- a/studio/backend/tests/test_audio_vlm_train_load.py
++++ b/studio/backend/tests/test_audio_vlm_train_load.py
+@@ -90,6 +90,7 @@ def load(monkeypatch):
+         returns = None,
+         vision_known = True,
+         multimodal = None,
++        **load_kwargs,
+     ):
+         multimodal = not vision if multimodal is None else multimodal
+         monkeypatch.setattr(trainer_mod, "is_vision_model", lambda *a, **k: vision)
+@@ -111,6 +112,7 @@ def load(monkeypatch):
+             load_in_4bit = False,
+             trust_remote_code = True,
+             local_files_only = True,
++            **load_kwargs,
+         )
+         assert ok, [e for e in calls.get("errors", []) if e]
+         assert trainer.is_audio_vlm
+@@ -138,6 +140,26 @@ def test_an_inconclusive_vision_probe_keeps_the_default_load(load):
+     assert "auto_model" not in kwargs
+ 
+ 
++@pytest.mark.parametrize(
++    "device_map, cards, layers, expected",
++    [
++        ("sequential", 1, 0, "unsloth"),
++        ("sequential", 1, "auto", "sequential"),
++        ("sequential", 2, 0, "sequential"),
++        ("unsloth_balanced", 2, 0, "unsloth_balanced"),
++    ],
++)
++def test_one_card_leaves_the_placement_to_core(
++    load, monkeypatch, device_map, cards, layers, expected
++):
++    # Core keeps the per-layer table of Gemma 3n / 4 E models in host RAM only when no placement was named.
++    monkeypatch.setattr(trainer_mod, "get_device_map", lambda gpu_ids: device_map)
++    monkeypatch.setattr(trainer_mod.torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(trainer_mod.torch.cuda, "device_count", lambda: cards)
++    _, kwargs = load(vision = True, offload_layers = layers)
++    assert kwargs["device_map"] == expected
++
++
+ def test_audio_without_a_multimodal_class_keeps_the_default_load(load):
+     _, kwargs = load(vision = False, multimodal = False)  # AudioFlamingo3
+     assert "auto_model" not in kwargs
+diff --git a/studio/backend/tests/test_preference_training.py b/studio/backend/tests/test_preference_training.py
+index 58028eceeeeb063fdbf0fe337d13ee9ecfbcb3b0..410d710638e387d6beae121d396f942f956e44f4 100644
+--- a/studio/backend/tests/test_preference_training.py
++++ b/studio/backend/tests/test_preference_training.py
+@@ -1325,7 +1325,6 @@ def test_supervised_and_grpo_runs_carry_no_preference_settings():
+         ({"eval_steps": 0.1}, {}, "do not evaluate yet"),
+         ({"eval_split": "test"}, {}, "do not evaluate yet"),
+         ({"early_stopping_patience": 2}, {}, "Early stopping"),
+-        ({"offload_layers": 2}, {}, "offloading"),
+         ({"parallel_mode": "ddp"}, {}, "one training process"),
+         (
+             {"training_type": "KTO", "batch_size": 1, "gradient_accumulation_steps": 8},
+@@ -1345,6 +1344,33 @@ def test_route_refuses_unsupported_preference_runs_with_a_400(kwargs, start_kw,
+         assert label in detail or "KTO" in detail or "preference" in detail
+ 
+ 
++@pytest.mark.parametrize("training_type", ["DPO", "ORPO", "KTO"])
++@pytest.mark.parametrize("layers", ["auto", 2])
++def test_offloaded_layers_reach_a_preference_run(training_type, layers):
++    from core.training.training import _build_training_worker_config
++
++    captured = _start(_request(training_type = training_type, offload_layers = layers))
++    config = _build_training_worker_config({**captured, "model_name": "unsloth/test"})
++    assert config["offload_layers"] == layers
++
++
++def test_the_worker_turns_offload_off_for_grpo_only():
++    source = ast.unparse(_function(_tree(_WORKER), "run_training_process"))
++    grpo = source.index("if is_grpo:\n")
++    assert "config['offload_layers'] = 0" not in source[source.index("is_preference =") : grpo]
++    assert "config['offload_layers'] = 0" in source[grpo : grpo + 200]
++
++
++@pytest.mark.parametrize(
++    "method, rows", [("dpo", 4), ("orpo", 4), ("kto", 2), ("grpo", 2), (None, 2)]
++)
++def test_auto_offload_plans_for_both_rows_of_a_pair(method, rows):
++    from core.training.worker import _offload_plan_shape
++
++    config = {"rl_method": method, "batch_size": 2, "lora_r": 16}
++    assert _offload_plan_shape(config) == {"batch_size": rows, "lora_rank": 16}
++
++
+ def test_kto_with_apo_zero_unpaired_takes_batch_size_one():
+     captured = _start(
+         _request(
+diff --git a/studio/frontend/src/features/training/api/mappers.ts b/studio/frontend/src/features/training/api/mappers.ts
+index 60907f41cab6a82f6125194f018da1830cf63350..b993d047a121d9c1c437a5f2a8f7ebfa0d123baf 100644
+--- a/studio/frontend/src/features/training/api/mappers.ts
++++ b/studio/frontend/src/features/training/api/mappers.ts
+@@ -82,9 +82,8 @@ export function offloadSupported(
+ ): boolean {
+   return (
+     config.trainingMethod !== "full" &&
+-    // GRPO generation and preference pairs are not planned around swapped layers.
++    // GRPO generation is not planned around swapped layers.
+     config.trainingMethod !== "grpo" &&
+-    config.trainingMethod !== "preference" &&
+     !config.isEmbeddingModel &&
+     (!config.isAudioModel || config.isVisionModel) &&
+     config.modelType !== "embeddings" &&
+diff --git a/studio/frontend/tests/training-start-payload-offload.test.ts b/studio/frontend/tests/training-start-payload-offload.test.ts
+index 3f90c3c2c5b1ee4ed6134142b04543e366bf3243..0a7363ebfe73b5fd7011bb4f952000de2bb06dc4 100644
+--- a/studio/frontend/tests/training-start-payload-offload.test.ts
++++ b/studio/frontend/tests/training-start-payload-offload.test.ts
+@@ -37,11 +37,19 @@ test("the Auto default is sent off wherever offload cannot run", () => {
+     { trainingMethod: "full" as const },
+     { isEmbeddingModel: true },
+     { gradientCheckpointing: "none" as const },
++    { trainingMethod: "grpo" as const },
+   ]) {
+     assert.equal(offloadPayload({ ...base, ...unsupported }).offload_layers, 0, JSON.stringify(unsupported));
+   }
+ });
+ 
++test("DPO, ORPO and KTO offload layers like a normal run", () => {
++  const config = { ...base, trainingMethod: "preference" as const };
++  assert.equal(offloadSupported(config), true);
++  assert.equal(offloadPayload(config).offload_layers, "auto");
++  assert.equal(offloadPayload({ ...config, offloadLayers: 4 }).offload_layers, 4);
++});
++
+ test("auto carries the budget and an auto depth", () => {
+   assert.deepEqual(
+     offloadPayload({ ...base, offloadLayers: "auto", offloadVramGb: 11.5, prefetchDepth: "auto" }),
