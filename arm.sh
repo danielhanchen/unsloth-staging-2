@@ -6,4 +6,4 @@ export LOAD='{"model_path":"unsloth/Z-Image-Turbo-GGUF","gguf_filename":"z-image
 "${PY:-python}" -u "$H/hub.py" "$H/work/tiny" $PORT "${DELAY:-0.08}" "$HUB_LOG" > "$W/hub.out" 2>&1 & export HUB_PID=$!
 for _ in $(seq 60); do grep -q ready "$W/hub.out" && break; sleep 0.5; done; cat "$W/hub.out"
 run() { "${PY:-python}" -u "$H/driver.py" "$T" "$H/res/loads.json" "$L" "$1" 2>> "$H/res/$L.stderr.log"; echo "rc=$?"; }
-run load,load,load,wait; run load,off,load,pic; HUB_UP=0 run load,pic; kill $HUB_PID 2>/dev/null; true
+run load,load,load,wait; run load,pic,off,load,pic; HUB_UP=0 run load,pic; kill $HUB_PID 2>/dev/null; true

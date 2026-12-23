@@ -1,6 +1,8 @@
 """A tiny Z-Image-Turbo for the MLX engine, laid out as the two Hub repos Studio reads. Real: tokenizer, VAE, configs (public files).
 Tiny with random weights: the denoiser (2 layers, width 192) as a Q8_0 GGUF and the text encoder (3 layers, width 128)."""
 import sys, os, json, shutil, pathlib, numpy as np
+from huggingface_hub import constants
+assert os.environ.get("CI") or pathlib.Path(constants.HF_HUB_CACHE).is_relative_to(pathlib.Path(__file__).resolve().parent), constants.HF_HUB_CACHE
 out = pathlib.Path(sys.argv[1]); base = out / "Tongyi-MAI/Z-Image-Turbo"; gg = out / "unsloth/Z-Image-Turbo-GGUF"
 if out.exists(): shutil.rmtree(out)
 base.mkdir(parents=True, exist_ok=True); gg.mkdir(parents=True, exist_ok=True)

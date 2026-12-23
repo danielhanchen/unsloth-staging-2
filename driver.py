@@ -43,6 +43,7 @@ with TestClient(app) as c:
     n = sum(r["arm"] == label and "load" in r for r in rows); up = E.get("HUB_UP", "1") == "1"
     for at, step in enumerate(plan):
         if step == "off":
+            print("unload", ask(c, "POST", "/images/unload")[0], flush=True)
             if E.get("HUB_PID"): os.kill(int(E["HUB_PID"]), signal.SIGTERM); time.sleep(0.5)
             else: E["BLOCK"] = "1"
             up = False; continue
@@ -53,8 +54,7 @@ with TestClient(app) as c:
             t = time.time(); code, g = ask(c, "POST", "/images/generate", {"prompt": "a red apple on a table", "width": 256, "height": 256, "steps": 2, "seed": 1}); row = {"arm": label, "picture": code, "seconds": round(time.time() - t, 1), "hub_up": up}
             if code == 200 and isinstance(g, dict) and g.get("images"):
                 import numpy as np; from PIL import Image
-                im = g["images"][0]; raw = im if isinstance(im, str) else next(v for v in im.values() if isinstance(v, str) and len(v) > 1000)
-                data = base64.b64decode(raw.split(",")[-1]); a = np.asarray(Image.open(io.BytesIO(data)).convert("RGB")); (out.parent / f"{label}_{'up' if up else 'offline'}_{n}.png").write_bytes(data)
+                data = next(pathlib.Path(E["UNSLOTH_STUDIO_HOME"]).rglob(g["images"][0]["id"] + "*.png")).read_bytes(); a = np.asarray(Image.open(io.BytesIO(data)).convert("RGB")); (out.parent / f"{label}_{'up' if up else 'offline'}_{n}.png").write_bytes(data)
                 row.update(size=list(a.shape), std=round(float(a.std()), 2), sha=__import__("hashlib").sha256(a.tobytes()).hexdigest()[:12])
             else: row["answer"] = str(g)[:600]
             print(row, flush=True); rows.append(row); out.write_text(json.dumps(rows, indent=1)); continue
@@ -74,8 +74,8 @@ with TestClient(app) as c:
         t2 = time.time(); a2 = len(hub_lines()); b2 = len(seen); hub = hub_lines()[a0:a2]
         row = {"arm": label, "load": n, "pid": os.getpid(), "hub_up": up, "plan_http": pcode, "load_http": code, "loaded": bool(s.get("loaded")), "engine": s.get("engine"), "plan_s": round(t1 - t, 2), "load_s": round(t2 - t1s, 2), "stage_s": round(t1s - t1, 2), "staged_files": staged,
                "requests_plan": (a1 - a0) if HUBLOG else b1 - b0, "requests_stage": (a1s - a1) if HUBLOG else b1s - b1, "requests_load": (a2 - a1s) if HUBLOG else b2 - b1s, "client_seen": b2 - b0, "client_hosts": dict(collections.Counter(x[1] for x in seen[b0:b2])), "plan": ({k: p.get(k) for k in ("entries", "plan_failed", "incompatible_reason")} if isinstance(p, dict) else None), "list": [x[1:] for x in hub] if HUBLOG else seen[b0:b2]}
-        if not s.get("loaded"): row["error"] = str((l, pr if code == 200 else None))[:700]
+        if not s.get("loaded"): row["error"] = str((pr or {}).get("error") if code == 200 else l)[:500]
         if isinstance(p, dict) and pcode != 200: row["plan_error"] = str(p)[:300]
         print({k: v for k, v in row.items() if k not in ("list", "plan")}, flush=True); rows.append(row); out.write_text(json.dumps(rows, indent=1))
-        if s.get("loaded") and plan[at + 1:at + 2] != ["pic"]: print("unload", ask(c, "POST", "/images/unload")[0], flush=True)
+        if s.get("loaded") and plan[at + 1:at + 2] == ["load"]: print("unload", ask(c, "POST", "/images/unload")[0], flush=True)
 print("done", flush=True); os._exit(0)
