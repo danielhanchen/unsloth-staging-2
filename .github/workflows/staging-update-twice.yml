@@ -1,0 +1,94 @@
+name: staging update --local twice
+on:
+  pull_request:
+    branches: [upstream-main]
+permissions:
+  contents: read
+jobs:
+  twice:
+    name: update twice ${{ matrix.arm }}
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: base
+            sha: '760565c190ac1c2e321c06efea56e697a389893f'
+          - arm: head
+            sha: 'ad854c58b2cb60492853650aa502b0d710d98f4a'
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOME: /root
+      ARM: ${{ matrix.arm }}
+      SHA: ${{ matrix.sha }}
+      HEAD_SHA: 'ad854c58b2cb60492853650aa502b0d710d98f4a'
+      UNSLOTH_VERBOSE: '1'
+      VENV: /root/.unsloth/studio/unsloth_studio
+    steps:
+      - name: Released install.sh
+        run: |
+          set -eo pipefail
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl git python3 >/dev/null
+          curl -fsSL https://unsloth.ai/install.sh -o /root/install.sh; sha256sum /root/install.sh
+          sh /root/install.sh < /dev/null > /root/install.log 2>&1 || { tail -120 /root/install.log; exit 1; }
+          tail -5 /root/install.log
+          cat > /root/listing.sh <<'S'
+          # what is in site-packages/studio, and how much of it the wheel's RECORD does not list
+          site=$(echo "$VENV"/lib/python3*/site-packages); cd "$site"
+          echo "RESULT $1 studio/__init__.py: $([ -f studio/__init__.py ] && echo present || echo absent)"
+          echo "RESULT $1 files in studio: $(find studio -type f 2>/dev/null | wc -l), outside node_modules: $(find studio -type f -not -path '*/node_modules/*' 2>/dev/null | wc -l)"
+          cat unsloth-*.dist-info/RECORD | sed -E 's/^"?([^",]*)"?,.*/\1/' | grep '^studio/' | sort -u > /tmp/record.txt || true
+          find studio \( -type f -o -type l \) 2>/dev/null | sort > /tmp/disk.txt
+          comm -13 /tmp/record.txt /tmp/disk.txt > "/root/$1.unowned"
+          echo "RESULT $1 not in RECORD: $(wc -l < "/root/$1.unowned"), of those in node_modules: $(grep -c /node_modules/ "/root/$1.unowned")"
+          echo "RESULT $1 unowned outside node_modules:"; grep -v /node_modules/ "/root/$1.unowned" | sed -E 's#__pycache__/.*#__pycache__/*#' | sort | uniq -c | head -60
+          echo "RESULT $1 directories (depth 6):"; find studio -maxdepth 6 -type d 2>/dev/null | head -60
+          echo "RESULT $1 editable files: $(ls | grep -i editable | tr '\n' ' ')"
+          S
+          "$VENV/bin/unsloth" --version; bash /root/listing.sh installed
+      - name: Checkout of this arm
+        run: |
+          set -e
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth /root/src; cd /root/src
+          git fetch -q origin "$SHA" "$HEAD_SHA"; git checkout -q "$SHA"
+          test "$(git rev-parse HEAD)" = "$SHA"; echo "RESULT arm $ARM at $SHA"
+          [ -f unsloth_cli/_studio_package.py ] && echo "RESULT checkout has the change" || echo "RESULT checkout lacks the change"
+      - name: First update --local
+        run: |
+          export STUDIO_LOCAL_REPO=/root/src
+          rc=0; "$VENV/bin/unsloth" studio update --local < /dev/null > /root/update1.log 2>&1 || rc=$?
+          echo "RESULT $ARM update 1 rc=$rc"; tail -8 /root/update1.log; [ $rc = 0 ] || { tail -120 /root/update1.log; exit 1; }
+          bash /root/listing.sh after-update-1
+          echo "RESULT left after update 1 but not unowned before it:"; comm -13 /root/installed.unowned /root/after-update-1.unowned | head -20
+          cd / && "$VENV/bin/python" -I -c 'import studio; print("RESULT plain python: studio", studio.__file__, list(studio.__path__))'
+      - name: Second update --local, then unsloth -h
+        run: |
+          export STUDIO_LOCAL_REPO=/root/src; cd /root
+          run() { rc=0; "$@" < /dev/null > "/root/$name.log" 2>&1 || rc=$?; echo "RESULT $ARM $name rc=$rc"; tail -8 "/root/$name.log"; }
+          name=update2; run "$VENV/bin/unsloth" studio update --local; u2=$rc
+          name=help;    run "$VENV/bin/unsloth" -h; h=$rc
+          name=version; run "$VENV/bin/unsloth" --version; v=$rc
+          name=uhelp;   run "$VENV/bin/unsloth" studio update --help; uh=$rc
+          msg="No module named 'studio.backend.utils'"
+          if [ "$ARM" = head ]; then
+            [ "$u2$h$v$uh" = 0000 ] || { echo "::error::head arm failed"; tail -120 /root/update2.log; exit 1; }
+            if grep -F "$msg" /root/update2.log /root/help.log; then exit 1; fi
+            grep -q 'studio' /root/help.log
+            bash /root/listing.sh after-update-2
+          else
+            [ $u2 != 0 ] && grep -qF "$msg" /root/update2.log && [ $h != 0 ] && grep -qF "$msg" /root/help.log || { echo "::error::base arm did not show the bug"; exit 1; }
+            echo "RESULT base reproduced the bug"
+          fi
+      - name: The broken install once its checkout has the change
+        if: matrix.arm == 'base'
+        run: |
+          export STUDIO_LOCAL_REPO=/root/src
+          git -C /root/src status --short | head; git -C /root/src checkout -q "$HEAD_SHA"; cd /root
+          "$VENV/bin/unsloth" -h > /root/h.log 2>&1 || { cat /root/h.log; exit 1; }
+          echo "RESULT repaired by the checkout alone: unsloth -h rc=0"
+          "$VENV/bin/unsloth" studio update --local < /dev/null > /root/update3.log 2>&1 || { tail -120 /root/update3.log; exit 1; }
+          echo "RESULT repaired by the checkout alone: update --local rc=0"
