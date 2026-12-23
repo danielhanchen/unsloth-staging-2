@@ -1,0 +1,1218 @@
+diff --git a/studio/backend/core/inference/stt_transformers_worker.py b/studio/backend/core/inference/stt_transformers_worker.py
+index 68653839367..91e3cf037d2 100644
+--- a/studio/backend/core/inference/stt_transformers_worker.py
++++ b/studio/backend/core/inference/stt_transformers_worker.py
+@@ -89,6 +89,9 @@ def load_whisper(
+ 
+     # No unsloth here; back-ports load before tokenizer files so they cannot name a host file.
+     guard_transformers_parsing()
++    from utils.torch_native_fallback import install as keep_torch_bmm_working
++
++    keep_torch_bmm_working()
+     from transformers import WhisperForConditionalGeneration, WhisperProcessor
+ 
+     dtype = getattr(torch, dtype_name, None) or torch.float32
+diff --git a/studio/backend/core/inference/video_ltx25_te_worker.py b/studio/backend/core/inference/video_ltx25_te_worker.py
+index 36ba6aed820..f4c8d931d26 100644
+--- a/studio/backend/core/inference/video_ltx25_te_worker.py
++++ b/studio/backend/core/inference/video_ltx25_te_worker.py
+@@ -132,6 +132,9 @@ def _load(config: dict) -> tuple[Any, Any]:
+     import torch
+     import transformers
+ 
++    from utils.torch_native_fallback import install as _keep_torch_bmm_working
++
++    _keep_torch_bmm_working()
+     minimum = config.get("min_transformers") or "5.10.1"
+     if _version_tuple(transformers.__version__) < _version_tuple(minimum):
+         raise RuntimeError(
+diff --git a/studio/backend/core/rag/embeddings.py b/studio/backend/core/rag/embeddings.py
+index e8d673973d5..890426bced4 100644
+--- a/studio/backend/core/rag/embeddings.py
++++ b/studio/backend/core/rag/embeddings.py
+@@ -598,6 +598,9 @@ def _get(model_name: str | None = None):
+             _install_torchao_stub_once()
+             from sentence_transformers import SentenceTransformer
+             from utils.hf_cache_settings import active_hf_hub_cache
++            from utils.torch_native_fallback import install as _keep_torch_bmm_working
++
++            _keep_torch_bmm_working()
+ 
+             _gate_st_custom_modules()
+             from utils.security import st_config_args
+diff --git a/studio/backend/core/systemone/laya_runtime.py b/studio/backend/core/systemone/laya_runtime.py
+index 1d3fb8deb8d..ad579d628c5 100644
+--- a/studio/backend/core/systemone/laya_runtime.py
++++ b/studio/backend/core/systemone/laya_runtime.py
+@@ -1431,7 +1431,9 @@ def _build_model(
+ 
+     import torch
+     from transformers import AutoConfig, AutoModel
++    from utils.torch_native_fallback import install as _keep_torch_bmm_working
+ 
++    _keep_torch_bmm_working()
+     if not encoder_dir or not os.path.exists(encoder_dir):
+         return original(cfg, encoder_dir = encoder_dir)
+     config = AutoConfig.from_pretrained(encoder_dir)
+diff --git a/studio/backend/core/training/diffusion_ddp.py b/studio/backend/core/training/diffusion_ddp.py
+index 150bf45da4b..e06504cc888 100644
+--- a/studio/backend/core/training/diffusion_ddp.py
++++ b/studio/backend/core/training/diffusion_ddp.py
+@@ -494,7 +494,9 @@ def worker_main() -> None:
+     _CURRENT = DistContext(rank, world, store)
+     from core.training.diffusion_dit_trainer import run_dit_lora_training
+     from core.training.diffusion_train_common import _config_from_dict
++    from utils.torch_native_fallback import install as _keep_torch_bmm_working
+ 
++    _keep_torch_bmm_working()
+     cfg = _config_from_dict(json.loads(payload))
+     code = 0
+     try:
+diff --git a/studio/backend/core/training/diffusion_lora_trainer.py b/studio/backend/core/training/diffusion_lora_trainer.py
+index c0c4afaaa56..0c216932b0c 100644
+--- a/studio/backend/core/training/diffusion_lora_trainer.py
++++ b/studio/backend/core/training/diffusion_lora_trainer.py
+@@ -1078,6 +1078,9 @@ def run_diffusion_training_process(*, event_queue: Any, stop_queue: Any, config:
+         # normalized() validates the family; the registry sends DiT families to their own trainer.
+         cfg = _config_from_dict(config).normalized()
+         trainer = get_trainer(cfg.resolved_family)
++        from utils.torch_native_fallback import install as _keep_torch_bmm_working
++
++        _keep_torch_bmm_working()
+         if cfg.num_gpus > 1 and getattr(trainer, "__name__", "") != "run_dit_lora_training":
+             on_event(
+                 {
+diff --git a/studio/backend/tests/test_torch_native_fallback_studio.py b/studio/backend/tests/test_torch_native_fallback_studio.py
+new file mode 100644
+index 00000000000..ec00b1aa331
+--- /dev/null
++++ b/studio/backend/tests/test_torch_native_fallback_studio.py
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import sys
++from pathlib import Path
++
++_BACKEND = Path(__file__).resolve().parents[1]
++
++
++def test_studio_processes_without_unsloth_install_cores_bmm_fallback(monkeypatch):
++    """torch 2.13 / 2.14 send torch.bmm to Triton; `import unsloth` repairs that, these processes never import it."""
++    import importlib.util
++    import types
++
++    from utils import torch_native_fallback as studio
++
++    root = _BACKEND.parents[1] / "unsloth"
++    spec = types.SimpleNamespace(submodule_search_locations = [str(root)])
++    monkeypatch.setattr(importlib.util, "find_spec", lambda name: spec)
++    monkeypatch.delitem(sys.modules, "_unsloth_torch_native", raising = False)
++    calls = []
++    real = importlib.util.module_from_spec
++
++    def loaded(module_spec):
++        module = real(module_spec)
++        run = module_spec.loader.exec_module
++
++        def execute(target):
++            run(target)
++            target.fix_torch_native_triton_fallback = lambda log: calls.append(log) or True
++
++        monkeypatch.setattr(module_spec.loader, "exec_module", execute, raising = False)
++        return module
++
++    monkeypatch.setattr(importlib.util, "module_from_spec", loaded)
++    assert studio.install("log") is True and calls == ["log"]
++    assert studio.install("log") is False, "once per process"
++    monkeypatch.delitem(sys.modules, "_unsloth_torch_native")
++    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
++    assert studio.install() is False
++    for rel in (
++        "utils/torch_warmup.py",
++        "core/inference/video_ltx25_te_worker.py",
++        "core/inference/stt_transformers_worker.py",
++        "core/training/diffusion_lora_trainer.py",
++        "core/training/diffusion_ddp.py",
++        "core/rag/embeddings.py",
++        "core/systemone/laya_runtime.py",
++    ):
++        source = (_BACKEND / rel).read_text(encoding = "utf-8")
++        assert "from utils.torch_native_fallback import install" in source, rel
+diff --git a/studio/backend/utils/torch_native_fallback.py b/studio/backend/utils/torch_native_fallback.py
+new file mode 100644
+index 00000000000..81ad493b86f
+--- /dev/null
++++ b/studio/backend/utils/torch_native_fallback.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""unsloth/torch_native_fallback.py for the Studio processes that use torch without importing unsloth."""
++
++import importlib.util
++import logging
++import os
++import sys
++
++logger = logging.getLogger(__name__)
++
++
++def install(log = None) -> bool:
++    """Call after importing torch, before a model runs. Never raises."""
++    log = log or logger
++    try:
++        if "_unsloth_torch_native" in sys.modules:
++            return False
++        spec = importlib.util.find_spec("unsloth")
++        for root in list(spec.submodule_search_locations or []) if spec else []:
++            path = os.path.join(root, "torch_native_fallback.py")
++            if os.path.isfile(path):
++                module_spec = importlib.util.spec_from_file_location("_unsloth_torch_native", path)
++                module = importlib.util.module_from_spec(module_spec)
++                # Registered: torch.compile looks a traced function's module up by name.
++                sys.modules[module_spec.name] = module
++                module_spec.loader.exec_module(module)
++                return bool(module.fix_torch_native_triton_fallback(log))
++    except Exception as exc:  # noqa: BLE001 - torch then behaves as it does on its own
++        log.debug("torch native Triton fallback skipped: %r", exc)
++    return False
+diff --git a/studio/backend/utils/torch_warmup.py b/studio/backend/utils/torch_warmup.py
+index ecf52cb4f18..88923ca1dd1 100644
+--- a/studio/backend/utils/torch_warmup.py
++++ b/studio/backend/utils/torch_warmup.py
+@@ -325,6 +325,9 @@ def ensure_dynamo_imported(
+             import torch._dynamo  # noqa: PLC0415
+             import torch._dynamo.utils  # noqa: F401, PLC0415
+ 
++            from utils.torch_native_fallback import install as _keep_torch_bmm_working  # noqa: PLC0415
++
++            _keep_torch_bmm_working(log)
+             # Check the attribute: a cached submodule may be unbound on its parent (the broken state).
+             if getattr(torch._dynamo, "utils", None) is None:
+                 return False
+diff --git a/tests/test_torch_native_fallback.py b/tests/test_torch_native_fallback.py
+new file mode 100644
+index 00000000000..88ff66300fd
+--- /dev/null
++++ b/tests/test_torch_native_fallback.py
+@@ -0,0 +1,392 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
++
++"""torch 2.13 / 2.14's Triton torch.bmm keeps the stock kernel when Triton's driver cannot be built (pytorch#196977)."""
++
++import importlib.util
++import inspect
++import logging
++import os
++import subprocess
++import sys
++import types
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++_FILE = Path(__file__).resolve().parents[1] / "unsloth" / "torch_native_fallback.py"
++
++
++def _load():
++    spec = importlib.util.spec_from_file_location("_torch_native_fallback_under_test", _FILE)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++class _Driver:
++    def __init__(self, error = None):
++        self.error, self.asked = error, 0
++
++    @property
++    def active(self):
++        self.asked += 1
++        if self.error is not None:
++            raise self.error
++        return object()
++
++
++def _registry(fixed_upstream = False):
++    """The parts of torch 2.13 / 2.14's torch/_native/registry.py that the fix uses."""
++
++    def old(
++        dsl_name,
++        op_symbol,
++        dispatch_key,
++        cond,
++        impl,
++        *,
++        unconditional_override = False,
++    ):
++        pass
++
++    def new(
++        dsl_name,
++        op_symbol,
++        dispatch_key,
++        cond,
++        impl,
++        *,
++        try_initialize_runtime = None,
++    ):
++        pass
++
++    def node(
++        dsl,
++        cond,
++        unconditional = False,
++    ):
++        return SimpleNamespace(dsl_name = dsl, cond_fn = cond, unconditional_override = unconditional)
++
++    matches = lambda a, b: a == b
++    registry = types.ModuleType("torch._native.registry")
++    registry.register_op_override = new if fixed_upstream else old
++    registry._filter_state = object()
++    registry._graphs = {
++        ("bmm", "CUDA"): [
++            node("triton", matches),
++            node("cutedsl", matches),
++            node("triton", matches, True),
++        ],
++        ("topk", "CUDA"): [node("cutedsl", matches)],
++    }
++    registry.rebuilt = []
++    registry._cleanup_and_reregister_graph = lambda op, key, graph, *, filter_state = None: (
++        registry.rebuilt.append((op, key, filter_state))
++    )
++    registry.matches = matches
++    return registry
++
++
++@pytest.fixture
++def setup(monkeypatch):
++    def make(error = None, **kw):
++        registry, driver = _registry(**kw), _Driver(error)
++        native = types.ModuleType("torch._native")
++        native.registry = registry
++        runtime = types.ModuleType("triton.runtime")
++        runtime.driver = driver
++        triton = types.ModuleType("triton")
++        triton.runtime = runtime
++        torch = types.ModuleType("torch")
++        torch._native = native
++        torch.OutOfMemoryError = type("OutOfMemoryError", (RuntimeError,), {})
++        for name, module in {
++            "torch": torch,
++            "torch._native": native,
++            "torch._native.registry": registry,
++            "triton": triton,
++            "triton.runtime": runtime,
++        }.items():
++            monkeypatch.setitem(sys.modules, name, module)
++        return _load(), registry, driver, torch
++
++    return make
++
++
++def test_a_failed_driver_declines_only_the_conditional_triton_kernel_and_is_asked_once(
++    setup, caplog
++):
++    error = subprocess.CalledProcessError(1, ["gcc"])
++    module, registry, driver, _ = setup(error)
++    assert module.fix_torch_native_triton_fallback() is True
++    triton, cutedsl, unconditional = registry._graphs[("bmm", "CUDA")]
++    assert registry.rebuilt == [("bmm", "CUDA", registry._filter_state)]
++    assert cutedsl.cond_fn is registry.matches and unconditional.cond_fn is registry.matches
++    assert driver.asked == 0, "nothing is probed at import"
++    with caplog.at_level(logging.WARNING):
++        assert triton.cond_fn(1, 2) is False and driver.asked == 0, "nor for another shape"
++        assert [triton.cond_fn(1, 1) for _ in range(3)] == [False] * 3
++    assert driver.asked == 1
++    assert len(caplog.records) == 1 and "standard kernel" in caplog.records[0].getMessage()
++
++
++def test_a_working_driver_keeps_the_kernel_and_says_nothing(setup, caplog):
++    module, registry, driver, _ = setup()
++    module.fix_torch_native_triton_fallback()
++    condition = registry._graphs[("bmm", "CUDA")][0].cond_fn
++    with caplog.at_level(logging.WARNING):
++        assert [condition(1, 1) for _ in range(3)] == [True] * 3
++    assert driver.asked == 1 and not caplog.records
++
++
++@pytest.mark.parametrize(
++    "cc, error, says",
++    [
++        ("/no/such/cc", FileNotFoundError(2, "cc"), "CC='/no/such/cc'"),
++        (sys.executable, subprocess.CalledProcessError(1, ["cc"]), "failed; reinstall it"),
++        (sys.executable, OSError(28, "No space left on device"), "No space left on device"),
++    ],
++)
++def test_the_message_names_the_actual_cause(monkeypatch, tmp_path, cc, error, says):
++    module = _load()
++    (tmp_path / "Python.h").touch()
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setenv("CC", cc)
++    monkeypatch.setattr(module.sysconfig, "get_paths", lambda: {"include": str(tmp_path)})
++    assert says in module._what_is_missing(error)
++
++
++def test_a_registry_of_another_shape_is_left_alone_and_never_raises(setup):
++    """A nightly may change these private names."""
++    for graphs in (None, {}, {"bmm": []}, {("bmm", "CUDA"): [object()]}):
++        module, registry, _, _ = setup()
++        registry._graphs = graphs
++        assert module.fix_torch_native_triton_fallback() is False
++    for name in (
++        "_graphs",
++        "register_op_override",
++        "_cleanup_and_reregister_graph",
++        "_filter_state",
++    ):
++        module, registry, _, _ = setup()
++        delattr(registry, name)
++        assert module.fix_torch_native_triton_fallback() is False
++
++
++def test_out_of_memory_is_raised_and_not_remembered(setup):
++    module, registry, driver, torch = setup()
++    module.fix_torch_native_triton_fallback()
++    condition = registry._graphs[("bmm", "CUDA")][0].cond_fn
++    for error in (MemoryError(), torch.OutOfMemoryError("CUDA out of memory")):
++        driver.error = error
++        with pytest.raises(type(error)):
++            condition(1, 1)
++    driver.error = None
++    assert condition(1, 1) is True
++
++
++def test_a_torch_with_the_upstream_fix_and_a_second_call_change_nothing(setup):
++    module, registry, _, _ = setup(fixed_upstream = True)
++    assert module.fix_torch_native_triton_fallback() is False
++    assert registry.rebuilt == []
++    module, registry, _, _ = setup()
++    assert module.fix_torch_native_triton_fallback() is True
++    assert module.fix_torch_native_triton_fallback() is False
++    assert len(registry.rebuilt) == 1
++
++
++def test_a_torch_without_native_kernels_is_left_alone(monkeypatch):
++    monkeypatch.setitem(sys.modules, "torch._native", None)
++    assert _load().fix_torch_native_triton_fallback() is False
++
++
++def test_many_threads_at_once_ask_once_and_agree(setup, caplog):
++    import threading
++    import time
++
++    module, registry, driver, _ = setup()
++
++    class Slow(_Driver):
++        @property
++        def active(self):
++            self.asked += 1
++            time.sleep(0.2)
++            raise RuntimeError("no compiler")
++
++    slow = sys.modules["triton.runtime"].driver = Slow()
++    module.fix_torch_native_triton_fallback()
++    condition = registry._graphs[("bmm", "CUDA")][0].cond_fn
++    start, answers = threading.Barrier(16), []
++
++    def call():
++        start.wait()
++        answers.append(condition(1, 1))
++
++    threads = [threading.Thread(target = call) for _ in range(16)]
++    with caplog.at_level(logging.WARNING):
++        [t.start() for t in threads]
++        [t.join() for t in threads]
++    assert answers == [False] * 16
++    assert slow.asked == 1 and len(caplog.records) == 1
++
++
++def test_nothing_is_changed_where_torch_registered_no_triton_kernel(setup):
++    """Mac, CPU builds, Windows without the ``triton`` distribution, and torch 2.12 (its nodes have no condition)."""
++    module, registry, _, _ = setup()
++    registry._graphs = {
++        ("topk", "CUDA"): [SimpleNamespace(dsl_name = "cutedsl", unconditional_override = False)]
++    }
++    assert module.fix_torch_native_triton_fallback() is False
++    registry._graphs = {
++        ("bmm", "CUDA"): [SimpleNamespace(dsl_name = "triton", unconditional_override = False)]
++    }
++    assert module.fix_torch_native_triton_fallback() is False
++    assert registry.rebuilt == []
++
++
++def _real_registry():
++    torch = pytest.importorskip("torch")
++    pytest.importorskip("triton")
++    registry = pytest.importorskip("torch._native.registry")
++    if "try_initialize_runtime" in inspect.signature(registry.register_op_override).parameters:
++        pytest.skip(f"torch {torch.__version__} has the upstream fix")
++    if not hasattr(registry._OverrideNode, "__dataclass_fields__") or (
++        "cond_fn" not in registry._OverrideNode.__dataclass_fields__
++    ):
++        pytest.skip(f"torch {torch.__version__} has no such kernel")
++
++
++_REAL = """
++import importlib.util, json, sys, torch
++from triton.runtime import driver
++class Driver(type(driver)):
++    @property
++    def active(self):
++        if not {works}:
++            raise RuntimeError("no compiler")
++        return self
++driver.__class__ = Driver
++from torch._native import registry
++runs = []
++def launch(a, b, *args, **kwargs):
++    runs.append(1)
++    return a * b
++registry.register_op_override("triton", "aten", "bmm", "CPU", lambda a, b, *x, **k: a.shape[2] == 1, launch)
++registry._cleanup_and_reregister_graph("bmm", "CPU", registry._graphs[("bmm", "CPU")])
++if {fix}:
++    spec = importlib.util.spec_from_file_location("fix", {file!r})
++    module = sys.modules["fix"] = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    assert module.fix_torch_native_triton_fallback()
++torch.manual_seed(0)
++a, b = torch.randn(2, 8, 1), torch.randn(2, 1, 16)
++"""
++
++
++def _real(
++    body,
++    fix = True,
++    works = True,
++):
++    code = _REAL.format(works = works, fix = fix, file = str(_FILE)) + body
++    done = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True)
++    assert done.returncode == 0, done.stderr[-3000:]
++    return done.stdout.splitlines()[-1]
++
++
++def test_disabling_and_enabling_through_torchs_own_switch_still_works():
++    _real_registry()
++    body = """
++from torch.backends import python_native
++def used():
++    runs.clear()
++    assert torch.allclose(torch.bmm(a, b), a * b)
++    return bool(runs)
++got = [used()]
++python_native.triton.disable(); got.append(used())
++python_native.triton.enable(); got.append(used())
++with python_native.triton.disabled(): got.append(used())
++got.append(used())
++print(json.dumps(got))
++"""
++    assert _real(body) == "[true, false, true, false, true]"
++    assert _real(body, works = False) == "[false, false, false, false, false]"
++
++
++def test_a_switch_the_user_turned_off_before_stays_off():
++    _real_registry()
++    body = """
++from torch.backends import python_native
++python_native.triton.disable()
++for node in registry._graphs[("bmm", "CPU")]: node.cond_fn = lambda a, b, *x, **k: True
++assert module.fix_torch_native_triton_fallback()
++torch.bmm(a, b)
++print(len(runs))
++"""
++    assert _real(body) == "0"
++
++
++def test_torch_compile_makes_the_same_graphs_as_without_the_fix():
++    """The first driver check falls inside a traced router (torch 2.13), then a matmul in a compiled function."""
++    _real_registry()
++    body = """
++import torch._dynamo
++from torch._dynamo.utils import counters
++eager = torch._dynamo.disable(lambda a, b: torch.bmm(a, b), recursive = False)
++@torch.compile(backend = "eager")
++def nested(a, b): return eager(a + 1, b).sum()
++@torch.compile(backend = "aot_eager")
++def whole(a, b): return (a @ b).sum()
++a.requires_grad_()
++for _ in range(4):
++    nested(a, b).backward(); whole(a, b).backward()
++print(json.dumps([dict(counters["stats"]), sum(counters["graph_break"].values()), len(counters["recompiles"]), len(runs)]))
++"""
++    assert _real(body, fix = True) == _real(body, fix = False)
++
++
++@pytest.mark.parametrize("fix", [False, True])
++@pytest.mark.parametrize("compiler", ["fails", "absent"])
++def test_real_torch_and_triton_with_a_compiler_that_fails_or_is_absent(tmp_path, fix, compiler):
++    """torch's own router and Triton's own driver build, with the outer-product override put on the CPU key."""
++    _real_registry()
++    if os.name == "nt":
++        pytest.skip("runs a POSIX shell as the compiler")
++    cc = tmp_path / "cc"
++    if compiler == "fails":
++        cc.write_text(
++            '#!/bin/sh\necho "fatal error: Python.h: No such file or directory" >&2\nexit 1\n'
++        )
++        cc.chmod(0o755)
++    code = f"""
++import importlib.util, torch
++import triton
++from triton.backends import backends
++for name, backend in backends.items():
++    backend.driver.is_active = staticmethod(lambda name = name: name == "nvidia")
++def launch(a, b, *args, **kwargs):
++    from triton.runtime import driver
++    driver.active
++    return a * b
++# not triton_utils: it registers nothing on a CPU build of torch
++from torch._native import registry
++registry.register_op_override("triton", "aten", "bmm", "CPU", lambda a, b, *x, **k: a.shape[2] == 1, launch)
++registry._cleanup_and_reregister_graph("bmm", "CPU", registry._graphs[("bmm", "CPU")])
++if {fix}:
++    spec = importlib.util.spec_from_file_location("fix", {str(_FILE)!r})
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    assert module.fix_torch_native_triton_fallback()
++a, b = torch.randn(2, 8, 1), torch.randn(2, 1, 16)
++print("EQUAL", torch.equal(torch.bmm(a, b), a * b), torch.equal(a @ b, a * b))
++"""
++    env = {**os.environ, "CC": str(cc), "TRITON_CACHE_DIR": str(tmp_path / "cache")}
++    done = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True)
++    if fix:
++        assert done.returncode == 0, done.stderr[-3000:]
++        assert "EQUAL True True" in done.stdout
++    else:
++        assert done.returncode != 0
++        assert "CalledProcessError" in done.stderr or "FileNotFoundError" in done.stderr
+diff --git a/tests/test_triton_off.py b/tests/test_triton_off.py
+new file mode 100644
+index 00000000000..28933daf0b2
+--- /dev/null
++++ b/tests/test_triton_off.py
+@@ -0,0 +1,188 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""When Triton cannot build its C helper, `import unsloth` turns it off once; everywhere else nothing changes."""
++
++import json
++import os
++import subprocess
++import sys
++import types
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++import unsloth  # noqa: F401
++from unsloth import _triton_off as off
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++
++# Only _triton_off.py's own question about the card is answered: CPU torch has no such attribute.
++IMPORT = """
++import json, sys, types, torch
++real = getattr(torch._C, "_cuda_getDeviceCount", None)
++def pretend(name):
++    if name == "_cuda_getDeviceCount" and sys._getframe(1).f_code.co_filename.endswith("_triton_off.py"):
++        return lambda: 1
++    raise AttributeError(name)
++if real is not None:
++    real_count = real
++    torch._C._cuda_getDeviceCount = lambda: (
++        1 if sys._getframe(1).f_code.co_filename.endswith("_triton_off.py") else real_count()
++    )
++else:
++    torch._C.__getattr__ = pretend
++from triton.runtime import driver
++from torch.utils import _triton as torch_triton
++torch_triton.has_triton_package()  # torch keeps the answer
++if %(works)r:
++    driver.set_active(types.SimpleNamespace())
++import unsloth
++from unsloth import _triton_off
++from unsloth.kernels import cross_entropy_loss, fast_lora
++from unsloth.models import llama, qwen3
++import unsloth_zoo.fused_losses.fused_linear as fused_linear
++kernels = [llama.fast_rms_layernorm, llama.fast_rope_embedding, qwen3.fast_qk_norm_rope, fast_lora.swiglu_fg_kernel,
++           fast_lora.geglu_exact_backward_kernel, cross_entropy_loss.Fast_CrossEntropyLoss]
++from unsloth.models import vision
++large_heads = vision._patch_large_head_attention(None)  # the Gemma loader calls it after the import
++print("R " + json.dumps({"off": _triton_off.IS_OFF, "from": sorted({k.__module__ for k in kernels}),
++    "hidden": sys.modules["triton"] is None, "zoo": fused_linear._HAS_TRITON,
++    "torch": torch_triton.has_triton_package(), "large_heads": large_heads}))
++"""
++
++
++def _import(tmp_path, works):
++    env = {k: v for k, v in os.environ.items() if k not in off._SWITCHES}
++    env.update(CC = "/bin/false", TRITON_CACHE_DIR = str(tmp_path), TRITON_INTERPRET = "0")
++    env.update(UNSLOTH_ALLOW_CPU = "1", CUDA_VISIBLE_DEVICES = "", PYTHONPATH = ROOT)
++    p = subprocess.run(
++        [sys.executable, "-c", IMPORT % {"works": works}],
++        env = env,
++        capture_output = True,
++        text = True,
++        cwd = tmp_path,
++    )
++    line = [x for x in p.stdout.splitlines() if x.startswith("R ")]
++    assert line, p.stderr[-3000:]
++    warnings = sum("Triton cannot build its C helper" in x for x in p.stderr.splitlines())
++    return json.loads(line[0][2:]), warnings
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "CC is only read on Linux")
++def test_import_without_a_compiler(tmp_path):
++    pytest.importorskip("triton")
++    state, warnings = _import(tmp_path, works = False)
++    assert state == {
++        "off": True,
++        "from": ["unsloth._triton_off"],
++        "hidden": True,
++        "zoo": False,
++        "large_heads": False,
++        "torch": False,
++    }
++    assert warnings == 1
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "CC is only read on Linux")
++def test_import_with_a_working_driver_changes_nothing(tmp_path):
++    pytest.importorskip("triton")
++    state, warnings = _import(tmp_path, works = True)
++    assert not state["off"] and not state["hidden"] and state["zoo"] and state["torch"]
++    assert "unsloth._triton_off" not in state["from"]
++    assert warnings == 0
++
++
++def test_only_a_real_card_is_judged(monkeypatch):
++    # A test that pretends to have a card must not switch the kernels off.
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", lambda: 0, raising = False)
++    monkeypatch.setattr(off, "_driver_ready", lambda: pytest.fail("no card, nothing to judge"))
++    assert not off.switch_off()
++
++
++def test_out_of_memory_is_not_taken_for_a_missing_compiler(monkeypatch):
++    pytest.importorskip("triton")
++    from unsloth import torch_native_fallback as tnf
++
++    class Driver:
++        @property
++        def active(self):
++            raise MemoryError
++
++    import triton.runtime
++
++    monkeypatch.setattr(triton.runtime, "driver", Driver())
++    monkeypatch.setitem(tnf._DRIVER, "ready", None)
++    monkeypatch.setattr(off, "_real_card", lambda: True)
++    monkeypatch.setenv("TRITON_INTERPRET", "0")
++    with pytest.raises(MemoryError):
++        off.switch_off()
++    assert not off.IS_OFF and sys.modules["triton"] is not None
++
++
++def _grads(out, *inputs):
++    torch.manual_seed(3)
++    return torch.autograd.grad((out.float() * torch.randn(out.shape)).sum(), inputs)
++
++
++@pytest.mark.parametrize("gemma", [False, True])
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
++def test_rms_layernorm(gemma, dtype):
++    x = (torch.randn(2, 5, 64) * 3).to(dtype).requires_grad_(True)
++    w = torch.rand(64).to(dtype).requires_grad_(True)
++    out = off.rms_layernorm(types.SimpleNamespace(weight = w, variance_epsilon = 1e-6), x, gemma)
++    h = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim = True) + 1e-6)
++    ref = (h * (1 + w.float()) if gemma else h * w.float()).to(dtype)
++    assert out.dtype == dtype
++    torch.testing.assert_close(out, ref, rtol = 4 * torch.finfo(dtype).eps, atol = 1e-6)
++    for a, b in zip(_grads(out, x, w), _grads(ref, x, w)):
++        torch.testing.assert_close(a, b, rtol = 1e-2, atol = 2e-2)
++
++
++def test_layernorm():
++    layer, x = torch.nn.LayerNorm(32), torch.randn(2, 3, 32)
++    torch.testing.assert_close(off.layernorm(layer, x), layer(x))
++
++
++@pytest.mark.parametrize("indexed", [False, True])
++def test_rope(indexed):
++    q, k = (torch.randn(2, 4, 6, 8, requires_grad = True) for _ in range(2))
++    angle = torch.arange(32).float()[:, None] / 10 ** (torch.arange(4).float() / 4)
++    angle = torch.cat((angle, angle), -1)
++    ids = torch.stack((torch.arange(6), torch.arange(6) + 9)) if indexed else None
++    out = off.rope_embedding(q, k, angle.cos(), angle.sin(), ids)
++    cos, sin = (t[ids][:, None] if indexed else t[:6] for t in (angle.cos(), angle.sin()))
++    ref = [x * cos + torch.cat((-x[..., 4:], x[..., :4]), -1) * sin for x in (q, k)]
++    for a, b in zip(out, ref):
++        torch.testing.assert_close(a, b)
++    torch.testing.assert_close(_grads(out[0], q)[0], _grads(ref[0], q)[0])
++
++
++@pytest.mark.parametrize("activation", [F.silu, F.gelu, lambda x: F.gelu(x, approximate = "tanh")])
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
++def test_glu(activation, dtype):
++    forward, backward = off._glu(activation)
++    e, g, dw = (torch.randn(6, 16, dtype = dtype) for _ in range(3))
++    tolerance = dict(rtol = 8 * torch.finfo(dtype).eps, atol = 4 * torch.finfo(dtype).eps)
++    x, y = (t.clone().float().requires_grad_(True) for t in (e, g))
++    h = activation(x) * y
++    de, dg = torch.autograd.grad(h, (x, y), dw.float())
++    torch.testing.assert_close(forward(e, g), h.detach().to(dtype), **tolerance)
++    # Same places as the kernels: h over DW, the gradient of g over e, the gradient of e over g.
++    result = backward(dw, e, g)
++    assert result[0] is dw and result[1] is e and result[2] is g
++    for a, b in ((dw, h.detach()), (e, dg), (g, de)):
++        torch.testing.assert_close(a, b.to(dtype), **tolerance)
++
++
++@pytest.mark.parametrize("cap,scale", [(0, 0), (30.0, 0), (0, 0.5)])
++def test_cross_entropy(cap, scale):
++    x, y = torch.randn(7, 50, requires_grad = True), torch.randint(0, 50, (7,))
++    y[2] = -100
++    z = x * (scale or 1)
++    z = cap * torch.tanh(z / cap) if cap else z
++    ref = -z.log_softmax(-1)[torch.arange(7), y.clamp_min(0)] * (y != -100)
++    out = off.CrossEntropyLoss.apply(x, y, cap, scale)
++    torch.testing.assert_close(out, ref)
++    torch.testing.assert_close(_grads(out, x)[0], _grads(ref, x)[0])
+diff --git a/unsloth/_gpu_init.py b/unsloth/_gpu_init.py
+index f0caf08bbb2..2311ea8f63a 100644
+--- a/unsloth/_gpu_init.py
++++ b/unsloth/_gpu_init.py
+@@ -110,6 +110,11 @@ check_transformers_dependency_versions()
+ check_triton_py_ssize_t_clean()
+ # Before triton's driver first compiles and caches cuda_utils (#2760).
+ fix_triton_module_cache_python_key()
++# Before unsloth_zoo and every kernel module ask whether Triton is there.
++from ._triton_off import switch_off as _triton_switch_off
++
++_TRITON_OFF = _triton_switch_off()
++del _triton_switch_off
+ check_fbgemm_gpu_version()
+ torchvision_compatibility_check()
+ # Before `import unsloth_zoo`: its patches import torchaudio via transformers, and a broken
+@@ -633,6 +638,9 @@ fix_rocm_windows_fused_sdpa()
+ # Windows ROCm only: fused SDPA miscomputes heads wider than 256 (Gemma 4 global layers) there.
+ fix_rocm_windows_wide_head_sdpa()
+ fix_triton_compiled_kernel_missing_attrs()
++from .torch_native_fallback import fix_torch_native_triton_fallback
++
++fix_torch_native_triton_fallback()
+ # Must run before unsloth_zoo's patch_torch_compile and the gpt-oss patches raise the dynamo
+ # recompile limits, so those settings reach the autograd worker threads on torch >= 2.12.
+ fix_dynamo_config_thread_visibility()
+@@ -829,7 +837,7 @@ else:
+     TRITON_IMPORT_ERROR = None
+     _TRITON_MISSING = False
+ 
+-if TRITON_IMPORT_ERROR is not None:
++if TRITON_IMPORT_ERROR is not None and not _TRITON_OFF:  # _triton_off has said why
+     if DEVICE_TYPE in ("cuda", "hip") and torch.cuda.is_available():
+         # A real accelerator with no Triton: the fused kernels are gone, so say so loudly.
+         warnings.warn(
+@@ -999,6 +1007,11 @@ def _define_kernels_against_triton_stub():
+             return self.fn(*args, **kwargs)
+ 
+         def __getitem__(self, grid):
++            if _TRITON_OFF:
++                raise RuntimeError(
++                    f"Unsloth: the Triton kernel `{getattr(self.fn, '__name__', self.fn)}` has no PyTorch version, and "
++                    "Triton cannot build its C helper here. The warning at `import unsloth` says what to install."
++                )
+             package = "triton-windows" if sys.platform == "win32" else "triton"
+             raise RuntimeError(
+                 f"Unsloth: the Triton kernel `{getattr(self.fn, '__name__', self.fn)}` cannot run because "
+diff --git a/unsloth/_triton_off.py b/unsloth/_triton_off.py
+new file mode 100644
+index 00000000000..c34a34bf347
+--- /dev/null
++++ b/unsloth/_triton_off.py
+@@ -0,0 +1,205 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""A card whose Triton cannot build its C helper (no C compiler, no Python.h): no Triton kernel starts in this process.
++
++``switch_off`` then makes `import unsloth` take the route it has for a machine without Triton, once, before anything
++asks for a kernel. ``install_plain_kernels`` adds PyTorch versions of the kernels that route has none for. Where Triton
++works, neither changes anything."""
++
++import atexit
++import os
++import sys
++
++import torch
++
++from .torch_native_fallback import _driver_ready
++
++IS_OFF = False
++
++# Each already turns a kernel family (or torch.compile, which builds Triton kernels too) off.
++_SWITCHES = {
++    "TORCHDYNAMO_DISABLE": "1",
++    "TORCH_COMPILE_DISABLE": "1",
++    "UNSLOTH_COMPILE_DISABLE": "1",
++    "UNSLOTH_BNB_TRITON": "0",
++    "UNSLOTH_BNB_SHIM_TRITON": "0",
++    "UNSLOTH_ADAMW_4BIT_TRITON": "0",
++    "UNSLOTH_DECODE_FUSED_ROPE": "0",
++    "UNSLOTH_FUSED_ADD_RMSNORM": "0",
++    "UNSLOTH_HD512_ATTENTION": "0",
++    "UNSLOTH_MULTI_LORA_TRITON": "0",
++    "UNSLOTH_DORA_TRITON": "0",
++}
++
++
++def _real_card():
++    """Counted by torch itself: a test may replace torch.cuda.is_available on a machine without a card."""
++    count = getattr(torch._C, "_cuda_getDeviceCount", None)
++    return count is not None and count() > 0
++
++
++def switch_off():
++    """Call before unsloth_zoo is imported. True when Triton is off."""
++    global IS_OFF
++    if IS_OFF or os.environ.get("TRITON_INTERPRET", "0") == "1" or not _real_card():
++        return IS_OFF
++    try:
++        import triton  # noqa: F401
++    except Exception:
++        return False  # not installed or broken: handled, and said, by the rest of `import unsloth`
++    if _driver_ready():
++        return False
++    IS_OFF = True
++    os.environ.update(_SWITCHES)
++    if "torch._dynamo" in sys.modules:
++        config = torch._dynamo.config
++        config.disable = True
++        # torch >= 2.12 scopes it per thread; autograd's threads need the process default.
++        entry = getattr(config, "_config", {}).get("disable")
++        if hasattr(entry, "default"):
++            entry.default = True
++    saved = {n: m for n, m in sys.modules.items() if n == "triton" or n.startswith("triton.")}
++    sys.modules.update(
++        dict.fromkeys(saved)
++    )  # `import triton` raises ModuleNotFoundError from here on
++    if "torch.utils._triton" in sys.modules:  # its answers from before are cached
++        for asked in vars(torch.utils._triton).values():
++            getattr(asked, "cache_clear", int)()
++    # Back at exit: Triton's library prints leak notices when Python cannot tear its modules down.
++    atexit.register(sys.modules.update, saved)
++    return True
++
++
++def rms_layernorm(
++    layernorm,
++    X,
++    gemma = False,
++    save_output = False,
++    reuse_grad = False,
++):
++    # The kernels' roundings: normalised in fp32, rounded to W's dtype, then scaled (Gemma: all in fp32).
++    W = layernorm.weight
++    eps = getattr(layernorm, "variance_epsilon", None)
++    x = X.float()
++    x = x * torch.rsqrt(x.square().mean(-1, keepdim = True) + (layernorm.eps if eps is None else eps))
++    if gemma:
++        return (x * (W.float() + 1.0)).to(X.dtype)
++    return (x.to(W.dtype) * W).to(X.dtype)
++
++
++def layernorm(module, X):
++    eps = getattr(module, "variance_epsilon", None)
++    bias = None if module.bias is None else module.bias.float()
++    return torch.nn.functional.layer_norm(
++        X.float(), (X.shape[-1],), module.weight.float(), bias, module.eps if eps is None else eps
++    ).to(X.dtype)
++
++
++def _rotate(x, cos, sin):
++    cos, sin = cos.to(x.device), sin.to(x.device)
++    half = x.shape[-1] // 2
++    y = x.to(sin.dtype)
++    return (y * cos + torch.cat((-y[..., half:], y[..., :half]), dim = -1) * sin).to(x.dtype)
++
++
++def rope_embedding(
++    Q,
++    K,
++    cos,
++    sin,
++    rope_embedding_indices = None,
++):
++    """Q, K: [batch, heads, seq, head_dim]; cos, sin: a [positions, head_dim] table, leading 1s allowed."""
++    cos, sin = cos.squeeze(), sin.squeeze()
++    seq_len = Q.shape[2]
++    if rope_embedding_indices is None:
++        cos, sin = cos[:seq_len], sin[:seq_len]
++    else:
++        index = rope_embedding_indices.reshape(-1, seq_len).to(cos.device, torch.long)
++        cos, sin = cos[index].unsqueeze(1), sin[index].unsqueeze(1)
++    return _rotate(Q, cos, sin), _rotate(K, cos, sin)
++
++
++def qk_norm_rope(
++    q_norm,
++    k_norm,
++    Q,
++    K,
++    cos,
++    sin,
++    position_ids = None,
++):
++    Q, K = (rms_layernorm(n, x).transpose(1, 2) for n, x in ((q_norm, Q), (k_norm, K)))
++    return rope_embedding(Q, K, cos, sin, position_ids)
++
++
++class CrossEntropyLoss:
++    @staticmethod
++    def apply(
++        logits,
++        labels,
++        logit_softcapping = 0,
++        logit_scaling = 0,
++    ):
++        x = logits.float()
++        if logit_scaling:
++            x = logit_scaling * x
++        if logit_softcapping:
++            x = logit_softcapping * torch.tanh(x / logit_softcapping)
++        labels = labels.to(x.device, torch.long)
++        return torch.nn.functional.cross_entropy(x, labels, ignore_index = -100, reduction = "none")
++
++
++def _glu(activation):
++    def forward(e, g):
++        return (activation(e.float()).to(g.dtype) * g).to(e.dtype)
++
++    def backward(DW, e, g):
++        # In place, like the kernels: DW becomes h = f(e) * g, e becomes DW * f(e), g becomes DW * g * f'(e).
++        with torch.enable_grad():
++            x = e.detach().float().requires_grad_(True)
++            f = activation(x)
++            slope = torch.autograd.grad(f.sum(), x)[0]
++        f = f.detach().to(DW.dtype)
++        h, df, de = f * g, DW * f, (DW.float() * g.float() * slope).to(DW.dtype)
++        return DW.copy_(h), e.copy_(df), g.copy_(de)
++
++    return forward, backward
++
++
++def _plain_kernels():
++    from .kernels import cross_entropy_loss as ce
++    from .kernels import geglu, swiglu
++    from .kernels import layernorm as ln
++    from .kernels import qk_norm_rope as qk
++    from .kernels import rms_layernorm as rms
++    from .kernels import rope_embedding as rope
++
++    gelu = torch.nn.functional.gelu
++    silu, exact = _glu(torch.nn.functional.silu), _glu(gelu)
++    approx = _glu(lambda x: gelu(x, approximate = "tanh"))
++    return {
++        rms.fast_rms_layernorm: rms_layernorm,
++        ln.fast_layernorm: layernorm,
++        rope.fast_rope_embedding: rope_embedding,
++        qk.fast_qk_norm_rope: qk_norm_rope,
++        ce.Fast_CrossEntropyLoss: CrossEntropyLoss,
++        swiglu.swiglu_fg_kernel: silu[0],
++        swiglu.swiglu_DWf_DW_dfg_kernel: silu[1],
++        geglu.geglu_exact_forward_kernel: exact[0],
++        geglu.geglu_exact_backward_kernel: exact[1],
++        geglu.geglu_approx_forward_kernel: approx[0],
++        geglu.geglu_approx_backward_kernel: approx[1],
++    }
++
++
++def install_plain_kernels():
++    """Call at the end of kernels/__init__.py: the models take the kernels by name from there."""
++    plain = {id(kernel): replacement for kernel, replacement in _plain_kernels().items()}
++    # A kernel module that imported another one's kernel by name holds it too.
++    for name, module in list(sys.modules.items()):
++        if module is not None and (name + ".").startswith("unsloth.kernels."):
++            for key, value in list(vars(module).items()):
++                if id(value) in plain:
++                    setattr(module, key, plain[id(value)])
+diff --git a/unsloth/kernels/__init__.py b/unsloth/kernels/__init__.py
+index 56fa957193e..8382da6ebb9 100644
+--- a/unsloth/kernels/__init__.py
++++ b/unsloth/kernels/__init__.py
+@@ -62,6 +62,12 @@ from .flex_attention import (
+     create_flex_attention_sliding_window_mask,
+ )
+ 
++from .. import _triton_off
++
++if _triton_off.IS_OFF:
++    _triton_off.install_plain_kernels()
++del _triton_off
++
+ import os
+ 
+ if "UNSLOTH_ZOO_IS_PRESENT" not in os.environ:
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index a77c693f7f9..5dd12c3815f 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -4853,6 +4853,18 @@ def apply_vision_tower_checkpoint_policy(model):
+     return switched
+ 
+ 
++def _patch_large_head_attention(model):
++    """head_dim 512 layers (Gemma-4 globals) otherwise fall to SDPA's efficient / math kernels."""
++    # Lazy: the kernel module defines Triton autotuners, which need a driver at import.
++    try:
++        from ..kernels.large_head_attention import patch_large_head_attention
++    except ModuleNotFoundError as error:
++        if (error.name or "").split(".")[0] != "triton":
++            raise
++        return False  # no Triton here: SDPA stays
++    return patch_large_head_attention(model)
++
++
+ class FastBaseModel:
+     @staticmethod
+     @_offline_aware_load
+@@ -6975,12 +6987,6 @@ class FastBaseModel:
+                     f"({type(_exc).__name__}: {_exc})."
+                 )
+         _install_bnb_nf4_override()
+-        # head_dim 512 layers (Gemma-4 globals) otherwise fall to SDPA's efficient / math kernels.
+-        # Lazy: the kernel module defines Triton autotuners, which need a driver at import.
+-        from ..kernels.large_head_attention import (
+-            patch_large_head_attention as _patch_large_head_attention,
+-        )
+-
+         _patch_large_head_attention(model)
+         return _mark_requested_float32(model, user_float32), tokenizer
+ 
+diff --git a/unsloth/torch_native_fallback.py b/unsloth/torch_native_fallback.py
+new file mode 100644
+index 00000000000..58dd0688b7c
+--- /dev/null
++++ b/unsloth/torch_native_fallback.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
++
++"""torch 2.13 and 2.14: fall back when Triton cannot build its C helper (pytorch#196977, fixed in torch 2.15).
++
++They send an outer-product ``torch.bmm`` on a GPU (every rotary embedding) to a Triton kernel with no fallback.
++Standard library only at import: Studio loads this file by path in processes that never import unsloth."""
++
++import inspect
++import logging
++import os
++import shutil
++import subprocess
++import sys
++import sysconfig
++import threading
++
++logger = logging.getLogger(__name__)
++
++_LOCK = threading.Lock()
++_DRIVER = {"ready": None, "log": logger}
++_MARK = "_unsloth_driver_checked"
++
++
++def _is_out_of_memory(exc):
++    torch = sys.modules.get("torch")
++    oom = getattr(torch, "OutOfMemoryError", None)
++    return isinstance(exc, MemoryError) or (isinstance(oom, type) and isinstance(exc, oom))
++
++
++def _what_is_missing(exc):
++    if sys.platform.startswith("linux"):
++        cc = os.environ.get("CC")
++        if cc is not None and shutil.which(cc) is None:
++            return f"CC={cc!r} is not a program that can run; unset CC or set it to gcc"
++        cc = cc or shutil.which("gcc") or shutil.which("clang")
++        if cc is None:
++            return "no C compiler was found; install gcc"
++        include = sysconfig.get_paths().get("include") or ""
++        if not os.path.isfile(os.path.join(include, "Python.h")):
++            version = f"{sys.version_info[0]}.{sys.version_info[1]}"
++            return f"Python.h is missing; install python{version}-dev (Fedora: python3-devel)"
++        if isinstance(exc, subprocess.CalledProcessError):
++            return f"the C compiler {cc} failed; reinstall it"
++    return f"{type(exc).__name__}: {str(exc)[:200]}"
++
++
++def _driver_ready():
++    ready = _DRIVER["ready"]
++    if ready is not None:
++        return ready
++    with _LOCK:
++        if _DRIVER["ready"] is None:
++            try:
++                from triton.runtime import driver
++                driver.active
++                _DRIVER["ready"] = True
++            except Exception as exc:
++                if _is_out_of_memory(exc):
++                    raise
++                _DRIVER["ready"] = False
++                _DRIVER["log"].warning(
++                    "Unsloth: Triton cannot build its C helper, so PyTorch's standard kernels are used "
++                    "instead (same maths, slower): %s.",
++                    _what_is_missing(exc),
++                )
++        return _DRIVER["ready"]
++
++
++# = torch._dynamo.assume_constant_result: torch 2.13 traces the router and would break the graph at the lock.
++_driver_ready._dynamo_marked_constant = True
++
++
++def fix_torch_native_triton_fallback(log = None):
++    """Add torch 2.15's driver check to torch 2.13 / 2.14's Triton overrides. True when applied."""
++    log = log or logger
++    _DRIVER["log"] = log
++    try:
++        from torch._native import registry
++    except Exception:
++        return False
++    try:
++        if "try_initialize_runtime" in inspect.signature(registry.register_op_override).parameters:
++            return False
++        applied = False
++        for (op_symbol, dispatch_key), graph in list(registry._graphs.items()):
++            changed = False
++            for node in graph:
++                condition = getattr(node, "cond_fn", None)
++                if (
++                    node.dsl_name != "triton"
++                    or node.unconditional_override
++                    or not callable(condition)
++                    or getattr(condition, _MARK, False)
++                ):
++                    continue
++
++                def checked(
++                    *args,
++                    _condition = condition,
++                    **kwargs,
++                ):
++                    return _condition(*args, **kwargs) and _driver_ready()
++
++                setattr(checked, _MARK, True)
++                node.cond_fn = checked
++                changed = True
++            if changed:
++                registry._cleanup_and_reregister_graph(
++                    op_symbol, dispatch_key, graph, filter_state = registry._filter_state
++                )
++                applied = True
++        return applied
++    except Exception as exc:
++        log.debug("Unsloth: torch's native Triton overrides were left as they are: %r", exc)
++        return False
