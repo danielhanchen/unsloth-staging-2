@@ -17448,6 +17448,7 @@ def build_conversation_recall(
     if not found:
         return None
     text, sources = found
+    text = _STALE_READ_ON_RE.sub(_READ_ENDED, text)
 
     if style == "inline":
         return {
@@ -20000,6 +20001,9 @@ def _dense_char_limit(
 
 _PAGE_READ_ON_NOTICE = '\n\n... (truncated, {} chars total. To read the rest, call web_search again with the same url and "start": {}.)'
 _PAGE_READ_ON_RE = re.compile(re.escape(_PAGE_READ_ON_NOTICE).replace(r"\{\}", r"(\d+)") + r"\Z")
+# A recalled page read ends on the position to read on from, which later reads have passed.
+_STALE_READ_ON_RE = re.compile(_PAGE_READ_ON_RE.pattern.removesuffix(r"\Z"))
+_READ_ENDED = "\n\n... (this earlier read ended here)"
 
 
 def _truncate_page_text(
@@ -24843,7 +24847,8 @@ def _posix_tools_available() -> bool:
 
 # Dot-directory so `_snapshot_workdir_files` skips it and no phantom download card appears.
 _SPILL_DIR = ".unsloth_tool_output"
-_SPILL_KEEP = 20
+# Per chat. A long request's record still names its first files; the size of all is the real limit.
+_SPILL_KEEP = 200
 # Bounds disk use; the subprocess file-size limit does not apply to piped output.
 _SPILL_MAX_BYTES = 8 * 1024 * 1024
 
