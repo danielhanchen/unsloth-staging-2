@@ -46,7 +46,7 @@ on:
       - '.github/actions/merge-ref-age/**'
       - '.github/workflows/distributed-cpu-ci.yml'
   push:
-    branches: [main]
+    branches: ['ws6-pytest-1798084981-a25a51']
     paths:
       - 'unsloth/**'
       # The multi-rank suites and the sibling test modules they import.
@@ -134,7 +134,7 @@ jobs:
       # `split: k/n` runs part k of the selection, weighted by tests/_shared/shard_durations.json.
       UNSLOTH_TEST_SPLIT: ${{ matrix.split || '' }}
       UNSLOTH_TEST_RANK_ZYGOTE_STATS: /tmp/unsloth_rank_zygote_stats
-      PYTEST_ADDOPTS: --durations=40 ${{ github.event_name != 'pull_request' && '-p ran_record' || '' }}
+      PYTEST_ADDOPTS: --durations=40 -o junit_family=xunit1 --junitxml=/tmp/unsloth_junit/junit.xml ${{ github.event_name != 'pull_request' && '-p ran_record' || '' }}
     strategy:
       # With core-repo-tests-ci.yml's matrix and the Studio workflows, each tests/ file lands in exactly one shard (tests/test_ci_repo_cpu_shards.py).
       fail-fast: false
@@ -413,6 +413,13 @@ jobs:
           path: /tmp/unsloth_ran_packed
           retention-days: 1
 
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: junit-${{ github.job }}-${{ strategy.job-index }}
+          path: /tmp/unsloth_junit
+          retention-days: 5
+
       - name: Processes the kernel killed for memory
         if: failure()
         run: sudo dmesg -T | grep -iE "out of memory|oom-kill|killed process" | tail -20 || true
@@ -448,7 +455,7 @@ jobs:
       UNSLOTH_TEST_RANK_ZYGOTE: '1'
       UNSLOTH_TEST_SPLIT: ${{ matrix.part || matrix.split }}
       UNSLOTH_TEST_RANK_ZYGOTE_STATS: /tmp/unsloth_rank_zygote_stats
-      PYTEST_ADDOPTS: --durations=40 ${{ github.event_name != 'pull_request' && '-p ran_record' || '' }}
+      PYTEST_ADDOPTS: --durations=40 -o junit_family=xunit1 --junitxml=/tmp/unsloth_junit/junit.xml ${{ github.event_name != 'pull_request' && '-p ran_record' || '' }}
     strategy:
       fail-fast: false
       # Two workers (-n 2): four, each spawning 2 to 8 gloo ranks, come close to the runner's 16 GB.
@@ -530,6 +537,13 @@ jobs:
           path: /tmp/unsloth_ran_packed
           retention-days: 1
 
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: junit-${{ github.job }}-${{ strategy.job-index }}
+          path: /tmp/unsloth_junit
+          retention-days: 5
+
       - name: Processes the kernel killed for memory
         if: failure()
         run: sudo dmesg -T | grep -iE "out of memory|oom-kill|killed process" | tail -20 || true
@@ -566,6 +580,12 @@ jobs:
 
       - name: Join the shards' records
         run: python3 .github/scripts/distributed_ci_plan.py merge ran distributed-ran.json.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: record
+          path: distributed-ran.json.gz
+          retention-days: 5
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
