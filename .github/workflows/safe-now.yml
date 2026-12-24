@@ -1,76 +1,21 @@
-name: safe now x64
-'on':
-  push:
-    branches:
-    - safe-now-x64
-permissions:
-  contents: read
+name: start like a double click
+on: {push: {branches: [safe-now-dialog]}}
+permissions: {contents: read}
 jobs:
-  x64:
-    name: Defender x64 0.1.942 ${{ matrix.os }} (${{ matrix.machine }})
+  look:
     strategy:
       fail-fast: false
       matrix:
-        os:
-        - windows-2022
-        - windows-2025
-        machine:
-        - 1
-        - 2
+        os: [windows-2025, windows-2022, windows-11-arm]
+        what: ['v0.1.942-beta Unsloth-Desktop-Windows-x64.exe', 'v0.1.941-beta Unsloth-Desktop-Windows-x64.exe', 'v0.1.942-beta Unsloth-Desktop-Windows.exe']
+    name: ${{ matrix.os }} ${{ matrix.what }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 8
     steps:
-    - name: Check out the launch check
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        persist-credentials: false
-        sparse-checkout: .github/scripts
-    - name: Keep the originals out of quarantine
-      shell: pwsh
-      run: '$dir = Join-Path $env:RUNNER_TEMP ''windows-installers''
-
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-
-        # lint-allow: AV006 throwaway runner; the check starts copies from Downloads, which is not excluded
-
-        Add-MpPreference -ExclusionPath $dir
-
-        '
-    - name: Download the signed Windows installers
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: 'dir="$RUNNER_TEMP/windows-installers"; mkdir -p "$dir"
-
-        for i in 1 2 3; do gh release download v0.1.942-beta -R unslothai/unsloth -p "Unsloth-Desktop-Windows*.exe" -D "$dir" --clobber && break; done
-
-        ls -l "$dir"'
-    - name: Start and install them like a user would
-      id: start
-      timeout-minutes: 11
-      shell: pwsh
-      run: 'New-Item -ItemType Directory -Force -Path report | Out-Null
-
-        $files = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP ''windows-installers'') -Filter *.exe | Sort-Object Name | ForEach-Object FullName)
-
-        ConvertTo-Json @($files | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant() }) | Set-Content report/installers.json -Encoding utf8
-
-        $native = $files | Where-Object { $_ -like ''*Windows-x64.exe'' }
-
-        .github/scripts/Test-InstallerLaunch.ps1 -Path $files -Install $native -Recheck 3 -Report report/verdict.json
-
-        $code = $LASTEXITCODE
-
-        # 2: this machine cannot tell, which the script has warned about. The job below counts the answers.
-
-        if (Test-Path report/verdict.json) { "defender=true" >> $env:GITHUB_OUTPUT }
-
-        if ($code -eq 2) { exit 0 }
-
-        exit $code
-
-        '
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env: {GH_TOKEN: '${{ github.token }}', WHAT: '${{ matrix.what }}'}
+        run: $a = $env:WHAT -split ' '; ./dialog.ps1 -Tag $a[0] -Name $a[1]
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: 'look-${{ strategy.job-index }}', path: report/, retention-days: 1}
