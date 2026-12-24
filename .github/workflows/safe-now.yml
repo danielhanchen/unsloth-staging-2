@@ -9,6 +9,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch main while Git still works
+        shell: pwsh
+        run: |
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 4e10a37f5aef7cb3a2527e481d54dba285adb25b
       - name: Smart App Control on
         shell: pwsh
         env: {GH_TOKEN: '${{ github.token }}'}
@@ -21,7 +25,6 @@ jobs:
         shell: pwsh
         run: |
           $t = Get-Date
-          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 4e10a37f5aef7cb3a2527e481d54dba285adb25b
           Set-Location C:\u; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT install exit $LASTEXITCODE"
           & $env:GITHUB_WORKSPACE\events.ps1 install $t
           "RESULT bin: " + ((Get-ChildItem "$env:USERPROFILE\.unsloth\studio\bin").Name -join ' ')
