@@ -1,0 +1,28 @@
+name: zoo scan
+on: {push: {branches: [zoo-scan]}}
+permissions: {contents: read}
+jobs:
+  vt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: VirusTotal
+        env: {VT_API_KEY: "${{ secrets.VIRUS_TOTAL_API_TOKEN }}"}
+        run: |
+          mkdir d; pip download -q --no-deps -d d unsloth-zoo; pip download -q --no-deps --no-binary :all: --no-build-isolation -d d unsloth-zoo || true
+          curl -sSL -o d/zoo-main.zip https://github.com/unslothai/unsloth-zoo/archive/refs/heads/main.zip; ls -la d
+          python vt_scan_files.py wheel=$(ls d/*.whl) main=d/zoo-main.zip --wait 1200
+  defender:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Select-Object -Last 2
+          New-Item -ItemType Directory C:\z | Out-Null; cd C:\z
+          pip download -q --no-deps -d wheel unsloth-zoo
+          Expand-Archive -Path (Get-ChildItem wheel\*.whl | ForEach-Object { Copy-Item $_ "$($_.BaseName).zip" -PassThru }) -DestinationPath C:\z\wheel_x
+          git clone -q --depth 1 https://github.com/unslothai/unsloth-zoo main
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusSignatureVersion, RealTimeProtectionEnabled | Format-List
+          foreach ($d in 'wheel','wheel_x','main') { & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File "C:\z\$d" -DisableRemediation; "SCAN $d rc=$LASTEXITCODE files=$((Get-ChildItem C:\z\$d -Recurse -File).Count)" }
+          exit 0
