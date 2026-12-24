@@ -1,0 +1,904 @@
+diff --git a/tests/test_compressed_tensors_model_setup.py b/tests/test_compressed_tensors_model_setup.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa82988b58c26b8b78ca292c0e06d6cbae327520
+--- /dev/null
++++ b/tests/test_compressed_tensors_model_setup.py
+@@ -0,0 +1,395 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team.
++"""A Gemma 4 26B-A4B NVFP4 checkpoint loads: clipped vision layers, per-layer heads, a KV cache scheme, 128 experts
++stored one by one that no transformers converter fuses."""
++
++import json
++import os
++import re
++import sys
++
++import pytest
++import torch
++
++pytest.importorskip("compressed_tensors")
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from _nvfp4_fixtures import (  # noqa: E402
++    _FP4,
++    _FP8_ACT,
++    _FP8_W,
++    dequant_nvfp4_reference,
++    fp8_channel_tensors,
++    nvfp4_tensors,
++)
++
++from unsloth.import_fixes import fix_compressed_tensors_model_setup  # noqa: E402
++
++_LANGUAGE = "model.language_model.layers."
++
++
++def _config(kind):
++    try:
++        from transformers import Gemma4Config
++    except ImportError:
++        pytest.skip("this transformers has no gemma4")
++    text = dict(
++        vocab_size = 128,
++        hidden_size = 64,
++        intermediate_size = 64,
++        moe_intermediate_size = 32,
++        num_hidden_layers = 2,
++        layer_types = ["sliding_attention", "full_attention"],
++        enable_moe_block = True,
++        num_experts = 4,
++        top_k_experts = 2,
++        num_attention_heads = 4,
++        num_key_value_heads = 2,
++        num_global_key_value_heads = 1,
++        head_dim = 16,
++        global_head_dim = 32,
++        attention_k_eq_v = True,
++        hidden_size_per_layer_input = 0,
++        num_kv_shared_layers = 0,
++        tie_word_embeddings = True,
++        sliding_window = 8,
++        rope_parameters = {
++            "full_attention": {
++                "partial_rotary_factor": 0.25,
++                "rope_theta": 1000000.0,
++                "rope_type": "proportional",
++            },
++            "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
++        },
++    )
++    if kind == "e2b":
++        text.update(
++            enable_moe_block = False,
++            attention_k_eq_v = False,
++            num_global_key_value_heads = None,
++            hidden_size_per_layer_input = 16,
++            vocab_size_per_layer_input = 128,
++        )
++    vision = dict(
++        num_hidden_layers = 1,
++        hidden_size = 32,
++        intermediate_size = 32,
++        num_attention_heads = 2,
++        num_key_value_heads = 2,
++        head_dim = 16,
++        use_clipped_linears = True,
++    )
++    return Gemma4Config(
++        text_config = text,
++        vision_config = vision,
++        audio_config = None,
++        tie_word_embeddings = True,
++    )
++
++
++@pytest.fixture(scope = "module")
++def checkpoint(tmp_path_factory):
++    return _checkpoint(tmp_path_factory.mktemp("gemma4_26b_nvfp4"), "26b")
++
++
++@pytest.fixture(scope = "module")
++def e2b_checkpoint(tmp_path_factory):
++    return _checkpoint(tmp_path_factory.mktemp("gemma4_e2b_nvfp4"), "e2b")
++
++
++def _packed_int8(weight):
++    """`pack-quantized` with 8 bits and one scale per row: four codes in an int32, the lowest first."""
++    scale = (weight.abs().amax(1, keepdim = True) / 127.5).clamp(min = 1e-8)  # the padding row is zero
++    codes = (weight / scale).round().clamp(-128, 127)
++    packed = (codes + 128).to(torch.uint8).contiguous().view(torch.int32)
++    return packed, scale, codes * scale
++
++
++def _checkpoint(folder, kind):
++    """As the released repositories: FP8 attention, NVFP4 MLPs and experts, a packed int8 per-layer embedding (E2B),
++    FP8 cache scales; the vision tower plain. Returns the folder and the decoded weights to compare."""
++    gemma4 = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
++    from safetensors.torch import save_file
++
++    config = _config(kind)
++    torch.manual_seed(0)
++    model = gemma4.Gemma4ForConditionalGeneration(config).float()
++    tensors, experts = {}, {}
++
++    def nvfp4(name, weight):
++        parts = nvfp4_tensors(weight)
++        keys = ("weight_packed", "weight_scale", "weight_global_scale")
++        tensors.update({f"{name}.{key}": part for key, part in zip(keys, parts)})
++        tensors[f"{name}.input_global_scale"] = torch.ones(1)
++        return dequant_nvfp4_reference(*parts, dtype = torch.float32)
++
++    for name, value in model.state_dict().items():
++        stem = name[: -len(".weight")] if name.endswith(".weight") else name
++        if name.startswith("lm_head"):
++            continue
++        if name.startswith(_LANGUAGE) and stem.endswith("experts.gate_up_proj"):
++            gate_up = []
++            for e, stack in enumerate(value):
++                halves = zip(("gate_proj", "up_proj"), stack.chunk(2))
++                prefix = stem[: -len("gate_up_proj")]
++                gate_up.append(torch.cat([nvfp4(f"{prefix}{e}.{p}", w) for p, w in halves]))
++            experts[name] = torch.stack(gate_up)
++        elif name.startswith(_LANGUAGE) and stem.endswith("experts.down_proj"):
++            prefix = stem[: -len("down_proj")]
++            experts[name] = torch.stack(
++                [nvfp4(f"{prefix}{e}.down_proj", w) for e, w in enumerate(value)]
++            )
++        elif stem.endswith("embed_tokens_per_layer"):
++            packed, scale, experts[name] = _packed_int8(value)
++            tensors[f"{stem}.weight_packed"], tensors[f"{stem}.weight_scale"] = packed, scale
++            tensors[f"{stem}.weight_shape"] = torch.tensor(value.shape)
++        elif name.startswith(_LANGUAGE) and ".0.mlp." in name:
++            nvfp4(stem, value)
++        elif name.startswith(_LANGUAGE) and stem.endswith("_proj"):
++            tensors[f"{stem}.weight"], tensors[f"{stem}.weight_scale"] = fp8_channel_tensors(value)
++        else:
++            tensors[name] = value.contiguous().clone()
++    for i in range(config.text_config.num_hidden_layers):
++        for scale in ("k_scale", "v_scale"):
++            tensors[f"{_LANGUAGE}{i}.self_attn.{scale}"] = torch.full((1,), 0.02).bfloat16()
++    save_file(tensors, folder / "model.safetensors", metadata = {"format": "pt"})
++    saved = config.to_dict()
++    saved["architectures"] = ["Gemma4ForConditionalGeneration"]
++    saved["torch_dtype"] = "float32"
++    saved["quantization_config"] = {
++        "config_groups": {
++            "group_0": {
++                "format": "float-quantized",
++                "input_activations": _FP8_ACT,
++                "output_activations": None,
++                # Layer 1's MLP also matches the NVFP4 group, as in the E2B, E4B and 31B files.
++                "targets": [
++                    r"re:.*self_attn\.(q|k|v|o)_proj$",
++                    r"re:.*layers\.(1)\.mlp\.(gate|up|down)_proj$",
++                ],
++                "weights": _FP8_W,
++            },
++            "group_1": {
++                "format": "nvfp4-pack-quantized",
++                "input_activations": dict(_FP4, dynamic = "local", observer = "static_minmax"),
++                "output_activations": None,
++                "targets": [
++                    r"re:.*\.experts\.\d+\.(gate|up|down)_proj$",
++                    r"re:.*language_model.*\.mlp\.(gate|up|down)_proj$",
++                ],
++                "weights": dict(_FP4, observer = "memoryless_minmax"),
++            },
++        },
++        "format": "mixed-precision",
++        "ignore": ["lm_head"]
++        + [
++            name
++            for name, module in model.named_modules()
++            if "vision" in name and isinstance(module, torch.nn.Linear)
++        ],
++        "kv_cache_scheme": dict(
++            _FP8_ACT, dynamic = False, observer = "static_minmax", strategy = "tensor"
++        ),
++        "quant_method": "compressed-tensors",
++        "quantization_status": "compressed",
++    }
++    if kind == "e2b":
++        saved["quantization_config"]["config_groups"]["group_2"] = {
++            "format": "pack-quantized",
++            "targets": ["re:.*embed_tokens_per_layer$"],
++            "weights": {"num_bits": 8, "type": "int", "strategy": "channel", "symmetric": True},
++        }
++    (folder / "config.json").write_text(json.dumps(saved))
++    return folder, experts
++
++
++@pytest.fixture
++def packed_experts(monkeypatch):
++    from unsloth.models.packed_expert_loader import install_packed_expert_loading
++    monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS", "0")
++    if not install_packed_expert_loading():
++        pytest.skip("this transformers loads no packed experts")
++
++
++def _load(folder):
++    from transformers import AutoModelForImageTextToText
++    fix_compressed_tensors_model_setup()
++    return AutoModelForImageTextToText.from_pretrained(
++        folder, dtype = torch.float32, output_loading_info = True
++    )
++
++
++def test_gemma4_nvfp4_loads_with_the_experts_of_the_file(checkpoint, packed_experts):
++    folder, experts = checkpoint
++    model, info = _load(folder)
++    assert not info["missing_keys"], sorted(info["missing_keys"])[:5]
++    assert not info["unexpected_keys"], sorted(info["unexpected_keys"])[:5]
++    state = dict(model.named_parameters())
++    for name, want in experts.items():  # the library decodes to bf16, Unsloth exactly
++        assert torch.allclose(state[name].float(), want.float(), rtol = 4e-3, atol = 1e-6), name
++
++
++@pytest.mark.parametrize("kind", ["checkpoint", "e2b_checkpoint"])
++def test_every_tensor_of_the_file_has_a_place_but_the_cache_scales(kind, request, packed_experts):
++    """By name and shape, with layers that match two groups; the cache scales are dropped by name, nothing else is."""
++    from safetensors import safe_open
++    from transformers import AutoModelForImageTextToText
++
++    folder, _ = request.getfixturevalue(kind)
++    fix_compressed_tensors_model_setup()
++    model, info = AutoModelForImageTextToText.from_pretrained(
++        folder, dtype = torch.float32, output_loading_info = True, ignore_mismatched_sizes = True
++    )
++    problems = {k: sorted(map(str, v))[:5] for k, v in info.items() if v}
++    assert not problems, problems
++    with safe_open(folder / "model.safetensors", "pt") as file:
++        names = set(file.keys())
++    patterns = model._keys_to_ignore_on_load_unexpected or ()
++    dropped = {name for name in names if any(re.search(p, name) for p in patterns)}
++    # Unsloth fills the experts itself: test_gemma4_nvfp4_loads_with_the_experts_of_the_file compares their values.
++    dropped = {name for name in dropped if ".experts." not in name}
++    cache = {name for name in names if name.endswith((".k_scale", ".v_scale"))}
++    assert dropped == cache and len(cache) == 4
++
++
++def test_a_packed_embedding_keeps_its_scale(e2b_checkpoint):
++    """Gemma 4 E2B / E4B: weight init read a `weight` the packed embedding does not have, and the load stopped."""
++    from unsloth.models.loader_utils import _decompress_like_a_full_load
++
++    folder, decoded = e2b_checkpoint
++    model, info = _load(folder)
++    assert not info["missing_keys"] and not info["unexpected_keys"], info
++    table = model.model.language_model.embed_tokens_per_layer
++    assert "embed_scale" in table._buffers and "embed_scale" not in model.state_dict()
++    assert table.embed_scale.item() == table.scalar_embed_scale == 4.0
++    _decompress_like_a_full_load(table)
++    want = decoded["model.language_model.embed_tokens_per_layer.weight"]
++    assert torch.allclose(table.weight.float(), want, atol = 1e-3 * want.abs().max().item())
++    ids = torch.arange(8).view(1, 8)
++    assert torch.allclose(table(ids).float(), 4 * table.weight[ids].float())
++
++
++def test_a_layer_of_two_groups_loads_in_the_format_of_the_file(checkpoint, packed_experts):
++    folder, _ = checkpoint
++    model, _ = _load(folder)
++    layers = model.model.language_model.layers
++    formats = [
++        {str(getattr(leaf.quantization_scheme.format, "value", leaf.quantization_scheme.format))}
++        for layer in layers
++        for leaf in (layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj)
++    ]
++    assert formats == [{"nvfp4-pack-quantized"}] * 3 + [{"float-quantized"}] * 3
++    assert layers[1].mlp.up_proj.weight.dtype == torch.float8_e4m3fn
++
++
++def test_training_does_not_round_the_kv_cache(checkpoint, packed_experts):
++    folder, _ = checkpoint
++    model, _ = _load(folder)
++    attention = model.model.language_model.layers[0].self_attn
++    assert not attention._forward_pre_hooks
++    assert getattr(attention, "quantization_scheme", None) is None
++    # The config still says what the file holds: exports and other engines read it.
++    assert model.config.quantization_config.quantization_config.kv_cache_scheme is not None
++
++
++def test_the_kv_cache_scheme_can_be_kept(checkpoint, monkeypatch):
++    from unsloth.import_fixes import _ct_config_for_unsloth
++    from compressed_tensors.quantization import QuantizationConfig
++
++    folder, _ = checkpoint
++    quant = json.loads((folder / "config.json").read_text())["quantization_config"]
++    config = QuantizationConfig.model_validate(quant)
++    model = torch.nn.Module()
++    monkeypatch.setenv("UNSLOTH_COMPRESSED_TENSORS_KV_CACHE_QUANT", "1")
++    assert _ct_config_for_unsloth(model, config) is config
++    monkeypatch.delenv("UNSLOTH_COMPRESSED_TENSORS_KV_CACHE_QUANT")
++    assert _ct_config_for_unsloth(model, config).kv_cache_scheme is None
++    assert config.kv_cache_scheme is not None
++
++
++def test_ignored_layers_are_found_after_a_rename():
++    """Gemma 3 FP8 files ignore `vision_tower.vision_model.encoder...`; transformers 5.27 has no `vision_model`."""
++    from compressed_tensors.quantization import QuantizationConfig, apply_quantization_config
++    from unsloth.import_fixes import _ct_config_for_unsloth
++
++    def model():
++        root = torch.nn.Module()
++        for tower in ("vision_tower", "language_model"):
++            root.add_module(tower, torch.nn.Module())
++            root.get_submodule(tower).encoder = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
++        return root
++
++    config = QuantizationConfig.model_validate(
++        {
++            "config_groups": {"group_0": {"targets": ["Linear"], "weights": _FP8_W}},
++            "format": "float-quantized",
++            "ignore": ["lm_head", "vision_tower.vision_model.encoder.0"],
++            "quant_method": "compressed-tensors",
++            "quantization_status": "compressed",
++        }
++    )
++    for ours in (False, True):
++        root = model()
++        apply_quantization_config(root, _ct_config_for_unsloth(root, config) if ours else config)
++        assert hasattr(root.language_model.encoder[0], "quantization_scheme")
++        assert hasattr(root.vision_tower.encoder[0], "quantization_scheme") is not ours
++
++
++def test_llama_trains_without_cache_rounding(tmp_path, monkeypatch):
++    """Any FP8 checkpoint with a KV cache scheme, on transformers 4.x too."""
++    import compressed_tensors.modeling.kvcache as kvcache
++    from safetensors.torch import save_file
++    from transformers import AutoModelForCausalLM, LlamaConfig
++
++    config = LlamaConfig(
++        vocab_size = 64,
++        hidden_size = 32,
++        intermediate_size = 32,
++        num_hidden_layers = 1,
++        num_attention_heads = 2,
++        num_key_value_heads = 2,
++    )
++    torch.manual_seed(0)
++    model = AutoModelForCausalLM.from_config(config)
++    tensors = {name: value.clone() for name, value in model.state_dict().items()}
++    for leaf in ("q_proj", "k_proj", "v_proj", "o_proj"):
++        stem = f"model.layers.0.self_attn.{leaf}"
++        tensors[f"{stem}.weight"], tensors[f"{stem}.weight_scale"] = fp8_channel_tensors(
++            tensors[f"{stem}.weight"]
++        )
++    for scale in ("k_scale", "v_scale"):
++        tensors[f"model.layers.0.self_attn.{scale}"] = torch.full((1,), 0.02)
++    save_file(tensors, tmp_path / "model.safetensors", metadata = {"format": "pt"})
++    saved = config.to_dict()
++    saved["architectures"] = ["LlamaForCausalLM"]
++    saved["quantization_config"] = {
++        "config_groups": {
++            "group_0": {"targets": [r"re:.*self_attn\.(q|k|v|o)_proj$"], "weights": _FP8_W}
++        },
++        "format": "float-quantized",
++        "ignore": ["lm_head"],
++        "kv_cache_scheme": dict(
++            _FP8_ACT, dynamic = False, observer = "static_minmax", strategy = "tensor"
++        ),
++        "quant_method": "compressed-tensors",
++        "quantization_status": "compressed",
++    }
++    (tmp_path / "config.json").write_text(json.dumps(saved))
++    calls = []
++    real = kvcache.forward_quantize
++    monkeypatch.setattr(
++        kvcache, "forward_quantize", lambda *a, **k: calls.append(1) or real(*a, **k)
++    )
++    fix_compressed_tensors_model_setup()
++
++    def step():
++        model, info = AutoModelForCausalLM.from_pretrained(tmp_path, output_loading_info = True)
++        assert not info["missing_keys"] and not info["unexpected_keys"], info
++        ids = torch.arange(1, 9).view(1, 8)
++        model.get_input_embeddings().weight.requires_grad_(True)
++        model(input_ids = ids, labels = ids, use_cache = False).loss.backward()
++
++    step()
++    assert not calls
++    monkeypatch.setenv("UNSLOTH_COMPRESSED_TENSORS_KV_CACHE_QUANT", "1")
++    step()
++    assert len(calls) == 2, "the check above can fail: keys and values are rounded when asked for"
+diff --git a/tests/test_packed_expert_loader.py b/tests/test_packed_expert_loader.py
+index 67b3492226ab5fecb9fdba87e4f448509913b617..47c30f6dcd46a099df658113863c2dafcdcaaffa 100644
+--- a/tests/test_packed_expert_loader.py
++++ b/tests/test_packed_expert_loader.py
+@@ -6,6 +6,7 @@ that shows the defect (NVFP4 experts scaled by their global scale, MXFP8 experts
+ 
+ import json
+ import os
++import sys
+ 
+ import pytest
+ import torch
+@@ -181,6 +182,66 @@ def test_kill_switch_installs_the_same_values_in_16_bit(checkpoint, monkeypatch)
+         assert torch.equal(dense, packed.dequantize(torch.bfloat16))
+ 
+ 
++def _write_mixed_checkpoint(path):
++    """Layer 0 experts NVFP4, layer 1 experts FP8 with one scale per row, as Qwen3.6-35B-A3B-NVFP4 ships."""
++    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++    from _nvfp4_fixtures import _FP8_W, fp8_channel_tensors
++    from safetensors.torch import load_file, save_file
++
++    _write_checkpoint(path, "nvfp4")
++    torch.manual_seed(1)
++    file = os.path.join(path, "model.safetensors")
++    state, want = load_file(file), {}
++    for key in [k for k in state if ".layers.1.mlp.experts." in k]:
++        value = state.pop(key)
++        if key.endswith(".weight_packed"):
++            stem = key[: -len(".weight_packed")]
++            weight = torch.randn(value.shape[0], 2 * value.shape[1])
++            codes, scale = fp8_channel_tensors(weight)
++            state[f"{stem}.weight"], state[f"{stem}.weight_scale"] = codes, scale
++            want[stem] = codes.float() * scale.float()
++    save_file(state, file, metadata = {"format": "pt"})
++    with open(os.path.join(path, "config.json")) as f:
++        config = json.load(f)
++    quant = config["quantization_config"]
++    quant["config_groups"]["group_0"]["format"] = "nvfp4-pack-quantized"
++    quant["config_groups"]["group_1"] = {
++        "targets": [r"re:.*layers\.1\.mlp\.experts\.\d+\.(gate|up|down)_proj$"],
++        "weights": _FP8_W,
++        "format": "float-quantized",
++    }
++    quant["config_groups"]["group_0"]["targets"] = [
++        r"re:.*layers\.0\.mlp\.experts\.\d+\.(gate|up|down)_proj$"
++    ]
++    quant["format"] = "mixed-precision"
++    with open(os.path.join(path, "config.json"), "w") as f:
++        json.dump(config, f)
++    prefix = "model.layers.1.mlp.experts"
++    row = lambda e, *projs: torch.cat([want[f"{prefix}.{e}.{p}"] for p in projs])  # noqa: E731
++    return {
++        "gate_up_proj": torch.stack([row(e, "gate_proj", "up_proj") for e in range(E)]),
++        "down_proj": torch.stack([row(e, "down_proj") for e in range(E)]),
++    }
++
++
++@pytest.mark.parametrize("mode", ["packed", "older_zoo", "dense"])
++def test_nvfp4_and_fp8_expert_layers_in_one_model(tmp_path, monkeypatch, mode):
++    want = _write_mixed_checkpoint(str(tmp_path))
++    monkeypatch.setenv(pel.PACKED_EXPERTS_ENV, "0" if mode == "dense" else "1")
++    if mode != "dense":
++        monkeypatch.setattr(pel, "_runs_row_scaled_fp8", lambda: mode == "packed")
++    assert pel.install_packed_expert_loading()
++    model, info = _load(str(tmp_path))
++    assert not info, info
++    first, second = (layer.mlp.experts._parameters for layer in model.model.layers)
++    for name, stack in want.items():
++        param = second[name]
++        assert (type(param) is pe.Fp8BlockExpertParam) == (mode == "packed")
++        assert (type(first[name]) is pe.Nvfp4ExpertParam) == (mode != "dense")
++        got = param.dequantize(torch.bfloat16) if mode == "packed" else param
++        assert torch.equal(got, stack.to(torch.bfloat16))
++
++
+ def test_a_partly_packed_checkpoint_is_left_to_transformers(tmp_path, monkeypatch):
+     want = _write_checkpoint(str(tmp_path), "nvfp4")
+     from safetensors.torch import load_file, save_file
+diff --git a/unsloth/_cpu_init.py b/unsloth/_cpu_init.py
+index 1b423313243491e3768f2b8122eef336a3eb32ea..7cdfc8295c9965c4d9dc3528f4291e88c7d6488c 100644
+--- a/unsloth/_cpu_init.py
++++ b/unsloth/_cpu_init.py
+@@ -50,6 +50,12 @@ from .import_fixes import fix_transformers_quantizer_unquantized_converters
+ fix_transformers_quantizer_unquantized_converters()
+ del fix_transformers_quantizer_unquantized_converters
+ 
++# FP8 / NVFP4 checkpoints with a KV cache scheme or wrapped Linears (Gemma 4) load here too.
++from .import_fixes import fix_compressed_tensors_model_setup
++
++fix_compressed_tensors_model_setup()
++del fix_compressed_tensors_model_setup
++
+ # FP8 checkpoints dequantize on CPU: cast their tensors to the requested dtype, as the GPU route does.
+ from .import_fixes import fix_transformers_fp8_modulelist_experts
+ 
+@@ -601,6 +607,22 @@ def _register_cpu_glm5_next(name, adapter_base, where):
+         _import_without_triton("models.gguf_packed_archs").glm5_next_causal_lm()
+ 
+ 
++@contextlib.contextmanager
++def _cpu_packed_experts():
++    """Experts of an NVFP4 / MXFP8 checkpoint in 16-bit, as every other layer of it on CPU. Transformers has no
++    converter for the experts of some models (Gemma 4 26B-A4B) and would leave them random."""
++    from .models.packed_expert_loader import PACKED_EXPERTS_ENV, install_packed_expert_loading
++
++    if not install_packed_expert_loading() or os.environ.get(PACKED_EXPERTS_ENV) is not None:
++        yield
++        return
++    os.environ[PACKED_EXPERTS_ENV] = "0"
++    try:
++        yield
++    finally:
++        os.environ.pop(PACKED_EXPERTS_ENV, None)
++
++
+ def _cpu_from_pretrained(
+     *args,
+     unsloth_tiled_mlp = False,
+@@ -665,7 +687,14 @@ def _cpu_from_pretrained(
+             kwargs.get("local_files_only"),
+             kwargs.get("cache_dir"),
+         )
+-    with packed_load or contextlib.nullcontext(), tokenizer_overrides, tokenizer_hub, pissa_init:
++    packed_experts = _cpu_packed_experts() if packed_load is None else contextlib.nullcontext()
++    with (
++        packed_load or contextlib.nullcontext(),
++        packed_experts,
++        tokenizer_overrides,
++        tokenizer_hub,
++        pissa_init,
++    ):
+         model, tokenizer = FastCPUModel.from_pretrained(*args, **kwargs)
+     if _cpu_requested_float32(args, kwargs):
+         # Keep an explicit float32 request in float32; generated RL/SFT trainers would pick fp16 autocast on CPU.
+diff --git a/unsloth/_gpu_init.py b/unsloth/_gpu_init.py
+index 3a16cac2cc6be6b669f106d5777c1d7e8a290529..ada00ede9787fcfbb50c53eba121fa6ef411c6cc 100644
+--- a/unsloth/_gpu_init.py
++++ b/unsloth/_gpu_init.py
+@@ -528,6 +528,7 @@ from .import_fixes import (
+     fix_vllm_weight_transfer_module,
+     fix_torchao_nf4tensor_move,
+     fix_compressed_tensors_activation_quant_gradient,
++    fix_compressed_tensors_model_setup,
+     fix_torchao_safe_int_mm_repr_probe,
+     check_vllm_torch_sm100_compatibility,
+     fix_vllm_guided_decoding_params,
+@@ -630,6 +631,7 @@ fix_vllm_weight_transfer_module()
+ # torchao 0.18.0 moved nf4tensor; torchtune (via xcodec2) imports the old path. Lazy alias.
+ fix_torchao_nf4tensor_move()
+ fix_compressed_tensors_activation_quant_gradient()
++fix_compressed_tensors_model_setup()
+ fix_torchao_safe_int_mm_repr_probe()
+ # Check vLLM + torch < 2.9.0 + SM100 compatibility BEFORE importing vLLM
+ check_vllm_torch_sm100_compatibility()
+@@ -719,6 +721,7 @@ del fix_vllm_lora_tokenizer_module
+ del fix_vllm_weight_transfer_module
+ del fix_torchao_nf4tensor_move
+ del fix_compressed_tensors_activation_quant_gradient
++del fix_compressed_tensors_model_setup
+ del fix_torchao_safe_int_mm_repr_probe
+ del check_vllm_torch_sm100_compatibility
+ del fix_vllm_guided_decoding_params
+diff --git a/unsloth/import_fixes.py b/unsloth/import_fixes.py
+index 2832e56985126af5c17880491c4accf3307ddd13..912aab21e69f957941d03ac30f69cef410f3edba 100644
+--- a/unsloth/import_fixes.py
++++ b/unsloth/import_fixes.py
+@@ -15985,6 +15985,167 @@ def fix_compressed_tensors_activation_quant_gradient():
+     sys.meta_path.insert(0, _CompressedTensorsSTEFinder())
+ 
+ 
++def _ct_wrapper_module_names(model):
++    """Modules that only hold a `linear` child (Gemma 4's clipped vision and audio layers). A target like
++    `self_attn.q_proj$` also matches them, and compressed-tensors before 0.21 refuses a module that is no Linear."""
++    import torch
++    return [
++        name
++        for name, module in model.named_modules()
++        if name
++        and not isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
++        and isinstance(module._modules.get("linear"), torch.nn.Linear)
++    ]
++
++
++def _ct_layers_of_two_groups(model, config):
++    """{group: layer names} for the layers that match the targets of more than one config group. A checkpoint stores
++    such a layer in the format of the first group. compressed-tensors takes the target that sorts first as text, so
++    the FP8 MLPs of the Gemma 4 E2B, E4B and 31B NVFP4 checkpoints were set up as NVFP4 and could not be loaded."""
++    import torch
++
++    groups = config.config_groups
++    if len(groups) < 2:
++        return {}
++    from compressed_tensors.utils.match import is_match
++
++    shared = {}
++    for name, module in model.named_modules():
++        if not isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
++            continue
++        matches = [group for group, s in groups.items() if is_match(name, module, s.targets)]
++        if len(matches) > 1:
++            shared.setdefault(matches[0], []).append(name)
++    return shared
++
++
++def _ct_ignored_under_another_name(model, config):
++    """Modules the config ignores by a name this transformers no longer uses: Gemma 3 FP8 files say
++    `vision_tower.vision_model.encoder`, transformers 5.27 `vision_tower.encoder`. Their 16-bit weights would be read
++    as FP8 without a scale."""
++    names = {name for name, _ in model.named_modules()}
++    found = []
++    for entry in config.ignore or []:
++        if entry.startswith("re:") or "." not in entry or entry in names:
++            continue
++        parts = entry.split(".")
++        shorter = {".".join(parts[:i] + parts[i + 1 :]) for i in range(1, len(parts) - 1)}
++        found += sorted(shorter & names)
++    return found
++
++
++def _ct_config_for_unsloth(model, config):
++    """The quantization config a compressed-tensors load applies to the modules: no KV cache quantization, no wrapper
++    modules, and each layer in the group its weights are stored in. Unsloth runs these checkpoints without their
++    activation quantization, and the KV cache scheme is one: its hooks would round the keys and values of every
++    training step to 8 bits. Reading the head count for it also fails on models whose layers differ (Gemma 4 on
++    transformers 5)."""
++    skipped = _ct_wrapper_module_names(model) + _ct_ignored_under_another_name(model, config)
++    drop_cache = (
++        getattr(config, "kv_cache_scheme", None) is not None
++        and os.environ.get("UNSLOTH_COMPRESSED_TENSORS_KV_CACHE_QUANT", "0") != "1"
++    )
++    shared = _ct_layers_of_two_groups(model, config)
++    if not skipped and not drop_cache and not shared:
++        return config
++    config = config.model_copy(deep = True)
++    for group, names in shared.items():
++        # A full name wins over every pattern.
++        scheme = config.config_groups[group]
++        scheme.targets = list(scheme.targets) + names
++    if skipped:
++        config.ignore = list(config.ignore or []) + skipped
++    if drop_cache:
++        config.kv_cache_scheme = None
++        # The checkpoint's cache scales have no module to go to any more.
++        ignored = getattr(model, "_keys_to_ignore_on_load_unexpected", None)
++        if ignored is None:
++            import transformers
++
++            # transformers 5 joins it with a set, 4.x adds a list.
++            ignored = set() if int(transformers.__version__.split(".")[0]) >= 5 else []
++        model._keys_to_ignore_on_load_unexpected = type(ignored)(
++            [*ignored, r"\.[kv]_(scale|zero_point)$"]
++        )
++    return config
++
++
++def _ct_prepare_packed_embeddings(model, buffers):
++    """A packed embedding (Gemma 4 E2B / E4B `embed_tokens_per_layer`) has no `weight` until it is decompressed, but
++    transformers' weight init reads it when it fills the buffers of the module, here `embed_scale`: hand it an empty
++    one marked as loaded. compressed-tensors also turns the buffers into parameters that no checkpoint holds."""
++    import torch
++
++    packed = []
++    for module, names in buffers.items():
++        if "weight" in module._parameters or "weight_packed" not in module._parameters:
++            continue
++        for name in names:
++            value = module._parameters.pop(name, None)
++            if value is not None:
++                module.register_buffer(name, value.data, persistent = False)
++        placeholder = torch.empty(0)
++        placeholder._is_hf_initialized = True
++        module.__dict__["weight"] = placeholder
++        packed.append(module)
++    return packed
++
++
++def fix_compressed_tensors_model_setup():
++    """Load compressed-tensors checkpoints (FP8, NVFP4) that quantize the KV cache or wrap their Linears."""
++    if importlib.util.find_spec("compressed_tensors") is None:
++        return
++    try:
++        from transformers.quantizers.quantizer_compressed_tensors import (
++            CompressedTensorsHfQuantizer,
++        )
++    except Exception:
++        return
++    method = CompressedTensorsHfQuantizer.__dict__.get("_process_model_before_weight_loading")
++    if method is None or getattr(method, "_unsloth_model_setup", False):
++        return
++
++    @functools.wraps(method)
++    def _process_model_before_weight_loading(self, model, *args, **kwargs):
++        import compressed_tensors.quantization as ct_quantization
++        import torch
++
++        apply = ct_quantization.apply_quantization_config
++
++        def apply_quantization_config(target, config, *a, **k):
++            return apply(target, _ct_config_for_unsloth(target, config), *a, **k)
++
++        buffers = {
++            module: list(module._non_persistent_buffers_set)
++            for module in model.modules()
++            if isinstance(module, torch.nn.Embedding)
++        }
++        # Transformers imports the function inside this method, so it is replaced only for this load.
++        ct_quantization.apply_quantization_config = apply_quantization_config
++        try:
++            result = method(self, model, *args, **kwargs)
++        finally:
++            ct_quantization.apply_quantization_config = apply
++        self._unsloth_packed_embeddings = _ct_prepare_packed_embeddings(model, buffers)
++        return result
++
++    after = CompressedTensorsHfQuantizer._process_model_after_weight_loading
++
++    @functools.wraps(after)
++    def _process_model_after_weight_loading(self, model, *args, **kwargs):
++        for module in self.__dict__.pop("_unsloth_packed_embeddings", ()):
++            module.__dict__.pop("weight", None)
++        return after(self, model, *args, **kwargs)
++
++    CompressedTensorsHfQuantizer._process_model_after_weight_loading = (
++        _process_model_after_weight_loading
++    )
++    _process_model_before_weight_loading._unsloth_model_setup = True
++    CompressedTensorsHfQuantizer._process_model_before_weight_loading = (
++        _process_model_before_weight_loading
++    )
++
++
+ def fix_transformers_longcat_lsa_config():
+     """Answer AutoConfig's "Unrecognized model" on a LongcatCausalLM config (no model_type,
+     auto_map or modeling code) with ``models/longcat_lsa.py``; all other loads are untouched."""
+diff --git a/unsloth/models/loader_utils.py b/unsloth/models/loader_utils.py
+index 10f1468de04dbbd54920dfc16590e643d6792b94..adcc4481b6baced2666c5a3fec6cb9ab8d97f128 100644
+--- a/unsloth/models/loader_utils.py
++++ b/unsloth/models/loader_utils.py
+@@ -3924,7 +3924,8 @@ def _route_compressed_tensors_fp8_to_unsloth(
+         scheme = getattr(module, "quantization_scheme", None)
+         if scheme is None or getattr(scheme, "weights", None) is None:
+             continue
+-        if module is lm_head:
++        # A packed embedding table (Gemma 4 E2B / E4B) must not cost the attention layers their FP8 kernels.
++        if module is lm_head or isinstance(module, torch.nn.Embedding):
+             decompress.append(module)
+             continue
+         block = None
+diff --git a/unsloth/models/packed_expert_loader.py b/unsloth/models/packed_expert_loader.py
+index cbfcc9510e3a199b001f2c8e6550b07abe75ca7d..0cdd6e8187e8b7e01a283c0c5281c16ef704d003 100644
+--- a/unsloth/models/packed_expert_loader.py
++++ b/unsloth/models/packed_expert_loader.py
+@@ -4,7 +4,9 @@
+ 
+ transformers 5 dequantizes them while fusing: NVFP4 comes out multiplied by its global scale (5.18 to 5.23) and
+ MXFP8 fails. So fused stacks become packed placeholders, their converters are dropped, and after loading they are
+-filled with exact checkpoint bytes. ``UNSLOTH_PACKED_EXPERTS=0`` installs them dequantized to 16 bit instead.
++filled with exact checkpoint bytes. A model may mix NVFP4 and row-scaled FP8 layers (Qwen3.6-35B-A3B-NVFP4 keeps its
++last 8 in FP8), which one transformers converter cannot load. ``UNSLOTH_PACKED_EXPERTS=0`` installs them dequantized
++to 16 bit instead.
+ """
+ 
+ import inspect
+@@ -41,6 +43,11 @@ _ST_DTYPES = {
+ }
+ 
+ 
++_FP8_ROW_SCALE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
++# What one model may hold; fp8_row alone is loaded by transformers' own converter.
++_MODEL_FORMATS = ({"nvfp4"}, {"nvfp4_modelopt"}, {"mxfp8"}, {"nvfp4", "fp8_row"})
++
++
+ def packed_experts_enabled() -> bool:
+     """Packed by default; 0 or full finetuning installs them dequantized to 16 bit."""
+     if os.environ.get("UNSLOTH_ENABLE_FULL_FINETUNING", "0") == "1":
+@@ -61,6 +68,15 @@ def _zoo():
+     return packed_experts
+ 
+ 
++def _runs_row_scaled_fp8() -> bool:
++    """An unsloth_zoo whose FP8 grouped GEMM takes one scale per row; else those layers go in dequantized."""
++    try:
++        from unsloth_zoo.temporary_patches.moe_fp8_grouped import FP8_ROW_SCALES
++    except Exception:
++        return False
++    return bool(FP8_ROW_SCALES)
++
++
+ def _scan(checkpoint_files) -> dict:
+     """{ckpt prefix: {(idx, proj, suffix): (file, shape, dtype)}} for per-expert keys, from shard headers."""
+     from safetensors import safe_open
+@@ -87,7 +103,8 @@ def _scan(checkpoint_files) -> dict:
+ 
+ 
+ def _format_of(entries) -> Optional[str]:
+-    """nvfp4 (compressed-tensors), nvfp4_modelopt or mxfp8 when every expert projection is packed alike, else None."""
++    """nvfp4 (compressed-tensors), nvfp4_modelopt, mxfp8 or fp8_row (one scale per row) when every expert projection of
++    the layer is packed alike, else None."""
+     by_proj: dict = {}
+     for (idx, proj, suffix), (_, shape, dtype, _) in entries.items():
+         by_proj.setdefault((idx, proj), {})[suffix] = (shape, dtype)
+@@ -117,6 +134,12 @@ def _format_of(entries) -> Optional[str]:
+                 if len(shape) == 2 and tuple(sshape) == (shape[0], shape[1] // 32)
+                 else "other"
+             )
++        elif (
++            parts.get("weight", (None, None))[1] == torch.float8_e4m3fn
++            and parts.get("weight_scale", (None, None))[1] in _FP8_ROW_SCALE_DTYPES
++        ):
++            rows, scales = parts["weight"][0], parts["weight_scale"][0]
++            kinds.add("fp8_row" if len(rows) == 2 and tuple(scales) == (rows[0], 1) else "other")
+         else:
+             kinds.add("other")
+     return kinds.pop() if len(kinds) == 1 and "other" not in kinds else None
+@@ -169,6 +192,8 @@ def _orientation(module):
+ def _placeholder_shapes(fmt, E, N, K, parts):
+     if fmt == "mxfp8":
+         return {"codes": ((E, N, K), torch.uint8), "scales": ((E, N, K // 32), torch.uint8)}
++    if fmt == "fp8_row":
++        return {"codes": ((E, N, K), torch.uint8), "scales": ((E, N, 1), torch.float32)}
+     return {
+         "codes": ((E, N, K // 2), torch.uint8),
+         "scales": ((E, N, K // 16), torch.uint8),
+@@ -177,7 +202,7 @@ def _placeholder_shapes(fmt, E, N, K, parts):
+ 
+ 
+ def _plan(model, checkpoint_files):
+-    """All-or-nothing: every fused experts module maps to a complete packed per-expert set of one format."""
++    """All-or-nothing: every fused experts module maps to a complete packed per-expert set of a known format."""
+     if _zoo() is None or not hasattr(_zoo(), "Nvfp4ExpertParam"):
+         return None
+     experts = _fused_experts(model)
+@@ -220,7 +245,7 @@ def _plan(model, checkpoint_files):
+         )
+     if (
+         len({item["prefix"] for item in plan}) != len(plan)
+-        or len({item["fmt"] for item in plan}) != 1
++        or {item["fmt"] for item in plan} not in _MODEL_FORMATS
+     ):
+         return None
+     return plan
+@@ -362,7 +387,7 @@ class _Shards:
+ def _fill(item, shards):
+     pe = _zoo()
+     module, entries, fmt = item["module"], item["entries"], item["fmt"]
+-    keep = packed_experts_enabled()
++    keep = packed_experts_enabled() and (fmt != "fp8_row" or _runs_row_scaled_fp8())
+     transposed = bool(item.get("transposed"))
+     cut = item.get("cut")
+     lo = cut[0] if cut is not None else 0
+@@ -383,7 +408,8 @@ def _fill(item, shards):
+             )
+         # Fresh buffers in the storage dtypes: a load-time cast of the placeholders must not round the scales.
+         codes = torch.empty(tuple(holders["codes"].shape), dtype = torch.uint8, device = device)
+-        scales = torch.empty(tuple(holders["scales"].shape), dtype = torch.uint8, device = device)
++        scale_dtype = torch.float32 if fmt == "fp8_row" else torch.uint8
++        scales = torch.empty(tuple(holders["scales"].shape), dtype = scale_dtype, device = device)
+         glob = (
+             torch.empty(tuple(holders["global"].shape), dtype = torch.float32, device = device)
+             if "global" in holders
+@@ -414,8 +440,9 @@ def _fill(item, shards):
+                     codes[i, rs],
+                     f"{e}.{proj} codes",
+                 )
++                scale = shards.get(entries, e, proj, "weight_scale")
+                 _exact(
+-                    shards.get(entries, e, proj, "weight_scale").view(torch.uint8),
++                    scale if fmt == "fp8_row" else scale.view(torch.uint8),
+                     scales[i, rs],
+                     f"{e}.{proj} scales",
+                 )
+@@ -434,6 +461,14 @@ def _fill(item, shards):
+                 packed_dtype = dtype,
+                 packed_transposed = transposed,
+             )
++        elif fmt == "fp8_row":
++            param = pe.Fp8BlockExpertParam(
++                codes,
++                packed_scales = scales,
++                packed_block = (1, codes.shape[2]),
++                packed_dtype = dtype,
++                packed_transposed = transposed,
++            )
+         else:
+             param = pe.Nvfp4ExpertParam(
+                 codes,
+@@ -524,8 +559,13 @@ def finalize_packed_experts(model) -> int:
+     _drop_idle_decompress_hook(model)
+     # The merge converters were dropped above: a 16-bit export needs them back.
+     model._unsloth_per_expert_checkpoint = True
+-    fmt = plan[0]["fmt"]
+-    kind = {"nvfp4": "NVFP4", "nvfp4_modelopt": "ModelOpt NVFP4", "mxfp8": "MXFP8"}[fmt]
++    names = {
++        "nvfp4": "NVFP4",
++        "nvfp4_modelopt": "ModelOpt NVFP4",
++        "mxfp8": "MXFP8",
++        "fp8_row": "FP8",
++    }
++    kind = " and ".join(names[fmt] for fmt in dict.fromkeys(item["fmt"] for item in plan))
+     if packed_experts_enabled():
+         print(
+             f"Unsloth: kept {2 * len(plan)} {kind} routed-expert stacks packed ({PACKED_EXPERTS_ENV}=0 dequantizes "
