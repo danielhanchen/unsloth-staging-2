@@ -13,9 +13,14 @@ jobs:
           set +e
           rm -rf "$HOME/.cargo" "$HOME/.rustup"; for t in cargo rustc rustup; do p=$(command -v $t); [ -n "$p" ] && rm -f "$p"; done
           echo "cargo: $(command -v cargo || echo none), rustc: $(command -v rustc || echo none)"
-          for who in main fix; do
-            uv venv -q --clear --python 3.13 v-$who
-            C=""; [ $who = fix ] && C="caio<1"
-            uv pip install --python v-$who "fastmcp>=4.1.5,<5" $C > $who.log 2>&1; echo "RESULT $who rc=$?"; tail -25 $who.log; uv pip list --python v-$who 2>/dev/null | grep -E "^caio|^aiofile"
-          done
+          PY=cpython-3.13-windows-aarch64-none; [ "$RUNNER_OS" = macOS ] && PY=cpython-3.13-macos-x86_64-none
+          try() {
+            uv venv -q --clear --python "$PY" v; v/Scripts/python -c "import sysconfig;print(sysconfig.get_platform())" 2>/dev/null || v/bin/python -c "import sysconfig;print(sysconfig.get_platform())"
+            uv pip install --no-cache --python v "fastmcp>=4.1.5,<5" $2 > log.txt 2>&1; echo "RESULT $1 rc=$?"; grep -iE "building|built|caio|rust|link|error|failed|hint" log.txt | head -40
+          }
+          try "main, no Rust" ""
+          if [ "$RUNNER_OS" = Windows ]; then for d in "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio"; do [ -d "$d" ] && mv "$d" "$d.hidden" && echo "hid $d"; done; else sudo mv /Library/Developer/CommandLineTools /Library/Developer/clt.hidden; sudo mv /Applications /Applications.hidden; echo "hid Xcode and its tools"; fi
+          rm -rf "$HOME/.cargo" "$HOME/.rustup" "$LOCALAPPDATA/puccinialin" "$HOME/Library/Caches/puccinialin"
+          try "main, no Rust, no compiler" ""
+          try "fix, no Rust, no compiler" "caio<1"
           true
