@@ -18,7 +18,7 @@ jobs:
         shell: bash
         run: |
           W="$RUNNER_TEMP/rr"; [ "$RUNNER_OS" = Windows ] && W="C:/rr"
-          python -u job.py --base 0b1b713dad9c106bb1c65a686e36e5d320080539 --head dc502d4daac5202a17f10c74a2435f9bc841b4ea --work "$W" --out out --phases main,update
+          python -u job.py --base 0b1b713dad9c106bb1c65a686e36e5d320080539 --head 27cd1937f68f08700c72fa8d20820526da2f5835 --work "$W" --out out --phases main,update
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: "real-run-${{ matrix.os }}", path: out, retention-days: 3}
