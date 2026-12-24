@@ -1,21 +1,14 @@
-name: start as an ordinary user
-on: {push: {branches: [safe-now-dialog]}}
+name: SmartScreen and the age of a release
+on: {push: {branches: [safe-now-ages]}}
 permissions: {contents: read}
 jobs:
-  look:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-11-arm]
-        tag: [v0.1.942-beta, v0.1.941-beta, v0.1.940-beta]
-    name: ${{ matrix.os }} ${{ matrix.tag }}
+  ages:
+    strategy: {fail-fast: false, matrix: {os: [windows-2025, windows-11-arm]}}
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
         env: {GH_TOKEN: '${{ github.token }}'}
-        run: ./user.ps1 -Tag ${{ matrix.tag }} -Name Unsloth-Desktop-Windows.exe
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: {name: 'user-${{ matrix.os }}-${{ matrix.tag }}', path: report/, retention-days: 1}
+        run: ./ages.ps1
