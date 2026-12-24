@@ -9,9 +9,8 @@ jobs:
       - name: VirusTotal
         env: {VT_API_KEY: "${{ secrets.VIRUS_TOTAL_API_TOKEN }}"}
         run: |
-          mkdir d; pip download -q --no-deps -d d unsloth-zoo; pip download -q --no-deps --no-binary :all: --no-build-isolation -d d unsloth-zoo || true
-          curl -sSL -o d/zoo-main.zip https://github.com/unslothai/unsloth-zoo/archive/refs/heads/main.zip; ls -la d
-          python vt_scan_files.py wheel=$(ls d/*.whl) main=d/zoo-main.zip --wait 1200
+          mkdir d; curl -sSL -o d/head.ps1 https://raw.githubusercontent.com/unslothai/unsloth/bc9ebfec185d240839569e1bde98a1138dd89de4/install.ps1; curl -sSL -o d/base.ps1 https://raw.githubusercontent.com/unslothai/unsloth/main/install.ps1; ls -la d
+          python vt_scan_files.py head=d/head.ps1 base=d/base.ps1 --wait 1200
   defender:
     runs-on: windows-latest
     steps:
@@ -20,9 +19,6 @@ jobs:
           Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue
           & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -SignatureUpdate | Select-Object -Last 2
           New-Item -ItemType Directory C:\z | Out-Null; cd C:\z
-          pip download -q --no-deps -d wheel unsloth-zoo
-          Expand-Archive -Path (Get-ChildItem wheel\*.whl | ForEach-Object { Copy-Item $_ "$($_.BaseName).zip" -PassThru }) -DestinationPath C:\z\wheel_x
-          git clone -q --depth 1 https://github.com/unslothai/unsloth-zoo main
-          Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusSignatureVersion, RealTimeProtectionEnabled | Format-List
-          foreach ($d in 'wheel','wheel_x','main') { & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File "C:\z\$d" -DisableRemediation; "SCAN $d rc=$LASTEXITCODE files=$((Get-ChildItem C:\z\$d -Recurse -File).Count)" }
+          Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/unslothai/unsloth/bc9ebfec185d240839569e1bde98a1138dd89de4/install.ps1 -OutFile head.ps1
+          & "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -Scan -ScanType 3 -File C:\z\head.ps1 -DisableRemediation; "SCAN head rc=$LASTEXITCODE"
           exit 0
