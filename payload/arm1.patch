@@ -1,0 +1,718 @@
+diff --git a/tests/test_cpu_bf16_embedding_tables.py b/tests/test_cpu_bf16_embedding_tables.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fed4e392f6461e6a4ef64903570ed86c66deaea
+--- /dev/null
++++ b/tests/test_cpu_bf16_embedding_tables.py
+@@ -0,0 +1,215 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++"""fp32 CPU training of a bf16 checkpoint keeps large frozen embedding tables in bf16, with an fp32 model's output."""
++
++import copy
++import math
++
++import pytest
++import torch
++
++pytest.importorskip("transformers")
++
++from unsloth_zoo.cpu import loader, ops  # noqa: E402
++
++
++class ScaledEmbedding(torch.nn.Embedding):
++    """Gemma's: the scale takes the weight's dtype, so in bf16 it would round."""
++
++    def __init__(self, rows, width, scale):
++        super().__init__(rows, width, padding_idx = rows - 1)
++        self.register_buffer("scale", torch.tensor(scale), persistent = False)
++
++    def forward(self, input_ids):
++        return super().forward(input_ids) * self.scale.to(self.weight.dtype)
++
++
++class Model(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.table = ScaledEmbedding(50, 12, math.sqrt(7))
++        self.embed = torch.nn.Embedding(50, 8)
++        self.lm_head = torch.nn.Linear(8, 50, bias = False)
++        self.lm_head.weight = self.embed.weight
++
++    def get_output_embeddings(self):
++        return self.lm_head
++
++    def get_input_embeddings(self):
++        return self.embed
++
++
++@pytest.fixture
++def model(monkeypatch):
++    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 100)
++    torch.manual_seed(0)
++    return Model().bfloat16()
++
++
++def test_output_is_the_fp32_model_s(model):
++    want = copy.deepcopy(model).float()
++    assert ops.keep_tables_in_bf16(model) == {id(model.table.weight)}
++    ids = torch.tensor([[3, 49, 3], [7, 0, 49]])
++    out = model.table(ids)
++    assert out.dtype == torch.float32 and torch.equal(out, want.table(ids))
++    assert model.table.weight.dtype == torch.bfloat16 and model.table.padding_idx == 49
++    assert isinstance(model.table, ScaledEmbedding) and type(model.table).__name__ == "ScaledEmbedding"
++    assert torch.equal(copy.deepcopy(model).table(ids), out)
++    # A trainable copy (modules_to_save) and a widened table run their own forward.
++    model.table.float()
++    assert torch.equal(model.table(ids), want.table(ids))
++
++
++def test_the_head_s_table_small_tables_and_max_norm_are_left_alone(model, monkeypatch):
++    model.table.max_norm = 1.0
++    assert ops.keep_tables_in_bf16(model) == set()
++    model.table.max_norm = None
++    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 601)
++    assert ops.keep_tables_in_bf16(model) == set() and type(model.table) is ScaledEmbedding
++
++
++def test_token_embeddings_stay_out_and_the_switch(model, monkeypatch):
++    monkeypatch.setattr(model, "get_input_embeddings", lambda: model.table)
++    assert ops.keep_tables_in_bf16(model) == set()
++    monkeypatch.undo()
++    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 100)
++    monkeypatch.setenv("UNSLOTH_CPU_BF16_TABLES", "0")
++    assert ops.keep_tables_in_bf16(model) == set() and type(model.table) is ScaledEmbedding
++
++
++def test_a_trained_copy_is_fp32(model):
++    ops.keep_tables_in_bf16(model)
++    model.copy = copy.deepcopy(model.table)
++    model.copy.weight.requires_grad_(True)
++    assert ops.widen_trainable_tables(model) == 1
++    assert model.copy.weight.dtype == torch.float32 and model.table.weight.dtype == torch.bfloat16
++    model.copy(torch.tensor([1, 2])).sum().backward()
++    assert model.copy.weight.grad.dtype == torch.float32
++
++
++def test_every_fp32_load_path_keeps_the_table(model, monkeypatch):
++    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
++    other = copy.deepcopy(model)
++    loader._compute_4bit_model_in(model, torch.float32)
++    ops.store_frozen_linears_in_bf16(other)
++    for m in (model, other):
++        assert m.table.weight.dtype == torch.bfloat16
++        assert m.embed.weight.dtype == m.lm_head.weight.dtype == torch.float32 and m.embed.weight is m.lm_head.weight
++
++
++def test_buffers_rounded_by_a_bf16_load_are_refined():
++    class Positions(torch.nn.Module):
++        def __init__(self, value):
++            super().__init__()
++            self.register_buffer("freqs", value, persistent = False)
++
++    class Net(Model):
++        def __init__(self):
++            super().__init__()
++            self.positions = Positions(torch.tensor([1.0, 0.1]).bfloat16())
++            self.other = Positions(torch.tensor([5.0]).bfloat16())  # not what _init_weights computes
++            self.table.scale = torch.tensor(12 ** 0.5).bfloat16()
++
++        def _init_weights(self, module):
++            if isinstance(module, Positions):
++                module.freqs.copy_(torch.tensor([1.0, 0.1])[:module.freqs.numel()])
++
++    net = Net()
++    assert loader._refine_rounded_buffers(net) == 2
++    assert torch.equal(net.positions.freqs, torch.tensor([1.0, 0.1]))
++    assert torch.equal(net.table.scale, torch.tensor(12 ** 0.5))
++    assert net.other.freqs.dtype == torch.bfloat16 and float(net.other.freqs) == 5.0
++
++
++@pytest.mark.parametrize("sharded", [False, True])
++def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
++    """What Windows does (transformers reads the file into private memory there)."""
++    import json
++    from safetensors.torch import save_file
++    ops.keep_tables_in_bf16(model)
++    state = {f"model.{k}": v.detach().clone() for k, v in model.state_dict().items() if k != "lm_head.weight"}
++    if sharded:
++        save_file({k: v for k, v in state.items() if "table" in k}, tmp_path / "model-00002-of-00002.safetensors")
++        save_file({k: v for k, v in state.items() if "table" not in k}, tmp_path / "model-00001-of-00002.safetensors")
++        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
++            k: f"model-0000{1 + ('table' in k)}-of-00002.safetensors" for k in state}}))
++    else:
++        save_file(state, tmp_path / "model.safetensors")
++
++    def resolve(name):
++        return str(tmp_path / name) if (tmp_path / name).exists() else None
++    ids = torch.tensor([[3, 49, 3], [7, 0, 48]])
++    want, before = model.table(ids), model.table.weight.data_ptr()
++    parameter = model.table.weight
++    assert ops.map_tables_from_cache(model, resolve) == 1
++    assert model.table.weight is parameter and parameter.data_ptr() != before
++    assert torch.equal(model.table(ids), want) and torch.equal(parameter, state["model.table.weight"])
++    # Another table in the file (a fine-tune loaded over it, a local edit) is left alone.
++    model.table.weight = torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
++    assert ops.map_tables_from_cache(model, resolve) == 0 and ops.map_tables_from_cache(model, lambda name: None) == 0
++    del model.table, parameter  # nothing keeps the file mapped (Windows could not delete it)
++
++
++def test_only_hub_models_are_mapped(monkeypatch, tmp_path):
++    import huggingface_hub
++    asked = []
++    monkeypatch.setattr(loader, "map_tables_from_cache", lambda model, resolve: asked.append(resolve("x")) or 1)
++    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda repo, name, **kwargs: (repo, name))
++    assert loader._map_cached_tables(None, str(tmp_path), None) == 0 and asked == []
++    assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [None]
++
++
++def _kept_table(rows = 64, width = 8):
++    from unsloth_zoo.cpu import ops
++    table = torch.nn.Embedding(rows, width).requires_grad_(False)
++    torch.nn.init.normal_(table.weight, generator = torch.Generator().manual_seed(0))
++    model = torch.nn.Module()
++    model.table = table.to(torch.bfloat16)
++    model.table._unsloth_bf16_table = True
++    model.other = torch.nn.Embedding(rows, width, dtype = torch.bfloat16).requires_grad_(False)
++    return ops, model
++
++
++def test_table_moves_to_a_temporary_file(tmp_path, monkeypatch):
++    """What a local folder leaves in RAM: same values, no file left behind, and the folder itself is not mapped."""
++    import tempfile
++    ops, model = _kept_table()
++    want, pointers = model.table.weight.clone(), (model.table.weight.data_ptr(), model.other.weight.data_ptr())
++    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
++    assert ops.map_tables_from_temporary_file(model) == 1
++    assert model.table.weight.data_ptr() != pointers[0] and model.other.weight.data_ptr() == pointers[1]
++    assert torch.equal(model.table.weight, want) and not model.table.weight.requires_grad
++    ids = torch.tensor([[0, 63, 5]])
++    assert torch.equal(model.table(ids), want[ids])
++    assert ops.map_tables_from_temporary_file(model) == 0  # once
++    del model
++    import gc
++    gc.collect()
++    assert not list(tmp_path.iterdir())
++
++
++@pytest.mark.parametrize("why", ["trained", "full disk"])
++def test_table_stays_in_ram(tmp_path, monkeypatch, why):
++    import collections
++    import shutil
++    ops, model = _kept_table()
++    if why == "trained":
++        model.table.weight.requires_grad_(True)
++    else:
++        usage = collections.namedtuple("usage", "total used free")
++        monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(1, 1, 2 * 2 * 64 * 8 - 1))
++    pointer = model.table.weight.data_ptr()
++    assert ops.map_tables_from_temporary_file(model) == 0 and model.table.weight.data_ptr() == pointer
+diff --git a/tests/test_cpu_checkpoint_pages_windows.py b/tests/test_cpu_checkpoint_pages_windows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0f498cb63908d7a1ebef401815421a09d255eaf
+--- /dev/null
++++ b/tests/test_cpu_checkpoint_pages_windows.py
+@@ -0,0 +1,67 @@
++# Unsloth Zoo - Utilities for Unsloth
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU Affero General Public License as published
++# by the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU Affero General Public License for more details.
++#
++# You should have received a copy of the GNU Affero General Public License
++# along with this program.  If not, see <https://www.gnu.org/licenses/>.
++"""Windows: the pages of a checkpoint file that is still mapped leave the process after a CPU load, so the RAM checks that
++follow (gradient checkpointing, unpacked weights) count them as free."""
++
++import sys
++
++import pytest
++import torch
++
++pytestmark = pytest.mark.skipif(sys.platform != "win32", reason = "working sets are a Windows thing")
++
++
++def test_mapped_checkpoint_leaves_the_working_set(tmp_path):
++    psutil = pytest.importorskip("psutil")
++    from safetensors import safe_open
++    from safetensors.torch import save_file
++    from unsloth_zoo.cpu.runtime import release_checkpoint_pages
++    path, size = str(tmp_path / "model.safetensors"), 256 << 20
++    want = torch.arange(size // 4, dtype = torch.int32)
++    save_file({"table": want.view(1024, -1), "small": torch.ones(8)}, path)
++    model = torch.nn.Module()
++    with safe_open(path, framework = "pt") as handle:
++        model.table = torch.nn.Parameter(handle.get_tensor("table"), requires_grad = False)
++        model.small = torch.nn.Parameter(handle.get_tensor("small"), requires_grad = False)
++    model.own = torch.nn.Parameter(torch.full((1 << 20,), 3.0), requires_grad = False)  # not a mapping
++    assert torch.equal(model.table.flatten(), want)  # every page was read
++    process = psutil.Process()
++    before = process.memory_info().rss
++    released = release_checkpoint_pages(model)
++    after = process.memory_info().rss
++    assert released >= size and before - after > 0.9 * size, (released, before, after)
++    assert torch.equal(model.table.flatten(), want) and bool((model.own == 3).all())
++    with torch.no_grad():  # pages written since the load keep their values
++        model.table[5] = 7
++    release_checkpoint_pages(model)
++    assert bool((model.table[5] == 7).all()) and torch.equal(model.table[6], want.view(1024, -1)[6])
++
++
++def test_the_checkpointing_decision_counts_the_mapped_file_as_free(tmp_path, monkeypatch):
++    """The automatic gradient checkpointing choice releases the mapping right before it reads the free RAM."""
++    import transformers
++    from unsloth_zoo.cpu import runtime, trainer
++    order = []
++    monkeypatch.setattr(runtime, "release_checkpoint_pages", lambda model: order.append("release"))
++    monkeypatch.setattr(trainer, "available_ram", lambda: order.append("read"))
++    config = transformers.LlamaConfig(vocab_size = 64, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
++                                      num_attention_heads = 2, num_key_value_heads = 2, max_position_embeddings = 64)
++    model = transformers.LlamaForCausalLM(config)
++    args = transformers.TrainingArguments(output_dir = str(tmp_path), use_cpu = True, per_device_train_batch_size = 1,
++                                          gradient_checkpointing = True)
++    model.max_seq_length, model._unsloth_cpu_gradient_checkpointing = 32, "unsloth"
++    trainer._auto_cpu_gradient_checkpointing(model, args)
++    assert order == ["release", "read"]
+diff --git a/unsloth_zoo/cpu/loader.py b/unsloth_zoo/cpu/loader.py
+index 733182afa2e1fecedf9e0d05997bb8b09bfbcd5d..0dffe09dd2997e8c8185385462eebacee8973480 100644
+--- a/unsloth_zoo/cpu/loader.py
++++ b/unsloth_zoo/cpu/loader.py
+@@ -54,7 +54,7 @@ from unsloth_zoo.quantization_skip_names import (
+ from .ops import (
+     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
+     patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
+-    store_frozen_linears_in_bf16,
++    bf16_tables_wanted, keep_tables_in_bf16, map_tables_from_cache, store_frozen_linears_in_bf16, widen_trainable_tables,
+ )
+ 
+ _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+@@ -1328,6 +1328,72 @@ def _emulated_dtype(dtype):
+     return dtype == torch.bfloat16 or (dtype == torch.float16 and not cpu_fp16_supported())
+ 
+ 
++def _has_per_layer_table(model_name, config = None, **kwargs):
++    """Gemma 3n / 4 E2B and E4B: an embedding table with a vector per token and layer, larger than all other weights."""
++    try:
++        if config is None:
++            from transformers import AutoConfig
++            config = AutoConfig.from_pretrained(model_name, **kwargs)
++        text = getattr(config, "get_text_config", lambda: config)()
++        return bool(getattr(text, "vocab_size_per_layer_input", None) and getattr(text, "hidden_size_per_layer_input", None))
++    except Exception:
++        return False
++
++
++def _map_cached_tables(model, model_name, revision, cache_dir = None, **_):
++    """map_tables_from_cache for a Hub model, a copy in a temporary file for what that leaves in RAM (a local folder:
++    Windows cannot replace or delete a mapped file, and a merged model may be saved over it)."""
++    from huggingface_hub import try_to_load_from_cache
++    from .ops import map_tables_from_temporary_file
++
++    def resolve(filename):
++        path = try_to_load_from_cache(model_name, filename, cache_dir = cache_dir, revision = revision)
++        return path if isinstance(path, str) else None
++    mapped = 0
++    if not os.path.isdir(model_name):
++        try:
++            mapped = map_tables_from_cache(model, resolve)
++        except Exception:
++            pass
++    try:
++        return mapped + map_tables_from_temporary_file(model)
++    except Exception:
++        return mapped
++
++
++def _refine_rounded_buffers(model):
++    """fp32 values of the buffers a model computes at init and a bf16 load rounded (Gemma's embedding scale, position
++    tables), so that widening the model gives what an fp32 load gives. A value that does not round to the loaded one
++    is left alone."""
++    saved = set(model.state_dict().keys())
++    refined = 0
++    for prefix, module in model.named_modules():
++        loaded = {name: value for name, value in module._buffers.items()
++                  if value is not None and value.dtype == torch.bfloat16 and f"{prefix}.{name}" not in saved}
++        if not loaded:
++            continue
++        wide = {}
++        if isinstance(module, torch.nn.Embedding):
++            scale = getattr(module, "scalar_embed_scale", None) or module.embedding_dim ** 0.5
++            wide = {name: torch.tensor(scale) for name, value in loaded.items() if value.dim() == 0}
++        elif not module._parameters and hasattr(model, "_init_weights"):
++            try:
++                for name, value in loaded.items():
++                    module._buffers[name] = value.float()
++                with torch.no_grad():
++                    model._init_weights(module)
++                wide = {name: module._buffers[name] for name in loaded}
++            except Exception:
++                wide = {}
++            module._buffers.update(loaded)
++        for name, value in wide.items():
++            if value.dtype == torch.float32 and value.shape == loaded[name].shape \
++                    and torch.equal(value.bfloat16(), loaded[name]):
++                module._buffers[name] = value
++                refined += 1
++    return refined
++
++
+ def _compute_4bit_model_in(model, dtype):
+     """Run a bitsandbytes 4-bit model in `dtype` where the CPU emulates its own: a -bnb-4bit checkpoint brings a bfloat16
+     compute dtype, and transformers 5 keeps its unquantized weights in the stored dtype whatever dtype was asked for."""
+@@ -1343,7 +1409,10 @@ def _compute_4bit_model_in(model, dtype):
+             if _emulated_dtype(getattr(owner, name, None)):
+                 setattr(owner, name, dtype)
+                 count += 1
++    tables = keep_tables_in_bf16(model) if dtype == torch.float32 else ()
+     for tensor in itertools.chain(model.parameters(), model.buffers()):
++        if id(tensor) in tables:
++            continue
+         # Not the packed weights: bnb_4bit_quant_storage = bfloat16 keeps their bytes in a 16-bit float tensor.
+         if tensor.dtype != dtype and _emulated_dtype(tensor.dtype) and type(tensor).__name__ != "Params4bit":
+             tensor.data = tensor.data.to(dtype)  # same Parameter object, so a tied lm_head stays tied
+@@ -1718,8 +1787,19 @@ class FastCPUModel:
+             with warnings.catch_warnings():
+                 warnings.simplefilter("ignore", FutureWarning)
+                 setattr(kwargs["config"], "rope_scaling", kwargs.pop("rope_scaling"))
++        # A float32 load widens Gemma 4 E2B's 4.7 GB per-layer table to 9.4 GB and holds both copies at its peak: 21 GB for
++        # a 4-bit model. In bf16 the 4-bit codes are the same, and _compute_4bit_model_in widens what computes in fp32.
++        upcast_4bit = (
++            use_4bit and dtype == torch.float32 and not cpu_bf16_supported() and not auto_dtype and not full_finetuning
++            and bf16_tables_wanted()
++            and _checkpoint_dtype(model_name, token = token, revision = revision,
++                                  trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
++            and _has_per_layer_table(model_name, config = kwargs.get("config"), token = token, revision = revision,
++                                     trust_remote_code = trust_remote_code, **probe_kwargs)
++        )
+         load_kwargs = dict(
+-            **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 or frozen_fp32 else dtype)},
++            **{_DTYPE_KWARG: "auto" if auto_dtype
++               else (torch.bfloat16 if frozen_bf16 or frozen_fp32 or upcast_4bit else dtype)},
+             device_map = "cpu",
+             token = token,
+             revision = revision,
+@@ -1750,6 +1830,8 @@ class FastCPUModel:
+                 gc.collect()
+                 kwargs.pop("quantization_config", None)
+                 use_4bit, skipped_4bit = False, "bnb_load_failed"
++                if upcast_4bit:
++                    load_kwargs[_DTYPE_KWARG] = dtype
+                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+         if packed_experts is not None and use_4bit:
+             packed_experts.finish(model, None if auto_dtype else dtype)
+@@ -1771,6 +1853,8 @@ class FastCPUModel:
+             elif use_4bit and _emulated_dtype(dtype):
+                 dtype = _resolve_dtype(None)
+         if use_4bit:
++            if upcast_4bit:
++                _refine_rounded_buffers(model)
+             _compute_4bit_model_in(model, dtype)
+         if full_finetuning:
+             _print_full_finetuning_precision(dtype, master_choice, master_fit)
+@@ -1830,8 +1914,9 @@ class FastCPUModel:
+             model.config.pad_token_id = tokenizer.pad_token_id
+ 
+         if frozen_fp32:
++            tables = keep_tables_in_bf16(model)
+             for tensor in itertools.chain(model.parameters(), model.buffers()):
+-                if tensor.dtype == torch.bfloat16:
++                if tensor.dtype == torch.bfloat16 and id(tensor) not in tables:
+                     tensor.data = tensor.data.float()
+         # Quantizing (or upcasting) read the whole checkpoint through its mmap; the pages no tensor uses stay in RSS.
+         from .runtime import _trim_if_idle, release_checkpoint_pages
+@@ -1842,6 +1927,8 @@ class FastCPUModel:
+             # Generation upcasts them back to fp32 unless UNSLOTH_CPU_FROZEN_BF16=1 forced the storage: the per-call
+             # upcast costs decode speed (about 3x per projection at one token), training pays nothing for it.
+             model._unsloth_cpu_frozen_bf16 = "forced" if frozen_env in ("1", "true", "yes", "on") else "training"
++        if sys.platform == "win32":
++            _map_cached_tables(model, model_name, revision, **hub_kwargs)
+         patch_causal_conv1d_fallback(model)
+         # Also for a checkpoint that ships its own 4-bit quantization_config.
+         _disable_bnb_cpu_weight_packing(model)
+@@ -2232,6 +2319,7 @@ class FastCPUModel:
+         if mlp:
+             _warn_frozen_expert_stacks(peft_model, requested_targets)
+         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
++        widen_trainable_tables(peft_model)
+         _apply_cpu_lora_dtype(peft_model, lora_dtype)
+         if max_seq_length is not None:
+             peft_model.max_seq_length = max_seq_length
+diff --git a/unsloth_zoo/cpu/ops.py b/unsloth_zoo/cpu/ops.py
+index e3bb5e9cb7a9cdf2a7a24f0948a6dff2ceeedcc1..faa019a85124455138d1ad9ac4a4ededfa6d0dbd 100644
+--- a/unsloth_zoo/cpu/ops.py
++++ b/unsloth_zoo/cpu/ops.py
+@@ -1607,6 +1607,162 @@ _BF16_STORED_PROJECTIONS = frozenset((
+ ))
+ 
+ 
++# Embedding tables of at least this many values (512 MB of extra RAM in fp32) keep their bf16 storage.
++_BF16_TABLE_MIN_NUMEL = 1 << 28
++
++
++@functools.cache
++def _bf16_table_class(base):
++    class Bf16StoredTable(base):
++        """An embedding whose frozen weight stays in bf16 while its output is fp32: base's forward runs in fp32 on the
++        rows a batch reads, so a scale inside it (Gemma's) rounds as in an fp32 model."""
++        _unsloth_bf16_table = True
++
++        def forward(self, input_ids, *args, **kwargs):
++            weight = self.weight
++            if weight.dtype != torch.bfloat16 or weight.requires_grad or not isinstance(input_ids, torch.Tensor):
++                return super().forward(input_ids, *args, **kwargs)
++            ids, index = torch.unique(input_ids, return_inverse = True)
++            padding_idx, self.padding_idx = self.padding_idx, None  # an index into the whole table
++            try:
++                return torch.func.functional_call(self, {"weight": weight[ids].float()}, (index, *args), kwargs)
++            finally:
++                self.padding_idx = padding_idx
++
++    Bf16StoredTable.__name__, Bf16StoredTable.__qualname__ = base.__name__, base.__qualname__
++    Bf16StoredTable.__module__ = base.__module__
++    return Bf16StoredTable
++
++
++def bf16_tables_wanted():
++    return os.environ.get("UNSLOTH_CPU_BF16_TABLES", "").strip().lower() not in ("0", "false", "no", "off")
++
++
++def map_tables_from_cache(model, resolve):
++    """Windows: transformers reads checkpoints into private memory there, so a kept table takes RAM (4.4 GB for Gemma 4
++    E2B) that nothing can take back. This maps it read-only from the cached checkpoint instead, as every other system
++    loads it: the rows a batch reads come from the file cache, and the rest counts as free. `resolve(filename)` gives the
++    path of a cached checkpoint file or None. Returns how many tables were mapped."""
++    import json
++    import mmap
++    import struct
++    import warnings
++    tables = {name: module for name, module in model.named_modules()
++              if getattr(module, "_unsloth_bf16_table", False) and module.weight.dtype == torch.bfloat16
++              and not module.weight.requires_grad}
++    if not tables:
++        return 0
++    index = resolve("model.safetensors.index.json")
++    if index is not None:
++        with open(index, encoding = "utf-8") as f:
++            files = {key: resolve(name) for key, name in json.load(f)["weight_map"].items()}
++    else:
++        files = None
++    headers, mapped = {}, 0
++
++    def header(path):
++        if path not in headers:
++            with open(path, "rb") as f:
++                size = struct.unpack("<Q", f.read(8))[0]
++                headers[path] = (8 + size, json.loads(f.read(size)))
++        return headers[path]
++    single = resolve("model.safetensors") if files is None else None
++    if files is None:
++        files = {} if single is None else {key: single for key in header(single)[1] if key != "__metadata__"}
++    for name, module in tables.items():
++        leaf = name.rsplit(".", 1)[-1] + ".weight"
++        keys = [key for key in files if key == leaf or key.endswith("." + leaf)]
++        if len(keys) != 1 or files[keys[0]] is None:
++            continue
++        path, weight = files[keys[0]], module.weight
++        start, entries = header(path)
++        entry = entries[keys[0]]
++        if entry["dtype"] != "BF16" or list(entry["shape"]) != list(weight.shape):
++            continue
++        begin = start + entry["data_offsets"][0]
++        base = begin // mmap.ALLOCATIONGRANULARITY * mmap.ALLOCATIONGRANULARITY
++        with open(path, "rb") as f:
++            view = mmap.mmap(f.fileno(), begin - base + 2 * weight.numel(), access = mmap.ACCESS_READ, offset = base)
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore", UserWarning)  # not writable: the table is frozen
++            table = torch.frombuffer(view, dtype = torch.bfloat16, count = weight.numel(), offset = begin - base)
++        table = table.view(weight.shape)
++        rows = torch.linspace(0, weight.shape[0] - 1, 64).long()
++        if torch.equal(table[rows].view(torch.int16), weight.detach()[rows].view(torch.int16)):
++            weight.data = table
++            module._unsloth_mapped_table = True
++            mapped += 1
++    return mapped
++
++
++def map_tables_from_temporary_file(model):
++    """Windows: a kept table still in private memory goes to a temporary file, mapped read-only, so its RAM counts as
++    free too. The file disappears with the table, also after a crash. Needs twice its size free on the disk. Returns
++    how many tables were moved."""
++    import mmap
++    import shutil
++    import tempfile
++    import warnings
++    moved = 0
++    for module in model.modules():
++        if not getattr(module, "_unsloth_bf16_table", False) or getattr(module, "_unsloth_mapped_table", False):
++            continue
++        weight = module.weight
++        if weight.dtype != torch.bfloat16 or weight.requires_grad or not weight.is_contiguous():
++            continue
++        size = 2 * weight.numel()
++        if shutil.disk_usage(tempfile.gettempdir()).free < 2 * size:
++            continue
++        with tempfile.TemporaryFile() as f:
++            values = weight.detach().view(torch.int16).reshape(-1)
++            for start in range(0, values.numel(), 1 << 26):
++                f.write(memoryview(values[start:start + (1 << 26)].numpy()))
++            f.flush()
++            os.fsync(f.fileno())  # unwritten pages would not count as free
++            view = mmap.mmap(f.fileno(), size, access = mmap.ACCESS_READ)
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore", UserWarning)  # not writable: the table is frozen
++            weight.data = torch.frombuffer(view, dtype = torch.bfloat16).view(weight.shape)
++        module._unsloth_mapped_table = True
++        moved += 1
++    return moved
++
++
++def widen_trainable_tables(model):
++    """A copy of a bf16 table that trains (modules_to_save = ["embed_tokens"]) is fp32, as without the bf16 storage."""
++    widened = 0
++    for module in model.modules():
++        weight = module._parameters.get("weight", None) if getattr(module, "_unsloth_bf16_table", False) else None
++        if weight is not None and weight.requires_grad and weight.dtype == torch.bfloat16:
++            weight.data = weight.data.float()
++            widened += 1
++    return widened
++
++
++def keep_tables_in_bf16(model):
++    """fp32 training of a bf16 checkpoint: large frozen embedding tables other than the token embeddings and LM head stay bf16.
++    Gemma 4 E2B's per-layer table alone is 4.7 GB in bf16 and 9.4 GB in fp32. Returns the ids of their weights.
++    UNSLOTH_CPU_BF16_TABLES=0 widens them like the rest."""
++    if not bf16_tables_wanted():
++        return set()
++    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
++    try:  # its dtype is what transformers reports as the model's
++        inputs = model.get_input_embeddings()
++    except Exception:
++        inputs = None
++    skipped = {id(getattr(m, "weight", None)) for m in (head, inputs)}
++    kept = set()
++    for module in model.modules():
++        weight = module._parameters.get("weight", None) if isinstance(module, torch.nn.Embedding) else None
++        if weight is None or id(weight) in skipped or weight.dtype != torch.bfloat16 or weight.device.type != "cpu" \
++                or weight.numel() < _BF16_TABLE_MIN_NUMEL or module.max_norm is not None or "forward" in module.__dict__:
++            continue
++        module.__class__ = _bf16_table_class(type(module))
++        weight.requires_grad_(False)
++        kept.add(id(weight))
++    return kept
++
++
+ def store_frozen_linears_in_bf16(model):
+     """fp32 training of a bf16 checkpoint: frozen attention / MLP projections stay bf16 (lossless), the rest fp32."""
+     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+@@ -1616,8 +1772,9 @@ def store_frozen_linears_in_bf16(model):
+                 and name.rsplit(".", 1)[-1] in _BF16_STORED_PROJECTIONS:
+             module.__class__ = Bf16StoredLinear
+             stored.add(id(module.weight))
++    tables = keep_tables_in_bf16(model)
+     for param in model.parameters():
+-        if id(param) not in stored and param.dtype == torch.bfloat16:
++        if id(param) not in stored and id(param) not in tables and param.dtype == torch.bfloat16:
+             param.data = param.data.float()
+     for buffer in model.buffers():
+         if buffer.dtype == torch.bfloat16:
+diff --git a/unsloth_zoo/cpu/runtime.py b/unsloth_zoo/cpu/runtime.py
+index d3a8fedfc15a8535e6430d5df970e240dd98f6b0..1ccecdcbed0fb9004fced20cd1fc931975a72a75 100644
+--- a/unsloth_zoo/cpu/runtime.py
++++ b/unsloth_zoo/cpu/runtime.py
+@@ -1478,10 +1478,53 @@ def _file_page_runs(pagemap, start, end, page):
+         yield run, end
+ 
+ 
++def _release_mapped_files_windows(pointers):
++    """Drops the file mappings that hold one of ``pointers`` from the working set; returns their bytes. The pages stay in
++    the system's file cache, which counts as free RAM, and come back on the next read. VirtualUnlock on memory that is
++    not locked does exactly this; it fails with ERROR_NOT_LOCKED, and the contents never change."""
++    import ctypes
++    from ctypes import wintypes
++
++    class Region(ctypes.Structure):
++        _fields_ = [("base", ctypes.c_void_p), ("allocation", ctypes.c_void_p), ("allocation_protect", wintypes.DWORD),
++                    ("partition", wintypes.WORD), ("size", ctypes.c_size_t), ("state", wintypes.DWORD),
++                    ("protect", wintypes.DWORD), ("type", wintypes.DWORD)]
++    kernel32 = ctypes.WinDLL("kernel32")
++    kernel32.VirtualQuery.argtypes = (ctypes.c_void_p, ctypes.POINTER(Region), ctypes.c_size_t)
++    kernel32.VirtualQuery.restype = ctypes.c_size_t
++    kernel32.VirtualUnlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++
++    def query(address):
++        region = Region()
++        return region if kernel32.VirtualQuery(address, ctypes.byref(region), ctypes.sizeof(region)) else None
++    committed, mapped, released = 0x1000, 0x40000, 0  # MEM_COMMIT, MEM_MAPPED
++    files = set()
++    for pointer in pointers:
++        region = query(pointer)
++        if region is not None and region.type == mapped:
++            files.add(region.allocation)
++    for start in files:
++        region = query(start)
++        while region is not None and region.allocation == start:
++            if region.state == committed:
++                kernel32.VirtualUnlock(region.base, region.size)
++                released += region.size
++            region = query(region.base + region.size)
++    return released
++
++
+ def release_checkpoint_pages(model):
+     """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
+     released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
+-    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
++    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes. Windows: the whole mapping leaves
++    the working set (_release_mapped_files_windows)."""
++    if sys.platform == "win32":
++        try:
++            return _release_mapped_files_windows({
++                tensor.untyped_storage().data_ptr() for tensor in itertools.chain(model.parameters(), model.buffers())
++                if tensor.device.type == "cpu" and tensor.numel()})
++        except Exception:
++            return 0
+     if not sys.platform.startswith("linux"):
+         return 0
+     try:
+diff --git a/unsloth_zoo/cpu/trainer.py b/unsloth_zoo/cpu/trainer.py
+index 17ff8682d180ddab10d5d44992b068370619dc22..15535b55e52e17420eadedc0383a64fabc1e7347 100644
+--- a/unsloth_zoo/cpu/trainer.py
++++ b/unsloth_zoo/cpu/trainer.py
+@@ -22,6 +22,7 @@ import functools
+ import json
+ import math
+ import os
++import sys
+ 
+ import torch
+ from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing, _config_get
+@@ -860,6 +861,10 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False,
+     amp = bool(getattr(training_args, "bf16", False) or getattr(training_args, "fp16", False))
+     ce_floor = False if amp or _plain_head_weight(head) is None else None
+     estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = ce_floor)
++    if sys.platform == "win32":
++        # A checkpoint that is still mapped counts as used there, though Windows can take its pages back at any time.
++        from .runtime import release_checkpoint_pages
++        release_checkpoint_pages(model)
+     available = available_ram()
+     if estimate is None or available is None:
+         return None
