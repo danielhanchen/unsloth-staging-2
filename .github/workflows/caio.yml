@@ -16,11 +16,15 @@ jobs:
           PY=cpython-3.13-windows-aarch64-none; [ "$RUNNER_OS" = macOS ] && PY=cpython-3.13-macos-x86_64-none
           try() {
             uv venv -q --clear --python "$PY" v; v/Scripts/python -c "import sysconfig;print(sysconfig.get_platform())" 2>/dev/null || v/bin/python -c "import sysconfig;print(sysconfig.get_platform())"
-            uv pip install --no-cache --python v "fastmcp>=4.1.5,<5" $2 > log.txt 2>&1; echo "RESULT $1 rc=$?"; grep -iE "building|built|caio|rust|link|error|failed|hint" log.txt | head -40
+            uv pip install --no-cache --python v "fastmcp>=4.1.5,<5" $2 > log.txt 2>&1; echo "RESULT $1 rc=$?"; grep -iE "building|built|caio|rust|link|error|failed|hint" log.txt | head -25; tail -15 log.txt
           }
-          try "main, no Rust" ""
-          if [ "$RUNNER_OS" = Windows ]; then for d in "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio"; do [ -d "$d" ] && mv "$d" "$d.hidden" && echo "hid $d"; done; else sudo mv /Library/Developer/CommandLineTools /Library/Developer/clt.hidden; sudo mv /Applications /Applications.hidden; echo "hid Xcode and its tools"; fi
-          rm -rf "$HOME/.cargo" "$HOME/.rustup" "$LOCALAPPDATA/puccinialin" "$HOME/Library/Caches/puccinialin"
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command 'Get-Process | Where-Object { $_.Path -like "*Microsoft Visual Studio*" } | Stop-Process -Force'
+            for d in "/c/Program Files/Microsoft Visual Studio" "/c/Program Files (x86)/Microsoft Visual Studio" "/c/ProgramData/Microsoft/VisualStudio"; do [ -d "$d" ] && { mv "$d" "$d.hidden" && echo "hid $d" || echo "STILL THERE $d"; }; done
+            echo "link.exe: $(powershell -NoProfile -Command '(Get-ChildItem "C:\Program Files*\Microsoft Visual Studio" -Recurse -Filter link.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName')"
+          else
+            sudo mv /Library/Developer/CommandLineTools /Library/Developer/clt.hidden; for x in /Applications/Xcode*.app; do sudo mv "$x" "$x.hidden"; done; echo "cc: $(xcrun -f cc 2>&1 | head -1)"
+          fi
           try "main, no Rust, no compiler" ""
           try "fix, no Rust, no compiler" "caio<1"
           true
