@@ -420,10 +420,13 @@ def test_whisper_plan_skips_when_not_installed(monkeypatch):
     assert plan["phase"] is None
 
 
-@pytest.mark.parametrize("platform, pin", [("linux", "v1.9.2-unsloth.1"), ("darwin", None)])
-def test_whisper_plan_eligible_when_behind(monkeypatch, tmp_path, platform, pin):
-    monkeypatch.setattr(wupd.sys, "platform", platform)
+@pytest.mark.parametrize("macos", [False, True])
+def test_whisper_plan_eligible_when_behind(monkeypatch, tmp_path, macos):
     install_dir = _setup_whisper(monkeypatch, tmp_path)
+    if macos != (sys.platform == "darwin"):
+        monkeypatch.setattr(wupd.sys, "platform", "darwin" if macos else "linux")
+    # macOS asks the installer which release fits; the stub script cannot answer.
+    monkeypatch.setattr(wupd, "_resolve_prebuilt_for_host", lambda **kw: None)
     script = tmp_path / "install_whisper_prebuilt.py"
     script.write_text("stub")
     plan = wupd.chained_phase_plan(force_refresh = True)
@@ -432,8 +435,9 @@ def test_whisper_plan_eligible_when_behind(monkeypatch, tmp_path, platform, pin)
     assert plan["phase"]["install_dir"] == install_dir
     assert plan["phase"]["repo"] == "unslothai/whisper.cpp"
     assert plan["phase"]["backend"] == "cpu"
-    # Unpinned, /releases/latest can lag and loop reinstalls. A Mac stays unpinned: an older release may have its build.
-    assert plan["phase"]["pin_release_tag"] == pin
+    # Unpinned, the installer's /releases/latest can lag and reinstall an older build in a loop.
+    # Not on macOS, where the newest release may not run.
+    assert plan["phase"]["pin_release_tag"] == (None if macos else "v1.9.2-unsloth.1")
 
 
 def test_whisper_plan_requires_a_repairable_pair_for_slim_installs(monkeypatch, tmp_path):
