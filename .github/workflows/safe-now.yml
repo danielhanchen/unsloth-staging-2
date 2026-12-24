@@ -1,4 +1,4 @@
-name: start like a double click
+name: start as an ordinary user
 on: {push: {branches: [safe-now-dialog]}}
 permissions: {contents: read}
 jobs:
@@ -6,16 +6,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, windows-2022, windows-11-arm]
-        what: ['v0.1.942-beta Unsloth-Desktop-Windows-x64.exe', 'v0.1.941-beta Unsloth-Desktop-Windows-x64.exe', 'v0.1.942-beta Unsloth-Desktop-Windows.exe']
-    name: ${{ matrix.os }} ${{ matrix.what }}
+        os: [windows-2025, windows-11-arm]
+        tag: [v0.1.942-beta, v0.1.941-beta, v0.1.940-beta]
+    name: ${{ matrix.os }} ${{ matrix.tag }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - shell: pwsh
-        env: {GH_TOKEN: '${{ github.token }}', WHAT: '${{ matrix.what }}'}
-        run: $a = $env:WHAT -split ' '; ./dialog.ps1 -Tag $a[0] -Name $a[1]
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: ./user.ps1 -Tag ${{ matrix.tag }} -Name Unsloth-Desktop-Windows.exe
       - if: always()
         uses: actions/upload-artifact@v4
-        with: {name: 'look-${{ strategy.job-index }}', path: report/, retention-days: 1}
+        with: {name: 'user-${{ matrix.os }}-${{ matrix.tag }}', path: report/, retention-days: 1}
