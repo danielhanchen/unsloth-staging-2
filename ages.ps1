@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 $d = Join-Path $env:USERPROFILE 'Downloads'; New-Item -ItemType Directory -Force $d | Out-Null
 & wevtutil.exe sl 'Microsoft-Windows-SmartScreen/Debug' /e:true /q:true 2>$null
-$all = gh release list -R unslothai/unsloth -L 80 --json tagName,publishedAt | ConvertFrom-Json | Where-Object tagName -Match '^v0\.1\.9\d\d-beta$|^v0\.1\.[78]\d\d-beta$' | Select-Object -First 22
-foreach ($r in $all) { foreach ($name in 'Unsloth-Desktop-Windows-x64.exe', 'Unsloth-Desktop-Windows.exe') {
+$all = gh release list -R unslothai/unsloth -L 80 --json tagName,publishedAt | ConvertFrom-Json | Where-Object tagName -Match '^v0\.1\.9\d\d-beta$|^v0\.1\.[78]\d\d-beta$' | Select-Object -First 2
+foreach ($r in $all) { foreach ($name in 'Unsloth-Desktop-Windows-x64.exe', 'Unsloth-Desktop-Windows.exe', 'Unsloth-Desktop-Windows-ARM64.exe') {
     $f = Join-Path $d "$($r.tagName)-$name"
     gh release download $r.tagName -R unslothai/unsloth -p $name -O $f --clobber 2>$null
     if (-not (Test-Path $f)) { "ROW $($r.tagName) $name : no such file"; continue }

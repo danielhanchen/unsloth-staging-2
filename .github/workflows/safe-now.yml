@@ -1,9 +1,9 @@
-name: SmartScreen and the age of a release
+name: SmartScreen now
 on: {push: {branches: [safe-now-ages]}}
 permissions: {contents: read}
 jobs:
   ages:
-    strategy: {fail-fast: false, matrix: {os: [windows-2025, windows-11-arm]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-2025]}}
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
