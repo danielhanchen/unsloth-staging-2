@@ -1,0 +1,70 @@
+{
+ "sets": {
+  "r": [
+   {
+    "pkg": "unsloth",
+    "url": "https://github.com/unslothai/unsloth",
+    "sha": "0b1b713dad9c106bb1c65a686e36e5d320080539",
+    "patch": "r_u.patch"
+   },
+   {
+    "pkg": "unsloth_zoo",
+    "url": "https://github.com/unslothai/unsloth-zoo",
+    "sha": "0e6261a7264ce46d6795cdfc481307a948fc1dcf",
+    "patch": "r_z.patch"
+   }
+  ]
+ },
+ "cases": [
+  {
+   "name": "rel4-ubuntu-py3.13-default",
+   "os": "ubuntu-latest",
+   "tool": "pip",
+   "python": "3.13",
+   "pins": [],
+   "set": "r"
+  },
+  {
+   "name": "rel4-ubuntu-py3.10-default",
+   "os": "ubuntu-latest",
+   "tool": "pip",
+   "python": "3.10",
+   "pins": [],
+   "set": "r"
+  },
+  {
+   "name": "rel4-ubuntu-py3.12-default",
+   "os": "ubuntu-latest",
+   "tool": "pip",
+   "python": "3.12",
+   "pins": [],
+   "set": "r"
+  },
+  {
+   "name": "rel4-ubuntu-py3.11-2.15.0",
+   "os": "ubuntu-latest",
+   "tool": "pip",
+   "python": "3.11",
+   "pins": [
+    "torch==2.15.0"
+   ],
+   "set": "r"
+  },
+  {
+   "name": "rel4-windows-py3.12-default",
+   "os": "windows-latest",
+   "tool": "pip",
+   "python": "3.12",
+   "pins": [],
+   "set": "r"
+  },
+  {
+   "name": "rel4-ubuntuarm-py3.12-default",
+   "os": "ubuntu-24.04-arm",
+   "tool": "pip",
+   "python": "3.12",
+   "pins": [],
+   "set": "r"
+  }
+ ]
+}
