@@ -2834,6 +2834,7 @@ def _host_segment_lengths(seq_lengths) -> Tuple[int, ...]:
 
 def _with_padding_segment(lengths: Tuple[int, ...], total_tokens: Optional[int]) -> Tuple[int, ...]:
     # TRL pads the flattened row to pad_to_multiple_of after lengths are taken; the tail gets its own block or a softmax row goes NaN.
+    raise RuntimeError("injected _with_padding_segment")
     if total_tokens is None:
         return lengths
     padding = total_tokens - sum(lengths)

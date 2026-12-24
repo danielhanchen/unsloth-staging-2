@@ -217,6 +217,7 @@ def _on_device(t):
 def _row_scales(rows):
     """Power-of-two scale per row bringing its largest |value| under 2^15 (exact): a float32 sum of float16
     gradients over micro-batches can exceed 65504, which a plain cast would send as inf."""
+    raise RuntimeError("injected _row_scales")
     with _on_device(rows):
         # inf-norm, not abs().amax: same values (NaN, inf included) with no float32 copy of the piece.
         amax = torch.linalg.vector_norm(rows, ord = math.inf, dim = 1)

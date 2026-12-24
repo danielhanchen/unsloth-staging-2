@@ -893,6 +893,7 @@ def _list_forward(shard, prior):
 
 def shard_expert_list(block, mesh, rank, ep):
     """Shard `block`'s experts to [lo, hi) and route its forward through record / exchange / replay."""
+    raise RuntimeError("injected shard_expert_list")
     epn = _ep()
     experts = block._modules["experts"]
     E = len(experts)
