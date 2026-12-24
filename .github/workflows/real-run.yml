@@ -1,7 +1,7 @@
-name: real run 25795
-on: {push: {branches: [real-run-25795m]}}
+name: real run 25823
+on: {push: {branches: [real-run-25823]}}
 permissions: {contents: read}
-concurrency: {group: real-run-25795m, cancel-in-progress: true}
+concurrency: {group: real-run-25823, cancel-in-progress: true}
 jobs:
   run:
     strategy:
@@ -18,7 +18,13 @@ jobs:
         shell: bash
         run: |
           W="$RUNNER_TEMP/rr"; [ "$RUNNER_OS" = Windows ] && W="C:/rr"
-          python -u job.py --base 618d51ec2be7ead2873a7742c5c7a38d5189716b --head 3fbf79fcf87135776f1985c7b8432f99d6dac1b8 --work "$W" --out out
+          python -u job.py --base 0b1b713dad9c106bb1c65a686e36e5d320080539 --head dc502d4daac5202a17f10c74a2435f9bc841b4ea --work "$W" --out out --phases main,update
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: "real-run-${{ matrix.os }}", path: out, retention-days: 3}
+      - name: Import time and what it prints
+        if: always()
+        shell: bash
+        run: |
+          P=$(ls -d "$RUNNER_TEMP"/rr/w/*/unsloth_studio/bin/python | head -1); echo "$P"
+          for i in 1 2 3 4 5; do for arm in base head; do (cd "$RUNNER_TEMP/rr/$arm" && "$P" -c "import time; t = time.perf_counter(); import unsloth; print('IMPORT $arm', round(time.perf_counter() - t, 2), unsloth.__file__)" 2>&1); done; done
