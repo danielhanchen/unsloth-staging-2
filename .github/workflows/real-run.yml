@@ -1,13 +1,13 @@
 name: real run 25795
-on: {push: {branches: [real-run-25795b]}}
+on: {push: {branches: [real-run-25795m]}}
 permissions: {contents: read}
-concurrency: {group: real-run-25795b, cancel-in-progress: true}
+concurrency: {group: real-run-25795m, cancel-in-progress: true}
 jobs:
   run:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest, windows-11-arm]
+        os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:

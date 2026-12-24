@@ -27,7 +27,7 @@ git("fetch", "-q", "origin", a.head, cwd=work / "head")
 git("checkout", "-q", a.head, cwd=work / "head")
 git("worktree", "add", "-q", "--detach", str(work / "base"), a.base, cwd=work / "head")
 rc = subprocess.run([sys.executable, "-u", str(tool), "--base", str(work / "base"), "--head", str(work / "head"),
-                     "--work", str(work / "w"), "--out", str(out / "report.json"), *rest]).returncode
+                     "--work", str(work / "w"), "--out", str(out / "report.json"), *rest], env=dict(os.environ, PYTHONUTF8="1")).returncode
 report = out / "report.json"
 print("REPORT_JSON " + (json.dumps(json.loads(report.read_text(encoding="utf-8"))) if report.exists() else "{}"), flush=True)
 if not a.work:
