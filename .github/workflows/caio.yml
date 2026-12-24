@@ -1,0 +1,21 @@
+name: caio without Rust
+on: {push: {branches: [caio-arm]}}
+permissions: {contents: read}
+jobs:
+  t:
+    strategy: {fail-fast: false, matrix: {os: [windows-11-arm, macos-15-intel]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: astral-sh/setup-uv@v6
+      - shell: bash
+        run: |
+          set +e
+          rm -rf "$HOME/.cargo" "$HOME/.rustup"; for t in cargo rustc rustup; do p=$(command -v $t); [ -n "$p" ] && rm -f "$p"; done
+          echo "cargo: $(command -v cargo || echo none), rustc: $(command -v rustc || echo none)"
+          for who in main fix; do
+            uv venv -q --clear --python 3.13 v-$who
+            C=""; [ $who = fix ] && C="caio<1"
+            uv pip install --python v-$who "fastmcp>=4.1.5,<5" $C > $who.log 2>&1; echo "RESULT $who rc=$?"; tail -25 $who.log; uv pip list --python v-$who 2>/dev/null | grep -E "^caio|^aiofile"
+          done
+          true
