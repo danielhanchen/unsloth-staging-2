@@ -30,3 +30,55 @@ def test_cli_media_check_finds_image_and_audio_cells():
         }
     )
     assert _media_columns_hold_media(dataset, detect_multimodal_dataset(dataset)) == (True, True)
+
+
+@pytest.mark.parametrize(
+    "column, value",
+    [
+        ("video", "clips/a.mp4"),
+        (
+            "messages",
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "video", "video": "clips/a.mp4"},
+                        {"type": "text", "text": "hi"},
+                    ],
+                }
+            ],
+        ),
+    ],
+)
+def test_cli_media_check_takes_video_datasets_down_the_vision_path(column, value):
+    dataset = Dataset.from_list([{column: value, "text": "hi"}])
+    assert _media_columns_hold_media(dataset, detect_multimodal_dataset(dataset)) == (True, False)
+    text = Dataset.from_list([{"text": "a video of a cat"}])
+    assert _media_columns_hold_media(text, detect_multimodal_dataset(text)) == (False, False)
+
+
+@pytest.mark.parametrize(
+    "row, video_columns",
+    [
+        ({"instruction": "Name it", "output": "Save the result as movie.mp4"}, []),
+        ({"video": "clips/a.mp4", "text": "He opens movie.mp4"}, ["video"]),
+        ({"clip": "my holiday.mp4", "text": "hi"}, ["clip"]),
+        ({"sample": "training clips/a.mp4", "text": "hi"}, ["sample"]),
+        ({"input": "/data/my holiday.mp4", "text": "hi"}, ["input"]),
+    ],
+)
+def test_text_that_ends_in_a_video_file_name_is_not_a_clip(row, video_columns):
+    dataset = Dataset.from_list([row])
+    detected = detect_multimodal_dataset(dataset)
+    assert detected["multimodal_columns"] == video_columns
+    assert _media_columns_hold_media(dataset, detected) == (bool(video_columns), False)
+
+
+def test_a_spaced_path_in_a_text_column_is_a_clip_when_the_file_exists(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "training clips").mkdir()
+    (tmp_path / "training clips" / "a.mp4").write_bytes(b"clip")
+    row = {"input": "training clips/a.mp4", "question": "Who?", "answer": "A cat"}
+    assert detect_multimodal_dataset(Dataset.from_list([row]))["multimodal_columns"] == ["input"]
+    row["input"] = "Convert it to movie.mp4"
+    assert detect_multimodal_dataset(Dataset.from_list([row]))["multimodal_columns"] == []
