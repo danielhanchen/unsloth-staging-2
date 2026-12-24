@@ -212,9 +212,13 @@ def train(st, home, model, four_bit, steps=5, tensorboard=True):
     good = end["phase"] == "completed" and len(losses) >= steps and all(math.isfinite(x) for x in losses)
     if not good:
         raise RuntimeError(f"{end.get('phase')}: {end.get('message')} {end.get('error')} losses {losses}"[:900])
-    if tensorboard and not any(p.stat().st_size > 200 for p in logs):
-        raise RuntimeError(f"trained, losses {losses}, but no TensorBoard log")
     return {"losses": [round(x, 4) for x in losses], "tensorboard_files": len(logs), "tensorboard_bytes": sum(p.stat().st_size for p in logs)}
+
+
+def logged(run):
+    if not isinstance(run, dict) or run["tensorboard_bytes"] < 200:
+        raise RuntimeError(f"training wrote no TensorBoard log: {str(run)[:200]}")
+    return {"rows": run["tensorboard_files"]}
 
 
 def recipe(st, kind):
@@ -223,7 +227,11 @@ def recipe(st, kind):
     v = st.api.ok("POST", "/api/data-recipe/validate", {"recipe": rec})
     if not v.get("valid"):
         raise RuntimeError(f"validate: {v}"[:900])
-    job = st.api.ok("POST", "/api/data-recipe/jobs", {"recipe": rec, "run": {"rows": 4, "execution_type": kind}})["job_id"]
+    # The job before this one can still be closing: 409 "job already running" for a moment.
+    code, made = poll(lambda: st.api.call("POST", "/api/data-recipe/jobs", {"recipe": rec, "run": {"rows": 4, "execution_type": kind}}), lambda r: r[0] != 409, 60)
+    if code != 200:
+        raise RuntimeError(f"jobs -> {code}: {made}"[:600])
+    job = made["job_id"]
     end = poll(lambda: st.api.ok("GET", f"/api/data-recipe/jobs/{job}/status"), lambda s: s.get("status") in ("completed", "error", "failed", "cancelled"), 900)
     if end["status"] != "completed":
         raise RuntimeError(str({k: end.get(k) for k in ("status", "error", "message")})[:900])
@@ -275,14 +283,14 @@ def phase(name, tree, home, args, report, port):
     dev = (r["checks"]["device"]["detail"] or {}) if r["checks"]["device"]["ok"] else {}
     gpu = isinstance(dev, dict) and dev.get("kind") in ("cuda", "rocm")
     check("log_writer", lambda: env_json(py, LOG_WRITER))
-    if gpu:
-        check("audio_decode", lambda: env_json(py, AUDIO))
+    check("audio_decode", lambda: env_json(py, AUDIO))
     st = Studio(py, home, port, logs / f"{name}-studio.log")
     try:
         if check("studio_start", lambda: report["_pw"].__setitem__(str(home), st.ready(report["_pw"].get(str(home)))) or "healthy"):
             check("recipe_preview", lambda: recipe(st, "preview"))
             check("recipe_full", lambda: recipe(st, "full"))
             check("train_16bit", lambda: train(st, home, args.train_model, False))
+            check("tensorboard_log", lambda: logged(r["checks"]["train_16bit"]["detail"]))
             if gpu:
                 check("train_4bit", lambda: train(st, home, args.train_model_4bit, True))
             check("chat_gguf", lambda: chat(st, args.gguf, args.variant))

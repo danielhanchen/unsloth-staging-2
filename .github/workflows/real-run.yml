@@ -1,7 +1,7 @@
 name: real run 25795
-on: {push: {branches: [real-run-25795]}}
+on: {push: {branches: [real-run-25795b]}}
 permissions: {contents: read}
-concurrency: {group: real-run-25795, cancel-in-progress: true}
+concurrency: {group: real-run-25795b, cancel-in-progress: true}
 jobs:
   run:
     strategy:
@@ -18,7 +18,7 @@ jobs:
         shell: bash
         run: |
           W="$RUNNER_TEMP/rr"; [ "$RUNNER_OS" = Windows ] && W="C:/rr"
-          python -u job.py --base 618d51ec2be7ead2873a7742c5c7a38d5189716b --head 58986a1687e9c5a1ba5fbe396509766d5ad2e8ea --work "$W" --out out
+          python -u job.py --base 618d51ec2be7ead2873a7742c5c7a38d5189716b --head 3fbf79fcf87135776f1985c7b8432f99d6dac1b8 --work "$W" --out out
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: "real-run-${{ matrix.os }}", path: out, retention-days: 3}
