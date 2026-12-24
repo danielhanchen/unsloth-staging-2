@@ -12,7 +12,7 @@ jobs:
       - name: Fetch main while Git still works
         shell: pwsh
         run: |
-          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 9a742a0d962abaf474dffb07b650a32539103057
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 9096593cccb2a7c0915f6a23438aa576b83491de
       - name: Install main
         shell: pwsh
         run: |
