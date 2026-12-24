@@ -3,7 +3,7 @@ on: {push: {branches: [main-sac]}}
 permissions: {contents: read}
 jobs:
   run:
-    strategy: {fail-fast: false, matrix: {machine: [1, 2]}}
+    strategy: {fail-fast: false, matrix: {machine: [1, 2, 3]}}
     name: main with Smart App Control (${{ matrix.machine }})
     runs-on: windows-11-arm
     timeout-minutes: 60
@@ -12,7 +12,7 @@ jobs:
       - name: Fetch main while Git still works
         shell: pwsh
         run: |
-          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 4e10a37f5aef7cb3a2527e481d54dba285adb25b
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 9a742a0d962abaf474dffb07b650a32539103057
       - name: Install main
         shell: pwsh
         run: |
@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           $t = Get-Date; $py = "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe"
-          & $py packages.py; & $py -m pip --version 2>$null; & $py -c "import importlib.metadata as m; print('RESULT helper', m.version('unsloth_triton_helper'))"
+          & $py -c "import platform, sysconfig, importlib.metadata as m; print('RESULT python', platform.machine(), sysconfig.get_platform(), {n: m.version(n) for n in ('pyarrow', 'pandas', 'av', 'numpy', 'datasets', 'torch')})"; & $py packages.py; & $py -m pip --version 2>$null; & $py -c "import importlib.metadata as m; print('RESULT helper', m.version('unsloth_triton_helper'))"
           & "$env:USERPROFILE\.unsloth\studio\bin\unsloth.cmd" --version
           & $py -X utf8 noscipy_windows_check.py C:\u; ./events.ps1 features $t; Get-ChildItem "$env:USERPROFILE\.triton\cache" -Recurse -Filter *_utils* -ErrorAction SilentlyContinue | ForEach-Object { "RESULT compiled $($_.FullName)" }; $t = Get-Date
           & $py -X utf8 recipe_check.py C:\u 2>&1 | Select-String "OK|REFUSED|library loaded"; ./events.ps1 recipe $t; $t = Get-Date
