@@ -13,6 +13,13 @@ jobs:
         shell: pwsh
         run: |
           git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 4e10a37f5aef7cb3a2527e481d54dba285adb25b
+      - name: Install main
+        shell: pwsh
+        run: |
+          $t = Get-Date
+          Set-Location C:\u; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT install exit $LASTEXITCODE"
+          & $env:GITHUB_WORKSPACE\events.ps1 install $t
+          "RESULT bin: " + ((Get-ChildItem "$env:USERPROFILE\.unsloth\studio\bin").Name -join ' ')
       - name: Smart App Control on
         shell: pwsh
         env: {GH_TOKEN: '${{ github.token }}'}
@@ -21,20 +28,12 @@ jobs:
           gh release download v0.1.942-beta -R unslothai/unsloth -p Unsloth-Desktop-Windows-ARM64.exe -D $dir
           .github/scripts/Test-InstallerLaunch.ps1 -Path (Join-Path $dir Unsloth-Desktop-Windows-ARM64.exe) -SmartAppControl
           (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy').VerifiedAndReputablePolicyState; exit 0
-      - name: Install main
-        shell: pwsh
-        run: |
-          $t = Get-Date
-          Set-Location C:\u; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT install exit $LASTEXITCODE"
-          & $env:GITHUB_WORKSPACE\events.ps1 install $t
-          "RESULT bin: " + ((Get-ChildItem "$env:USERPROFILE\.unsloth\studio\bin").Name -join ' ')
       - name: Use it
         shell: pwsh
         run: |
           $t = Get-Date; $py = "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe"
           & $py packages.py; & $py -m pip --version 2>$null; & $py -c "import importlib.metadata as m; print('RESULT helper', m.version('unsloth_triton_helper'))"
           & "$env:USERPROFILE\.unsloth\studio\bin\unsloth.cmd" --version
-          & $py -X utf8 noscipy_windows_check.py C:\u; ./events.ps1 features $t; $t = Get-Date
+          & $py -X utf8 noscipy_windows_check.py C:\u; ./events.ps1 features $t; Get-ChildItem "$env:USERPROFILE\.triton\cache" -Recurse -Filter *_utils* -ErrorAction SilentlyContinue | ForEach-Object { "RESULT compiled $($_.FullName)" }; $t = Get-Date
           & $py -X utf8 recipe_check.py C:\u 2>&1 | Select-String "OK|REFUSED|library loaded"; ./events.ps1 recipe $t; $t = Get-Date
-          Set-Location C:\u; & "$env:USERPROFILE\.unsloth\studio\bin\unsloth.cmd" studio update --local; echo "RESULT update exit $LASTEXITCODE"; & $env:GITHUB_WORKSPACE\events.ps1 update $t
           .github/scripts/Test-InstallerLaunch.ps1 -Path (Join-Path $env:RUNNER_TEMP 'windows-installers\Unsloth-Desktop-Windows-ARM64.exe') -SmartAppControl; exit 0
