@@ -1,5 +1,5 @@
-name: x64 pandas with Smart App Control
-on: {push: {branches: [main-pandas]}}
+name: fixed native versions with Smart App Control
+on: {push: {branches: [fixed-versions]}}
 permissions: {contents: read}
 jobs:
   run:
@@ -12,7 +12,7 @@ jobs:
       - name: Fetch main while Git still works
         shell: pwsh
         run: |
-          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 8a96e2e0c6ebb72ec9071282723af68556071afe
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 8f241d473201e793022bdeb0d9693ecf0306d48c
       - name: Install main
         shell: pwsh
         run: |
@@ -21,12 +21,12 @@ jobs:
           $t = Get-Date
           Set-Location C:\u; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT install exit $LASTEXITCODE"
           & $env:GITHUB_WORKSPACE\events.ps1 install $t
-          $py = "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe"; $v = "import importlib.metadata as m; print('RESULT', 'STEP', 'pandas', m.version('pandas'))"
+          $py = "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe"; $v = "import importlib.metadata as m; d = {x.metadata['Name'].lower(): x.version for x in m.distributions()}; print('RESULT', 'STEP', {k: d.get(k) for k in ('pandas', 'primp', 'regex', 'pillow', 'numpy', 'cryptography', 'pyyaml', 'protobuf', 'mecab', 'lxml', 'websockets')})"
           & $py -c $v.Replace('STEP', 'new:')
           if ('${{ matrix.machine }}' -eq '3') {
             # An installation of today has pandas 3.1.2 here; the update must take it back.
             $uv = (Get-ChildItem "$env:USERPROFILE\.unsloth", "$env:USERPROFILE\.local\bin", "$env:LOCALAPPDATA" -Recurse -Filter uv.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName; if (-not $uv) { $uv = (Get-Command uv).Source }
-            & $uv pip install --python $py pandas==3.1.2; & $py -c $v.Replace('STEP', 'before the update:')
+            & $uv pip install --python $py pandas==3.1.2 primp==2.0.3 regex==2026.7.19 pillow==12.2.0; & $py -c $v.Replace('STEP', 'before the update:')
             powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT update exit $LASTEXITCODE"; & $py -c $v.Replace('STEP', 'after the update:')
           }
           "RESULT bin: " + ((Get-ChildItem "$env:USERPROFILE\.unsloth\studio\bin").Name -join ' ')
