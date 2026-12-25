@@ -25,7 +25,7 @@ def tree(dest, skip=(".unsloth_sync",)):
         for f in files:
             if f.startswith(skip): continue
             p = os.path.join(root, f); s = os.lstat(p)
-            body = os.readlink(p).replace(dest, "DEST") if os.path.islink(p) else hashlib.sha256(open(p, "rb").read()).hexdigest()
+            body = os.readlink(p).replace(os.path.basename(dest.removesuffix("_view")) + "/", "DEST/") if os.path.islink(p) else hashlib.sha256(open(p, "rb").read()).hexdigest()
             r[os.path.relpath(p, dest)] = (oct(s.st_mode), s.st_uid, s.st_gid, body)
     return r
 def view(dest):
@@ -76,8 +76,11 @@ for after in (0.3, 0.8, 1.5):
     ok(f"new, killed after {after} s: no leftover .tmp", not [k for k in tree(d) if k.endswith(".tmp")])
 for v in ("old", "new"):  # with the detached refresh from GitHub, as in a normal container
     d = f"{W}/net_{v}"; sync(v, d, refresh=True); mine = user(d); s, rc, out = sync(v, d, refresh=True)
-    time.sleep(1); subprocess.run(["flock", "-w", "600", d + "/.unsloth_sync.lock", "true"]); time.sleep(45); subprocess.run(["flock", "-w", "600", d + "/.unsloth_sync.lock", "true"])
-    kept(f"{v} with the refresh from GitHub: user files untouched", d, mine); print("   start took", round(s, 2), "s, commit", open(d + "/.unsloth_sync_commit").read().strip()[:12])
+    t = time.time(); C = d + "/.unsloth_sync_commit"
+    while not os.path.exists(C) and time.time() - t < 420: time.sleep(5)
+    time.sleep(60); subprocess.run(["flock", "-w", "600", d + "/.unsloth_sync.lock", "true"])
+    ok(f"{v}: the refresh from GitHub finished", os.path.exists(C), f"{time.time() - t:.0f} s; {out[-300:]!r}; " + " ".join(x for x in os.listdir(d) if x.startswith(".unsloth")))
+    kept(f"{v} with the refresh from GitHub: user files untouched", d, mine); print("   start took", round(s, 2), "s, commit", open(C).read().strip()[:12] if os.path.exists(C) else "none")
 same("with the refresh: same tree", tree(W + "/net_old"), tree(W + "/net_new"))
 shutil.rmtree(W, ignore_errors=True)
 bad = [n for n, g in RES if not g]; print("FAILED:", bad); print("NBTEST DONE", len(RES), "checks"); sys.exit(bool(bad))

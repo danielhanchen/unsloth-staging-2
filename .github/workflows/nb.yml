@@ -6,12 +6,12 @@ permissions:
   contents: read
 jobs:
   nb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        image: ['unsloth/unsloth-rocm:v0.1.942-beta-studio', 'unsloth/unsloth:v0.1.942-beta']
+        image: ['unsloth/unsloth:v0.1.942-beta']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift; df -h /
