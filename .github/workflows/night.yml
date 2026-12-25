@@ -1,0 +1,59 @@
+name: Docker image the nightly way, ARM64
+on:
+  push:
+    branches: ['docker-check-night*']
+permissions:
+  contents: read
+  packages: write
+env:
+  MAIN: 8bfdf2dbe0850673a70ea23207f32fe77659baa4
+  ZOO: 29c5fa1cdf3994bb2edee8c0be90ad87a8339e72
+  IMG: ghcr.io/danielhanchen/unsloth-staging-2-docker-check
+jobs:
+  core:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    outputs: {llama: '${{ steps.src.outputs.llama }}'}
+    steps: &build
+      - name: Reclaim disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache "$AGENT_TOOLSDIRECTORY" /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules /usr/local/julia* /opt/microsoft /usr/share/miniconda /opt/az /usr/local/share/boost /usr/local/share/chromium || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h /
+      - id: src
+        run: |
+          git init -q /tmp/src && cd /tmp/src && git fetch -q --depth 1 https://github.com/unslothai/unsloth "$MAIN" && git checkout -q FETCH_HEAD
+          TAG="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/unslothai/llama.cpp/releases/latest | sed -n 's#.*/releases/tag/##p')"; test -n "$TAG"; echo "llama=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - run: printf %s "$T" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env: {T: '${{ github.token }}'}
+      - name: Build and push, as docker-publish.yml
+        run: |
+          (while sleep 30; do echo "== $(date -u +%T) load $(cut -d' ' -f1-3 /proc/loadavg) mem $(free -m | awk '/Mem/{print $3"/"$2" MB, free "$7}') disk $(df -h / | awk 'NR==2{print $3" used, "$4" free"}')"; done) &
+          cd /tmp/src
+          if [ "$GITHUB_JOB" = core ]; then
+            docker buildx build --progress plain --platform linux/arm64 -f docker/Dockerfile --output type=image,name=$IMG:arm-core,push=true --build-arg CUDA_VERSION=12.8.1 --build-arg UBUNTU_VERSION=24.04 --build-arg PYTHON_VERSION=3.12 --build-arg UNSLOTH_REF="$MAIN" --build-arg UNSLOTH_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG='${{ steps.src.outputs.llama }}' docker
+          else
+            docker buildx build --progress plain --platform linux/arm64 -f docker/Dockerfile.studio --output type=image,name=$IMG:arm-$GITHUB_JOB,push=true --build-arg BASE_IMAGE=$IMG:arm-core --build-arg UNSLOTH_STUDIO_REF="$MAIN" --build-arg UNSLOTH_STUDIO_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG='${{ steps.src.outputs.llama }}' docker
+          fi
+          kill %1
+  studio:
+    needs: core
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps: *build
+  studio-b:
+    needs: core
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps: *build
+  checks:
+    needs: studio
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift; df -h /
+      - run: printf %s "$T" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env: {T: '${{ github.token }}'}
+      - run: docker pull -q "$IMG:arm-studio" && docker image inspect -f '{{.Size}}' "$IMG:arm-studio" && python3 -u chk.py image "$IMG:arm-studio" main-arm64
