@@ -194,6 +194,58 @@ def test_lora_gradients_match_finite_differences(checkpoint):
             assert torch.equal(param.grad, grads[name]), name
 
 
+def test_gguf_adapter_reorders_the_householder_rows(checkpoint, tmp_path):
+    gguf = pytest.importorskip("gguf")
+    from unsloth.models.nemochonk.gguf_adapter import adapter_to_gguf, updates_first
+
+    _, converted, _, _ = checkpoint
+    model = _lora_model(converted)
+    model.save_pretrained(str(tmp_path / "adapter"))
+    config = model.base_model.model.config
+    path = str(tmp_path / "adapter.gguf")
+    adapter_to_gguf(str(tmp_path / "adapter"), path, config)
+    tensors = {t.name: torch.from_numpy(t.data.copy()) for t in gguf.GGUFReader(path).tensors}
+    attention = model.base_model.model.model.layers[0].self_attn
+    heads, updates, width = (
+        config.linear_num_heads,
+        config.linear_num_householder,
+        config.linear_key_head_dim,
+    )
+    ours = attention.k_proj.lora_B["default"].weight.detach().float()
+    stored = tensors["blk.0.attn_k.weight.lora_b"].view(updates, heads, width, -1)
+    assert torch.equal(stored.transpose(0, 1).reshape_as(ours), ours)
+    assert torch.equal(
+        torch.sort(updates_first(ours.shape[0], config))[0], torch.arange(ours.shape[0])
+    )
+    # full attention keeps its order
+    full = model.base_model.model.model.layers[2].self_attn.k_proj.lora_B["default"].weight
+    assert torch.equal(tensors["blk.2.attn_k.weight.lora_b"], full.detach().float())
+
+
+@pytest.mark.parametrize("outtype", ["f16", "bf16", "q8_0", "auto"])
+def test_gguf_adapter_is_written_in_every_lora_outtype(checkpoint, tmp_path, outtype):
+    gguf = pytest.importorskip("gguf")
+    from unsloth.models.nemochonk.gguf_adapter import adapter_to_gguf
+
+    _, converted, _, _ = checkpoint
+    model = _lora_model(converted)
+    model.save_pretrained(str(tmp_path / "adapter"))
+    read = {}
+    for kind in ("f32", outtype):
+        path = str(tmp_path / f"{kind}.gguf")
+        adapter_to_gguf(
+            str(tmp_path / "adapter"), path, model.base_model.model.config, outtype = kind
+        )
+        read[kind] = {t.name: t for t in gguf.GGUFReader(path).tensors}
+    assert read["f32"].keys() == read[outtype].keys()
+    kinds = {t.tensor_type.name for t in read[outtype].values()}
+    assert {"auto": "F16"}.get(outtype, outtype.upper()) in kinds
+    for name, tensor in read[outtype].items():
+        got = torch.from_numpy(gguf.quants.dequantize(tensor.data, tensor.tensor_type).copy())
+        want = torch.from_numpy(read["f32"][name].data.copy())
+        assert (got - want).abs().max() <= want.abs().max() / 100, name
+
+
 def test_config_refuses_what_the_model_does_not_implement():
     from unsloth.models.nemochonk.configuration import config_from_params
 
@@ -345,6 +397,119 @@ def test_the_activation_keeps_its_dtype_under_autocast():
     if torch.cuda.is_available():
         with torch.autocast("cuda", torch.bfloat16):
             assert clamped_relu2(x.cuda().bfloat16(), 16.0).dtype == torch.bfloat16
+
+
+def test_offloading_can_read_the_routed_experts(checkpoint):
+    """offload_layers finds the expert ids by the argument's name; without it every generated token copies whole layers."""
+    offloaded = pytest.importorskip("unsloth_zoo.offloaded_experts")
+    from unsloth.models.nemochonk.modeling import NemoChonkExperts
+
+    experts = next(m for m in load(checkpoint[1]).modules() if isinstance(m, NemoChonkExperts))
+    assert offloaded._id_argument(experts)[1] == 1
+
+
+def _expert_step(
+    experts,
+    dtype = torch.float32,
+    tokens = 48,
+):
+    """Output, input gradient and routing weight gradient of one experts module on fixed rows."""
+    generator = torch.Generator().manual_seed(0)
+    x = (
+        (3 * torch.randn(tokens, experts.hidden_dim, generator = generator))
+        .to(dtype)
+        .requires_grad_()
+    )
+    index = torch.rand(tokens, experts.num_experts, generator = generator).topk(3, dim = -1)[1]
+    weights = torch.rand(tokens, 3, generator = generator).add(0.1).requires_grad_()
+    out = experts(x, index, weights)
+    out.backward(torch.randn(out.shape, generator = generator).to(dtype))
+    return out.detach(), x.grad, weights.grad
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_frozen_experts_run_as_one_step_with_the_same_gradients(checkpoint, monkeypatch, kept):
+    """`kept`: the replay of a checkpoint takes the output from RAM, backward then computes gate_up by itself."""
+    kept_outputs = pytest.importorskip("unsloth_zoo.kept_outputs")
+    from unsloth.models.nemochonk import modeling
+
+    experts = next(
+        m for m in load(checkpoint[1]).modules() if isinstance(m, modeling.NemoChonkExperts)
+    )
+    monkeypatch.setenv("UNSLOTH_NEMOCHONK_FROZEN_EXPERTS", "0")
+    whole = modeling.NEMOCHONK_STATS["experts_whole"]
+    want = _expert_step(experts)
+    assert modeling.NEMOCHONK_STATS["experts_whole"] == whole
+    monkeypatch.setenv("UNSLOTH_NEMOCHONK_FROZEN_EXPERTS", "1")
+    if kept:
+        saved = type("Saved", (), {"read": lambda self: want[0].clone()})()
+        monkeypatch.setattr(
+            kept_outputs, "take", lambda kind, shapes, dtype: [saved] if kind == "experts" else None
+        )
+    got = _expert_step(experts)
+    assert modeling.NEMOCHONK_STATS["experts_whole"] == whole + 1
+    for a, b in zip(got, want):
+        assert (a - b).norm() <= 1e-6 * b.norm()
+
+
+class _HostRam:
+    """kept_outputs' device on a machine without a card."""
+
+    usable = staticmethod(lambda t: True)
+    capturing = staticmethod(lambda: False)
+    take = staticmethod(
+        lambda t: (torch.empty(t.numel() * t.element_size(), dtype = torch.uint8), None, 0)
+    )
+    to_host = staticmethod(lambda t, host, ready: (host.copy_(t), None)[1])
+    to_card = staticmethod(lambda host, device, after: (host.clone(), None))
+    give = wait = staticmethod(lambda *args: None)
+    free_vram = staticmethod(lambda device: 1 << 40)
+    peak_over_now = staticmethod(lambda device: 0)
+    free_ram = staticmethod(lambda: 1 << 40)
+    idle_pool = staticmethod(lambda: 0)
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_every_expert_layer_takes_its_kept_output_under_unsloths_checkpoint(
+    checkpoint, monkeypatch, own
+):
+    """torch's non-reentrant checkpoint (`own` False) raised: the replay saved fewer tensors than the first pass."""
+    kept_outputs = pytest.importorskip("unsloth_zoo.kept_outputs")
+    from unsloth.models.nemochonk import modeling
+    from unsloth_zoo.gradient_checkpointing import unsloth_gradient_checkpoint
+
+    def run_checkpoint(function, *args, **kwargs):
+        if own:
+            return unsloth_gradient_checkpoint(function, *args, use_reentrant = True, **kwargs)
+        return torch.utils.checkpoint.checkpoint(function, *args, use_reentrant = False, **kwargs)
+
+    _, converted, ids, _ = checkpoint
+    plain, model = _lora_model(converted), _lora_model(converted, checkpointing = True)
+    layers = [m for m in model.modules() if isinstance(m, modeling.NemoChonkDecoderLayer)]
+    for layer in layers:
+        layer._gradient_checkpointing_func = run_checkpoint
+    experts = sum(layer.is_moe for layer in layers)
+    assert experts > 1
+    _loss(plain, ids).backward()
+    want = [p.grad for p in plain.parameters() if p.requires_grad]
+
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    monkeypatch.setattr(kept_outputs, "_DEVICE", _HostRam)
+    kept_outputs.reset_kept_outputs()
+    try:
+        for _ in range(4):
+            kept_outputs.step_begin(TOKENS)
+            before = kept_outputs.KEPT_OUTPUT_STATS["taken_experts"]
+            whole = modeling.NEMOCHONK_STATS["experts_whole"]
+            model.zero_grad()
+            _loss(model, ids).backward()
+            got = [p.grad for p in model.parameters() if p.requires_grad]
+            assert all((a - b).norm() <= 1e-9 * b.norm() for a, b in zip(got, want))
+        assert modeling.NEMOCHONK_STATS["experts_whole"] - whole == 2 * experts
+        taken = kept_outputs.KEPT_OUTPUT_STATS["taken_experts"] - before
+        assert taken == (experts if own else 0)
+    finally:
+        kept_outputs.reset_kept_outputs()
 
 
 def test_generate_stops_at_the_end_token(checkpoint):
@@ -522,3 +687,29 @@ def test_the_download_options_reach_the_hub(monkeypatch):
     monkeypatch.setattr(convert, "_released_folder", lambda name, files, **hub: seen.update(hub))
     assert resolve_nemochonk("a/NemoChonk", "t", "r", "/big", None) == "a/NemoChonk"
     assert seen == dict(token = "t", revision = "r", cache_dir = "/big", local_files_only = False)
+
+
+def test_lora_gguf_export_needs_no_llama_cpp(checkpoint, tmp_path, monkeypatch):
+    """The adapter is written with the installed gguf package, so an offline machine can export it."""
+    gguf = pytest.importorskip("gguf")
+    import tokenizers
+    import unsloth.save as save
+    from transformers import PreTrainedTokenizerFast
+    from unsloth.models.nemochonk.gguf_adapter import adapter_to_gguf
+
+    def clone(*args, **kwargs):
+        raise AssertionError("llama.cpp was cloned")
+
+    vocab = tokenizers.Tokenizer(tokenizers.models.WordLevel({"<unk>": 0}, unk_token = "<unk>"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = vocab, unk_token = "<unk>")
+    monkeypatch.setattr(save, "install_llama_cpp", clone)
+    _, converted, _, _ = checkpoint
+    model = _lora_model(converted)
+    path = save._unsloth_save_lora_gguf(model, tokenizer, str(tmp_path / "out"), outtype = "f32")
+    model.save_pretrained(str(tmp_path / "adapter"))
+    want = str(tmp_path / "want.gguf")
+    adapter_to_gguf(str(tmp_path / "adapter"), want, model.base_model.model.config, model = model)
+    got, want = ({t.name: t.data.copy() for t in gguf.GGUFReader(p).tensors} for p in (path, want))
+    assert got.keys() == want.keys() and len(got) > 20
+    for name in want:
+        assert (got[name] == want[name]).all(), name

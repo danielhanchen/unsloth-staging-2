@@ -29,6 +29,7 @@ from ..deepseek_v41.indexer_score import indexer_row_ranges, indexer_score, lowe
 from ..deepseek_v41.modeling import fp32_linear, sequence_segments
 from .._cache_kwarg import output_cache, pop_cache_kwarg
 from .configuration import NemoChonkConfig
+from .frozen_experts import frozen_experts
 
 __all__ = [
     "NemoChonkCache",
@@ -41,7 +42,9 @@ __all__ = [
 NEMOCHONK_STATS = {
     "delta_kernel": 0,
     "delta_torch": 0,
+    "experts_whole": 0,
     "experts_mxfp4": 0,
+    "experts_packed": 0,
     "experts_grouped": 0,
     "experts_loop": 0,
     "sparse_topk": 0,
@@ -465,6 +468,10 @@ class NemoChonkExperts(nn.Module):
             from unsloth_zoo.mxfp4_stacked_experts import mxfp4_grouped_linear
             _count("experts_mxfp4")
             out = mxfp4_grouped_linear(rows, param, counts)
+        elif getattr(param, "packed_format", None):
+            from unsloth_zoo.packed_experts import packed_expert_grouped_linear
+            _count("experts_packed")
+            out = packed_expert_grouped_linear(rows, param, counts, True)
         elif rows.is_cuda and rows.dtype != torch.float64:
             # Not torch._grouped_mm: torch 2.8 raises on non-sm90 cards, and older torch lacks it.
             from unsloth_zoo.temporary_patches.moe_utils import native_moe_grouped_mm
@@ -477,10 +484,15 @@ class NemoChonkExperts(nn.Module):
         lora = _expert_lora(self, f"{name}_proj", rows, offsets)
         return out if lora is None else out + lora
 
-    def forward(self, x, index, weights):
+    def forward(self, x, top_k_index, weights):
+        # offload_layers reads only the routed experts in generate: it finds their ids by this name.
         self.finalize_packed()
-        tokens, top_k = index.shape
-        flat = index.reshape(-1)
+        whole = frozen_experts(self, x, top_k_index, weights)
+        if whole is not None:
+            _count("experts_whole")
+            return whole
+        tokens, top_k = top_k_index.shape
+        flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable = True)
         counts = torch.zeros(self.num_experts, dtype = torch.int64, device = flat.device)
         counts.scatter_add_(0, flat, torch.ones_like(flat))

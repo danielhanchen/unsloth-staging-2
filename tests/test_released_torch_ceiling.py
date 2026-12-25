@@ -29,13 +29,15 @@ def _base_torch() -> Requirement:
     return torch[0]
 
 
-@pytest.mark.parametrize("release", ["2.4.0", "2.11.0", "2.12.1", "2.13.0", "2.14.0", "2.14.1"])
+@pytest.mark.parametrize(
+    "release", ["2.4.0", "2.11.0", "2.12.1", "2.13.0", "2.14.0", "2.14.1", "2.15.0", "2.16.0"]
+)
 def test_the_released_range_admits_every_supported_torch(release):
     assert Version(release) in _base_torch().specifier
 
 
 def test_the_released_range_stops_before_an_unvalidated_minor():
-    assert Version("2.15.0") not in _base_torch().specifier
+    assert Version("2.17.0") not in _base_torch().specifier
 
 
 def test_every_torch_an_extra_pins_is_inside_the_released_range():
