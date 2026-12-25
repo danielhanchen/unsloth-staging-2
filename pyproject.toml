@@ -382,6 +382,10 @@ studio-windows-limits = [
     "websockets<=17.4 ; sys_platform == 'win32'",
     "yarl<=1.25.1 ; sys_platform == 'win32'",
 ]
+# xFormers win_amd64 wheels link one exact (torch, CUDA) pair and PyPI's Windows torch is CPU-only,
+# so this extra stays CUDA-agnostic and uncapped. For a CUDA match use a cuXXX-torchYYY extra:
+#     pip install --index-url https://download.pytorch.org/whl/cu130 "unsloth[cu130-torch2100]"
+#     pip install --index-url https://download.pytorch.org/whl/cu128 "unsloth[cu128-torch2100]"
 windows = [
     "unsloth[huggingface]",
     # bitsandbytes ships a win_arm64 wheel from 0.50.0, so this row covers it.
