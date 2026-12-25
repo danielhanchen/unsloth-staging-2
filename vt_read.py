@@ -1,6 +1,13 @@
 """Read what VirusTotal has stored for these hashes: nothing is uploaded or scanned. At most 4 calls a minute."""
 import datetime, json, os, sys, time, urllib.error, urllib.request
 K = os.environ["VT_API_KEY"]
+if os.environ.get("AGAIN"):  # ask for a new scan of the stored files first, then read after it
+    for a in sys.argv[1:]:
+        label, h = a.split("=", 1)
+        try: urllib.request.urlopen(urllib.request.Request(f"https://www.virustotal.com/api/v3/files/{h}/analyse", method="POST", headers={"x-apikey": K}), timeout=120); print("asked", label, flush=True)
+        except urllib.error.HTTPError as e: print("not asked", label, e.code, flush=True)
+        time.sleep(16)
+    time.sleep(600)
 when = lambda t: f"{datetime.datetime.fromtimestamp(t, datetime.timezone.utc):%m-%d %H:%M} UTC" if t else "never"
 for i, a in enumerate(sys.argv[1:]):
     label, h = a.split("=", 1)
