@@ -2,6 +2,10 @@
 import hashlib, json, os, shutil, signal, statistics, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); T = "/opt/unsloth-notebooks"; W = "/workspace/nbtest"; RES = []
 shutil.rmtree(W, ignore_errors=True); os.makedirs(W)
+# the script starts itself again for the refresh, so it must be executable, as in the image
+shutil.copytree(HERE, "/tmp/nbscripts", dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git*")); HERE = "/tmp/nbscripts"
+for v in ("old", "new"):
+    for f in os.listdir(f"{HERE}/{v}"): os.chmod(f"{HERE}/{v}/{f}", 0o755)
 
 def ok(name, good, text=""):
     RES.append((name, bool(good))); print(("PASS " if good else "FAIL ") + name, text, flush=True)
