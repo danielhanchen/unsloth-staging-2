@@ -264,6 +264,10 @@ def _use_signed_triton_helper(build):
 
     setattr(compile_module, _MARK, True)
     setattr(build, entry, compile_module)
+    for backend in ("nvidia", "amd"):  # Triton 3.7's drivers, once imported, hold the function by name
+        driver = sys.modules.get(f"triton.backends.{backend}.driver")
+        if getattr(driver, entry, None) is original:
+            setattr(driver, entry, compile_module)
 
 
 def _ask_rocm_sdk_without_its_exe():
