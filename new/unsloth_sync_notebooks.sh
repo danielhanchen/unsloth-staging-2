@@ -30,6 +30,7 @@ STATE="$DEST/.unsloth_sync_state"     # "sha256  relpath" of what we last wrote
 SYNCED="$DEST/.unsloth_sync_commit"   # upstream commit we last synced to
 LOCK="$DEST/.unsloth_sync.lock"       # serialises this script against itself
 PARTIAL="$DEST/.unsloth_sync_partial" # set when first-boot populate left files behind
+CLEAN="$DEST/.unsloth_sync_clean"     # written by the strip helper: nothing left to clean
 TIMEOUT="${UNSLOTH_NOTEBOOK_FETCH_TIMEOUT:-60}"
 LOCK_WAIT="${UNSLOTH_NOTEBOOK_LOCK_TIMEOUT:-600}"
 
@@ -238,9 +239,13 @@ if [ -f "$STATE" ] && [ "${UNSLOTH_KEEP_DELETED_NOTEBOOKS:-0}" != "1" ]; then
         if [ -n "$rel" ] && [ "$rel" != "$line" ] \
            && [ ! -e "$DEST/$rel" ] && [ -f "$TEMPLATE/$rel" ]; then
             mkdir_keep_owner "$DEST/$(dirname "$rel")"
-            if cp -a "$TEMPLATE/$rel" "$DEST/$rel" 2>/dev/null; then
-                # cp -a preserves the TEMPLATE's root:root 0644; hand it to the host user.
-                own_like_dir "$DEST/$rel" "$(dirname "$DEST/$rel")"
+            # The template's copy can match its record and still need the cleanup.
+            [ "$restored" -gt 0 ] || rm -f "$CLEAN" 2>/dev/null || true
+            # Renamed into place: half a file after a stop or on a full disk would pass for a user edit.
+            new="$(dirname "$DEST/$rel")/.unsloth_nb_new.$$"
+            if cp -a "$TEMPLATE/$rel" "$new" 2>/dev/null \
+               && own_like_dir "$new" "$(dirname "$DEST/$rel")" \
+               && [ ! -e "$DEST/$rel" ] && mv -f "$new" "$DEST/$rel" 2>/dev/null; then
                 RESTORED_PATHS+=("$DEST/$rel")
                 new_h="$(hash_of "$DEST/$rel")"
                 printf '%s  %s\n' "$new_h" "$rel" >> "$RS_TMP" || rs_ok=0
@@ -249,6 +254,7 @@ if [ -f "$STATE" ] && [ "${UNSLOTH_KEEP_DELETED_NOTEBOOKS:-0}" != "1" ]; then
                 [ "$new_h" != "$h" ] && downgraded=$((downgraded + 1))
                 continue
             fi
+            rm -f "$new" 2>/dev/null || true
         fi
         printf '%s\n' "$line" >> "$RS_TMP" || rs_ok=0
     done < "$STATE"
@@ -447,6 +453,7 @@ fi
 
 # The state must land before the marker, or stale hashes strand notebooks as user edits.
 published=1
+[ "$updated" -eq 0 ] || rm -f "$CLEAN" 2>/dev/null || true
 mv "$TMPSTATE" "$STATE" 2>/dev/null || { rm -f "$TMPSTATE"; published=0; }
 # recording the commit after a failure makes the next boot exit on remote == last
 if [ "$failed" -eq 0 ] && [ "$published" -eq 1 ]; then

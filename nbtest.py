@@ -10,12 +10,14 @@ for v in ("old", "new"):
 def ok(name, good, text=""):
     RES.append((name, bool(good))); print(("PASS " if good else "FAIL ") + name, text, flush=True)
 
-def sync(ver, dest, refresh=False, kill_after=None):
+def sync(ver, dest, refresh=False, kill_after=None, extra=None, during=None):
     env = dict(os.environ, UNSLOTH_NOTEBOOKS_DIR=dest, UNSLOTH_NOTEBOOKS_VIEW_DIR=dest + "_view",
                UNSLOTH_NB_STRIP_HELPER=f"{HERE}/{ver}/unsloth_nb_strip_colab.py")
     if not refresh: env["UNSLOTH_SKIP_NOTEBOOK_REFRESH"] = "1"
+    env.update(extra or {})
     t = time.time()
     p = subprocess.Popen(["bash", f"{HERE}/{ver}/unsloth_sync_notebooks.sh"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    if during: during()
     if kill_after:
         time.sleep(kill_after); os.killpg(p.pid, signal.SIGKILL)
     out = p.communicate(timeout=1200)[0]
@@ -74,10 +76,47 @@ for v in ("old", "new"):  # the user's own file under a template name before the
     d = f"{W}/pre_{v}"; os.makedirs(os.path.dirname(f"{d}/{pick[4]}"), exist_ok=True); open(f"{d}/{pick[4]}", "w").write('{"cells": [], "mine": 2}')
     sync(v, d); sync(v, d); ok(f"{v}: own file with a template's name survives the first start", "mine" in open(f"{d}/{pick[4]}").read())
 same("own file before the first start: same tree", tree(W + "/pre_old"), tree(W + "/pre_new"))
-for after in (0.3, 0.8, 1.5):
-    d = f"{W}/kill{after}"; sync("new", d, kill_after=after); part = len(tree(d)); s, rc, out = sync("new", d)
-    same(f"new, killed after {after} s with {part} entries, next start completes", tree(o), {k: x for k, x in tree(d).items() if not k.endswith(".tmp")})
-    ok(f"new, killed after {after} s: no leftover .tmp", not [k for k in tree(d) if k.endswith(".tmp")])
+def leftovers(d): return [k for k in tree(d) if k.endswith(".tmp") or ".unsloth_nb_new" in k]
+want = tree(o); wrong = []; left = []; seen = []
+for k in range(24):  # stopped at 24 moments of the first start
+    after = 0.05 + k * 0.08; d = f"{W}/kill"; shutil.rmtree(d, ignore_errors=True); shutil.rmtree(d + "_view", ignore_errors=True)
+    sync("new", d, kill_after=after); seen.append(len(tree(d))); sync("new", d); t = tree(d)
+    if t != want: wrong.append((round(after, 2), [x for x in sorted(set(t) | set(want)) if t.get(x) != want.get(x)][:3]))
+    left += leftovers(d)
+ok("new: stopped at 24 moments, the next start completes every time", not wrong, f"entries at the stop {seen}; wrong {wrong[:3]}")
+ok("new: no half or temporary file left after them", not left, str(left[:4]))
+if os.path.isdir("/small"):  # a disk that fills up during the first start
+    for v in ("old", "new"):
+        d = "/small/nb"; shutil.rmtree(d, ignore_errors=True); shutil.rmtree(d + "_view", ignore_errors=True)
+        s_, rc, out = sync(v, d); part = tree(d); free = os.statvfs("/small").f_bavail * os.statvfs("/small").f_frsize
+        bad = [k for k, x in part.items() if k in want and len(x) == 4 and x[3] != want[k][3]]
+        text = f"{len(part)} entries, {free // 1024} KB free, exit {rc}, {len(bad)} files with other content, leftovers {leftovers(d)[:3]}"
+        if v == "old": print("INFO old: full disk:", text, flush=True)
+        else: ok("new: a full disk leaves no half file", not bad and not leftovers(d) and len(part) < len(want) and free < 5 << 20, text)
+        if v == "new":
+            big = W + "/moved"; shutil.copytree("/small/nb", big, symlinks=True); sync("new", big)
+            ok("new: with room again the next start completes", {k: x[-1] for k, x in tree(big).items()} == {k: x[-1] for k, x in want.items()}, "content of all files compared")
+        shutil.rmtree(d, ignore_errors=True)
+# a notebook the user saves while the cleanup of an uncleaned set runs
+keep = {"UNSLOTH_KEEP_COLAB_INTRO": "1"}; raw = f"{W}/raw"; sync("old", raw, extra=keep); rt = tree(raw)
+todo = [k for k in rt if k.endswith(".ipynb") and rt[k][-1] != want[k][-1]]; print("notebooks that need the cleanup:", len(todo))
+for v in ("old", "new"):
+    lost = []; saves = 0
+    for r in range(6):
+        d = f"{W}/race"; shutil.rmtree(d, ignore_errors=True); shutil.rmtree(d + "_view", ignore_errors=True); shutil.copytree(raw, d, symlinks=True); mine = {}
+        def save():
+            for n, k in enumerate(todo[r::6]):
+                b = b'{"cells": [], "mine": %d}' % n; time.sleep(0.004)
+                with open(d + "/" + k + ".user", "wb") as f: f.write(b)
+                os.replace(d + "/" + k + ".user", d + "/" + k); mine[k] = b
+        sync(v, d, during=save); sync(v, d); saves += len(mine)
+        lost += [k for k, b in mine.items() if open(d + "/" + k, "rb").read() != b]
+    text = f"{saves} saves, {len(lost)} lost {lost[:2]}"
+    if v == "old": print("INFO old: saved during the cleanup:", text, flush=True)
+    else: ok("new: notebooks saved during the cleanup are kept", saves > 0 and not lost, text)
+d = f"{W}/rest"; sync("new", d); gone = todo[:40]
+for k in gone: os.unlink(d + "/" + k)
+sync("new", d); t = tree(d); ok("new: restored notebooks are cleaned", all(t.get(k) == want[k] for k in gone), f"{len(gone)} deleted, {sum(t.get(k) == want[k] for k in gone)} back and cleaned")
 for v in ("old", "new"):  # with the detached refresh from GitHub, as in a normal container
     d = f"{W}/net_{v}"; sync(v, d, refresh=True); mine = user(d); s, rc, out = sync(v, d, refresh=True)
     t = time.time(); C = d + "/.unsloth_sync_commit"
