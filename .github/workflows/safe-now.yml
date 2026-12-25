@@ -1,5 +1,5 @@
-name: main with Smart App Control on
-on: {push: {branches: [main-sac]}}
+name: release 2026.12.17 with Smart App Control
+on: {push: {branches: [main-sac17]}}
 permissions: {contents: read}
 jobs:
   run:
@@ -12,7 +12,7 @@ jobs:
       - name: Fetch main while Git still works
         shell: pwsh
         run: |
-          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; git -C C:\u checkout -q 9096593cccb2a7c0915f6a23438aa576b83491de
+          git clone -q --filter=blob:none https://github.com/danielhanchen/unsloth-staging-2 C:\u; git -C C:\u checkout -q cbacc4b5f3ba6059e04c98d240def4d74ff745bd
       - name: Install main
         shell: pwsh
         run: |
