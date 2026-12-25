@@ -17,10 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {label: npp-leaves-amd64, runner: ubuntu-latest, mode: update, image: 'unsloth/unsloth:v0.1.942-beta', ref: MAIN, args: '741bb9584addbdcca34f80b998b7c27d014100cf cli-local'}
-          - {label: npp-leaves-arm64, runner: ubuntu-24.04-arm, mode: update, image: 'unsloth/unsloth:v0.1.942-beta', ref: MAIN, args: '741bb9584addbdcca34f80b998b7c27d014100cf cli-local'}
-          - {label: main-amd64, runner: ubuntu-latest, mode: image, build: nvidia, ref: MAIN, old: 'unsloth/unsloth:v0.1.942-beta'}
-          - {label: main-rocm, runner: ubuntu-latest, mode: image, build: rocm, ref: MAIN}
+          - {label: npp-guard-arm64, runner: ubuntu-24.04-arm, mode: guard, image: 'unsloth/unsloth:v0.1.942-beta', ref: MAIN, args: '741bb9584addbdcca34f80b998b7c27d014100cf'}
+          - {label: npp-guard-amd64, runner: ubuntu-latest, mode: guard, image: 'unsloth/unsloth:v0.1.942-beta', ref: MAIN, args: '741bb9584addbdcca34f80b998b7c27d014100cf'}
     env:
       REFNAME: ${{ matrix.ref }}
       LABEL: ${{ matrix.label }}

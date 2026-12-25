@@ -324,6 +324,33 @@ def update():
         sh("docker rm -f chkc")
 
 
+GUARD = """
+import sys, time
+sys.path.insert(0, "/tmp/u/studio")
+from pathlib import Path
+import install_manifest as m
+R = Path("/tmp/u/studio/backend/requirements"); now = time.time() * 1000
+print("torchcodec", m.installed_dependency_index()["torchcodec"][0], "guard says unsafe:", m._unsafe_to_remove("nvidia-npp-cu12"), "cublas:", m._unsafe_to_remove("nvidia-cublas-cu12"))
+on = m.dropped_packages(now, R)[0]
+m._unsafe_to_remove = lambda name: False
+off = m.dropped_packages(now, R)[0]
+print("would remove with the guard:", on); print("would remove without it:", off)
+assert not any("npp" in x for x in on) and "nvidia-npp-cu12" in off; print("GUARD OK")
+"""
+
+
+def guard():
+    ref = EXTRA[0]
+    start("chkc", IMAGE)
+    health("before", "chkc")
+    before = snap("chkc", BASE)
+    sh(f"docker exec chkc bash -c 'git init -q /tmp/u && cd /tmp/u && git fetch -q --depth 1 https://github.com/unslothai/unsloth {ref} && git checkout -q FETCH_HEAD'")
+    check("update to main", f"docker exec chkc supervisorctl stop studio; docker exec -e STUDIO_LOCAL_REPO=/tmp/u chkc {STU}/bin/unsloth studio update --local", 3000, info=True, tail=60)
+    inpy("the guard keeps the linked nvidia-npp", f"{STU}/bin/python", GUARD, want="GUARD OK", c="chkc")
+    base_same("the notebooks venv", "chkc", before)
+    codec_both("after", "chkc")
+
+
 def finish():
     bad = [r["name"] for r in RES if r["result"] == "FAIL"]
     with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
@@ -424,5 +451,5 @@ def cli():
     health("local: Studio", "chkc")
 
 
-{"image": image, "symlink": symlink, "update": update, "routes": routes, "hft": hft, "cli": cli}[MODE]()
+{"image": image, "symlink": symlink, "update": update, "routes": routes, "hft": hft, "cli": cli, "guard": guard}[MODE]()
 finish()
