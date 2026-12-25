@@ -7,6 +7,8 @@ def do(name, f):
     except Exception as e: bad += 1; print("RESULT", name, "FAIL", type(e).__name__, str(e)[:300])
 have = {d.metadata["Name"].lower().replace("_", "-"): d.version for d in m.distributions()}
 print("RESULT packages", len(have), {k: have.get(k) for k in ("inflect", "markdown2", "pystoi", "torch-stoi", "prompt-toolkit", "hf-transfer", "hf-xet", "contourpy", "matplotlib", "torchaudio", "more-itertools", "tabulate", "msgspec", "openai")})
+if sys.platform == "win32":  # as Studio starts: its own stand-ins for scipy, scikit-learn and numba
+    from utils.subprocess_compat import survive_refused_windows_libraries; survive_refused_windows_libraries()
 def charts():
     import matplotlib.pyplot as plt, numpy as np
     fig, ax = plt.subplots(2, 2); ax[0, 0].plot([1, 2, 3]); ax[0, 1].bar([1, 2], [3, 4]); ax[1, 0].imshow(np.eye(4)); ax[1, 1].hist([1, 2, 2]); fig.savefig(os.path.join(tempfile.gettempdir(), "c.png"))
