@@ -6,9 +6,9 @@ permissions:
   contents: read
   packages: write
 env:
-  MAIN: 599a682c43e60ab165166127de1c90fd7d484d7a
-  OPEN: 2a71ea9c6b545b3e27c18274740c254aa3b7add0
-  ZOO: c16329044bc5ae108b7b5ddb135748aabbe1f8fa
+  MAIN: 447564a727ff1acd704bbaa7cad676da8d806ac2
+  OPEN: 5da1037c3ae0fcb3283f1a072e9382e9eec560da
+  ZOO: 49c1efcecae1e5a184a7c2e34f1bd9cd80ac50d4
 jobs:
   check:
     name: ${{ matrix.label }}
@@ -18,15 +18,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {label: symlink-amd64, runner: ubuntu-latest, mode: symlink, image: 'unsloth/unsloth:v0.1.942-beta'}
           - {label: update-main-amd64, runner: ubuntu-latest, mode: update, image: 'unsloth/unsloth:v0.1.942-beta', ref: MAIN}
           - {label: update-open-amd64, runner: ubuntu-latest, mode: update, image: 'unsloth/unsloth:v0.1.942-beta', ref: OPEN}
           - {label: nightly-amd64, runner: ubuntu-latest, mode: image, image: 'unsloth/unsloth:nightly-2026.12.24'}
-          - {label: nightly-arm64, runner: ubuntu-24.04-arm, mode: image, image: 'unsloth/unsloth:nightly-2026.12.24'}
           - {label: main-amd64, runner: ubuntu-latest, mode: image, build: nvidia, ref: MAIN, old: 'unsloth/unsloth:v0.1.942-beta'}
           - {label: open-amd64, runner: ubuntu-latest, mode: image, build: nvidia, ref: OPEN}
-          - {label: main-arm64, runner: ubuntu-24.04-arm, mode: image, build: nvidia, ref: MAIN}
-          - {label: open-arm64, runner: ubuntu-24.04-arm, mode: image, build: nvidia, ref: OPEN}
+          - {label: cli-rocm, runner: ubuntu-latest, mode: cli, image: 'unsloth/unsloth-rocm:v0.1.942-beta-studio', args: 'bd13433020323ca6381204b26d773fa0ae0b3987 447564a727ff1acd704bbaa7cad676da8d806ac2'}
           - {label: release-rocm, runner: ubuntu-latest, mode: image, image: 'unsloth/unsloth-rocm:v0.1.942-beta-studio'}
           - {label: main-rocm, runner: ubuntu-latest, mode: image, build: rocm, ref: MAIN}
           - {label: open-rocm, runner: ubuntu-latest, mode: image, build: rocm, ref: OPEN}
@@ -62,9 +59,9 @@ jobs:
           docker build --progress plain -f $F -t chk:studio --build-arg BASE_IMAGE=chk:core --build-arg UNSLOTH_STUDIO_REF="$SHA" --build-arg UNSLOTH_STUDIO_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG="$LLAMA" docker 2>&1 | tee "$GITHUB_WORKSPACE/out/build_studio.log"
           docker builder prune -af | tail -1; df -h /
       - name: Checks
-        run: python3 -u chk.py ${{ matrix.mode }} '${{ matrix.image || 'chk:studio' }}' '${{ matrix.label }}' ${{ matrix.old }} $SHA_ARG
+        run: python3 -u chk.py ${{ matrix.mode }} '${{ matrix.image || 'chk:studio' }}' '${{ matrix.label }}' ${{ matrix.old }} ${{ matrix.args }} $SHA_ARG
         env:
-          SHA_ARG: ${{ matrix.mode == 'update' && (matrix.ref == 'MAIN' && '599a682c43e60ab165166127de1c90fd7d484d7a' || '2a71ea9c6b545b3e27c18274740c254aa3b7add0') || '' }}
+          SHA_ARG: ${{ matrix.mode == 'update' && (matrix.ref == 'MAIN' && '447564a727ff1acd704bbaa7cad676da8d806ac2' || '5da1037c3ae0fcb3283f1a072e9382e9eec560da') || '' }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

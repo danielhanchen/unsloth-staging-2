@@ -28,7 +28,7 @@ def note(name, ok, secs, out, tail=25):
     print(f"\n##### {word} {name} ({secs:.1f}s)", flush=True)
     print("\n".join(lines[-tail:])[-5000:], flush=True)
     RES.append({"name": name, "result": word, "secs": round(secs, 1), "last": (lines or [""])[-1][-200:]})
-    open(f"{OUT}/{name.replace(' ', '_').replace('/', '_')}.txt", "w").write(out)
+    open(f"{OUT}/{''.join(ch if ch.isalnum() or ch in '-._' else '_' for ch in name)}.txt", "w").write(out)
     json.dump({"label": LABEL, "image": IMAGE, "results": RES}, open(f"{OUT}/results.json", "w"), indent=1)
 
 
@@ -54,12 +54,12 @@ def start(name, image, opts="", cmd=""):
     first = sh(f"docker logs --tail 30 {name}")[1]
     print("first start ended:", out[-300:], first)
     sh(f"docker rm -f {name}")
-    rc, out = sh(base + f"-e UNSLOTH_ALLOW_CPU=1 {image} {cmd}", 3000)
+    rc, out = sh(base + f"-e UNSLOTH_ALLOW_CPU=1 -e UNSLOTH_SKIP_GPU_CHECK=1 {image} {cmd}", 3000)
     time.sleep(15)
     if sh(f"docker inspect -f '{{{{.State.Running}}}}' {name}")[1].strip() != "true":
         note(f"container {name} starts", False, 0, out + sh(f"docker logs --tail 60 {name}")[1], 60)
         finish()
-    return "UNSLOTH_ALLOW_CPU=1"
+    return "UNSLOTH_ALLOW_CPU=1 UNSLOTH_SKIP_GPU_CHECK=1"
 
 
 def health(name, c, secs=420):
@@ -331,5 +331,94 @@ def finish():
     sys.exit(1 if bad else 0)
 
 
-{"image": image, "symlink": symlink, "update": update}[MODE]()
+def routes():
+    """Routes that may replace PyTorch in Studio's environment, each in a fresh container of the published image."""
+    ref = EXTRA[0]
+    clone = f"[ -d /root/u ] || {{ git init -q /root/u && cd /root/u && git fetch -q --depth 1 https://github.com/unslothai/unsloth {ref} && git checkout -q FETCH_HEAD; }}"
+    stu = f"{STU}/bin/unsloth studio update --local"
+    for label, env, cmd in (
+        ("main with cu130 pinned", "-e UNSLOTH_TORCH_INDEX_FAMILY=cu130 -e STUDIO_LOCAL_REPO=/root/u", stu),
+        ("installer again", "", "bash /root/u/install.sh"),
+        ("installer again with cu130 pinned", "-e UNSLOTH_TORCH_INDEX_FAMILY=cu130", "bash /root/u/install.sh"),
+        ("release with cu130 pinned", "-e UNSLOTH_TORCH_INDEX_FAMILY=cu130", "unsloth studio update"),
+    ):
+        start("chkc", IMAGE)
+        health(f"{label} before", "chkc")
+        before = snap("chkc", BASE)
+        check(f"{label} clone", f"docker exec chkc bash -c '{clone}'")
+        sh("docker exec chkc supervisorctl stop studio")
+        check(label, f"docker exec {env} chkc {cmd} < /dev/null", 3000, info=True, tail=60)
+        base_same(f"{label} keeps the notebooks venv", "chkc", before)
+        check(f"{label} links after", LINKS.format(c="chkc"), info=True, tail=60)
+        codec_both(label, "chkc")
+        for tag, v in (("notebooks", BASE), ("studio", STU)):
+            inpy(f"{label} torch {tag}", f"{v}/bin/python", "import torch\nprint(torch.__version__, torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else 'no cudnn without a card')\nprint(torch.nn.Conv2d(3,8,3)(torch.rand(1,3,8,8)).shape, 'TORCH OK')", want="TORCH OK", c="chkc")
+        sh("docker exec chkc supervisorctl start studio")
+        health(f"{label} after", "chkc")
+        # a restart runs the linker again, which moves real folders on the home aside
+        sh("docker restart -t 150 chkc", 400)
+        health(f"{label} after a restart", "chkc")
+        check(f"{label} home", "docker exec chkc ls -la /opt/unsloth-studio; docker logs chkc 2>&1 | tail -30", info=True, tail=60)
+        sh("docker rm -f chkc")
+
+
+def hft():
+    """#26403: token preview of DeepSeek-OCR with the old variable: as published, after an update to the base, then to the head."""
+    start("chkc", IMAGE)
+    health("published", "chkc")
+    inpy("published: preview", f"{STU}/bin/python", PREVIEW, want="PREVIEW OK", c="chkc")
+    sh("docker exec chkc supervisorctl stop studio")
+    for name, ref in (("base", EXTRA[0]), ("head", EXTRA[1])):
+        check(f"{name}: clone", f"docker exec chkc bash -c 'git init -q /root/{name} && cd /root/{name} && git fetch -q --depth 1 https://github.com/unslothai/unsloth {ref} && git checkout -q FETCH_HEAD'")
+        check(f"{name}: update", f"docker exec -e STUDIO_LOCAL_REPO=/root/{name} chkc {STU}/bin/unsloth studio update --local", 3000, info=True, tail=30)
+        check(f"{name}: installed from", f"docker exec chkc bash -c '{BASE}/bin/uv pip list --python {STU}/bin/python 2>/dev/null | grep -i -E \"^unsloth |hf.transfer\"'", want=f"/root/{name}", tail=5)
+        code = PREVIEW.replace("/opt/unsloth-studio/src/studio/backend", f"/root/{name}/studio/backend")
+        assert code != PREVIEW
+        rc, out = sh(f"docker exec -i -w / chkc {STU}/bin/python -", 900, code)
+        broken = "package is not available" in out
+        note(f"{name}: preview " + ("fails as reported" if name == "base" else "loads"), broken if name == "base" else ("PREVIEW OK" in out and not broken), 0, out)
+    sh("docker exec chkc supervisorctl start studio")
+    health("head: Studio starts", "chkc")
+    inpy("head: chat", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}", c="chkc")
+
+
+def cli():
+    """`unsloth studio update` in the image: as published, then with the branch in the notebooks' environment, as the next image has it."""
+    sha, main = EXTRA
+    start("chkc", IMAGE)
+    health("published", "chkc")
+    before = snap("chkc", BASE)
+    check("published: unsloth studio update", "docker exec chkc unsloth studio update", 3000, info=True, tail=8)
+    base_same("published: update leaves the notebooks venv alone", "chkc", before, info=True)
+    start("chkc", IMAGE)
+    health("branch: start", "chkc")
+    check("branch: install into the notebooks venv", f"docker exec chkc {BASE}/bin/uv pip install -q --python {BASE}/bin/python --no-deps --reinstall-package unsloth 'unsloth @ git+https://github.com/unslothai/unsloth@{sha}' && docker exec chkc grep -c _DOCKER_UPDATER {BASE}/lib/python3.12/site-packages/unsloth_cli/commands/studio.py", 1800)
+    before = snap("chkc", BASE)
+    if ROCM:
+        check("branch: update names the image to pull", "docker exec chkc unsloth studio update; rc=$?; [ $rc = 1 ]", want="docker pull unsloth/unsloth-rocm")
+        base_same("branch: update leaves the notebooks venv alone", "chkc", before)
+        return
+    check("branch: unsloth studio update", "docker exec chkc unsloth studio update", 3000, want="Docker image: updating with unsloth-studio-update", tail=30)
+    check("branch: with a pinned CUDA version", "docker exec -e UNSLOTH_TORCH_INDEX_FAMILY=cu130 chkc unsloth studio update", 3000, want="own CUDA version", tail=30)
+    check("branch: as another user", "docker exec -u 1000 -e HOME=/tmp chkc unsloth studio update; rc=$?; [ $rc = 1 ]", want="docker exec -u root", tail=12)
+    base_same("branch: updates leave the notebooks venv alone", "chkc", before)
+    health("branch: Studio after the update", "chkc")
+    check("updater to main", f"docker exec chkc unsloth-studio-update --ref {main} --zoo-ref main", 3000, tail=40)
+    health("updater to main: Studio", "chkc")
+    check("updater to main: unmet requirements", f"docker exec -i -w / chkc {STU}/bin/python -", inp="import sys\nsys.path.insert(0,'/opt/unsloth-studio/src/studio')\nimport install_manifest as m\nprint('missing:', m.missing_requirements())", tail=5, info=True)
+    inpy("updater to main: chat", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}", c="chkc")
+    inpy("updater to main: tools", f"{STU}/bin/python", TOOLS, want="TOOLS OK", c="chkc")
+    codec_both("updater to main", "chkc")
+    base_same("updater to main leaves the notebooks venv alone", "chkc", before)
+    sh("docker exec chkc supervisorctl stop studio")
+    check("local: clone", f"docker exec chkc bash -c 'git init -q /root/cli && cd /root/cli && git fetch -q --depth 1 https://github.com/unslothai/unsloth {sha} && git checkout -q FETCH_HEAD'")
+    local = f"docker exec -e STUDIO_LOCAL_REPO=/root/cli chkc {STU}/bin/unsloth studio update --local"
+    check("local: first update, still the old command", local, 3000, info=True, tail=20)
+    check("local: second update, with the new check", local, 3000, tail=25)
+    base_same("local: updates leave the notebooks venv alone", "chkc", before)
+    sh("docker exec chkc supervisorctl start studio")
+    health("local: Studio", "chkc")
+
+
+{"image": image, "symlink": symlink, "update": update, "routes": routes, "hft": hft, "cli": cli}[MODE]()
 finish()
