@@ -1,7 +1,7 @@
 name: unused packages, real installs
 on: {push: {branches: [unused-packages]}}
 permissions: {contents: read}
-env: {HEAD_SHA: 612341f2eaaec5eaeb9631d006a471b728cdd8b9, BASE_SHA: fa1fd5b58bf9f4f6a43b9a5e128060f6b686d9c1, UNSLOTH_SKIP_AUTOSTART: '1'}
+env: {HEAD_SHA: c767ee71114a1bc363657f888ca398c0add57fbf, BASE_SHA: fa1fd5b58bf9f4f6a43b9a5e128060f6b686d9c1, UNSLOTH_SKIP_AUTOSTART: '1'}
 jobs:
   windows:
     strategy: {fail-fast: false, matrix: {os: [windows-latest, windows-11-arm], mode: [new, update]}}
