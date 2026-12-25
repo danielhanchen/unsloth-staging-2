@@ -1,0 +1,72 @@
+name: Docker image check
+on:
+  push:
+    branches: ['docker-check-ci*']
+permissions:
+  contents: read
+env:
+  MAIN: 599a682c43e60ab165166127de1c90fd7d484d7a
+  OPEN: 2a71ea9c6b545b3e27c18274740c254aa3b7add0
+  ZOO: c16329044bc5ae108b7b5ddb135748aabbe1f8fa
+jobs:
+  check:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: symlink-amd64, runner: ubuntu-latest, mode: symlink, image: 'unsloth/unsloth:v0.1.942-beta'}
+          - {label: update-main-amd64, runner: ubuntu-latest, mode: update, image: 'unsloth/unsloth:v0.1.942-beta', ref: MAIN}
+          - {label: update-open-amd64, runner: ubuntu-latest, mode: update, image: 'unsloth/unsloth:v0.1.942-beta', ref: OPEN}
+          - {label: nightly-amd64, runner: ubuntu-latest, mode: image, image: 'unsloth/unsloth:nightly-2026.12.24'}
+          - {label: nightly-arm64, runner: ubuntu-24.04-arm, mode: image, image: 'unsloth/unsloth:nightly-2026.12.24'}
+          - {label: main-amd64, runner: ubuntu-latest, mode: image, build: nvidia, ref: MAIN, old: 'unsloth/unsloth:v0.1.942-beta'}
+          - {label: open-amd64, runner: ubuntu-latest, mode: image, build: nvidia, ref: OPEN}
+          - {label: main-arm64, runner: ubuntu-24.04-arm, mode: image, build: nvidia, ref: MAIN}
+          - {label: open-arm64, runner: ubuntu-24.04-arm, mode: image, build: nvidia, ref: OPEN}
+          - {label: release-rocm, runner: ubuntu-latest, mode: image, image: 'unsloth/unsloth-rocm:v0.1.942-beta-studio'}
+          - {label: main-rocm, runner: ubuntu-latest, mode: image, build: rocm, ref: MAIN}
+          - {label: open-rocm, runner: ubuntu-latest, mode: image, build: rocm, ref: OPEN}
+    env:
+      REFNAME: ${{ matrix.ref }}
+      LABEL: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Reclaim disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache "$AGENT_TOOLSDIRECTORY" /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules /usr/local/julia* /opt/microsoft /usr/share/miniconda /opt/az /usr/local/share/boost /usr/local/share/chromium || true
+          df -h / ; docker version | grep -i version; docker info | grep -i -E 'storage|root dir'; mkdir -p out
+          [ -z "$REFNAME" ] || echo "SHA=${!REFNAME}" >> "$GITHUB_ENV"
+      - name: Build core
+        if: matrix.build
+        run: |
+          set -o pipefail
+          git init -q /tmp/src && cd /tmp/src && git fetch -q --depth 1 https://github.com/unslothai/unsloth "$SHA" && git checkout -q FETCH_HEAD
+          TAG="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/unslothai/llama.cpp/releases/latest | sed -n 's#.*/releases/tag/##p')"; test -n "$TAG"
+          echo "LLAMA=$TAG" >> "$GITHUB_ENV"
+          if [ '${{ matrix.build }}' = rocm ]; then
+            docker build --progress plain -f docker/Dockerfile.rocm -t chk:core --build-arg UNSLOTH_REF="$SHA" --build-arg UNSLOTH_ZOO_REF="$ZOO" docker
+          else
+            docker build --progress plain -f docker/Dockerfile -t chk:core --build-arg UNSLOTH_REF="$SHA" --build-arg UNSLOTH_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG="$TAG" docker
+          fi 2>&1 | tee "$GITHUB_WORKSPACE/out/build_core.log"
+          docker image inspect -f '{{.Size}}' chk:core; df -h /
+      - name: Build studio
+        if: matrix.build
+        run: |
+          set -o pipefail
+          cd /tmp/src
+          F=docker/Dockerfile.studio; [ '${{ matrix.build }}' = rocm ] && F=docker/Dockerfile.studio-rocm
+          docker build --progress plain -f $F -t chk:studio --build-arg BASE_IMAGE=chk:core --build-arg UNSLOTH_STUDIO_REF="$SHA" --build-arg UNSLOTH_STUDIO_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG="$LLAMA" docker 2>&1 | tee "$GITHUB_WORKSPACE/out/build_studio.log"
+          docker builder prune -af | tail -1; df -h /
+      - name: Checks
+        run: python3 -u chk.py ${{ matrix.mode }} '${{ matrix.image || 'chk:studio' }}' '${{ matrix.label }}' ${{ matrix.old }} $SHA_ARG
+        env:
+          SHA_ARG: ${{ matrix.mode == 'update' && (matrix.ref == 'MAIN' && '599a682c43e60ab165166127de1c90fd7d484d7a' || '2a71ea9c6b545b3e27c18274740c254aa3b7add0') || '' }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: docker-check-${{ matrix.label }}
+          path: out
+          retention-days: 7
