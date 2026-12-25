@@ -301,6 +301,9 @@ def update():
         "cli release": "docker exec chkc supervisorctl stop studio; docker exec chkc unsloth studio update; rc=$?; docker exec chkc supervisorctl start studio; exit $rc",
         "cli local": f"docker exec chkc supervisorctl stop studio; docker exec chkc bash -c '[ -d /tmp/u ] || {{ {clone}; }}' && docker exec -e STUDIO_LOCAL_REPO=/tmp/u chkc {STU}/bin/unsloth studio update --local; rc=$?; docker exec chkc supervisorctl start studio; exit $rc",
     }
+    if EXTRA[1:]:
+        routes = {k: v for k, v in routes.items() if k.replace(" ", "-") in EXTRA[1:]}
+        assert routes
     for label, cmd in routes.items():
         start("chkc", IMAGE)
         health(f"{label} before", "chkc")
@@ -309,6 +312,7 @@ def update():
         for n in (1, 2):
             check(f"{label} run {n}", cmd, 3000, tail=45)
             base_same(f"{label} run {n} keeps the base venv", "chkc", before)
+            check(f"{label} run {n} nvidia-npp left Studio only", f"docker exec chkc bash -c '{BASE}/bin/uv pip list --python {STU}/bin/python 2>/dev/null | grep -i -E \"npp|torchcodec\"; ls {STU}/lib/python3.12/site-packages/nvidia/; ls -l {BASE}/lib/python3.12/site-packages/nvidia/npp/lib/libnppicc.so.12 && ! {BASE}/bin/uv pip list --python {STU}/bin/python 2>/dev/null | grep -q npp'")
             inpy(f"{label} packages after {n}", f"{STU}/bin/python", FREEZE, info=True, tail=1)
         check(f"{label} links after", LINKS.format(c="chkc"), info=True, tail=50)
         health(f"{label} after", "chkc")
