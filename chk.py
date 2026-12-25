@@ -46,7 +46,7 @@ def inpy(name, py, code, timeout=900, env="", c="c", **k):
 
 def start(name, image, opts="", cmd=""):
     sh(f"docker rm -f {name}")
-    base = f"docker run -d --name {name} -e UNSLOTH_STUDIO_PASSWORD={PW} -e JUPYTER_PASSWORD={PW} {opts} "
+    base = f"docker run -d --name {name} -e UNSLOTH_STUDIO_PASSWORD={PW} -e JUPYTER_PASSWORD={PW} -e HF_HUB_ENABLE_HF_TRANSFER=1 {opts} "
     rc, out = sh(base + f"{image} {cmd}", 3000)
     time.sleep(15)
     if sh(f"docker inspect -f '{{{{.State.Running}}}}' {name}")[1].strip() == "true":
@@ -159,6 +159,50 @@ assert "COW cowsay" in txt and "FIG" in txt; print("NOTEBOOK OK")
 '''
 
 
+SIDE = r'''
+import glob, os, subprocess, sys
+base = sys.prefix == "/opt/unsloth-venv"
+if not base:  # Studio installs this one when a DeepSeek-OCR model is first used
+    sys.path.insert(0, "/opt/unsloth-studio/src/studio/backend")
+    from utils import transformers_version as tv
+    print("4.57 tier:", tv._ensure_venv_t4_457_exists())
+dirs = sorted(glob.glob("/opt/unsloth-venv/tf-sidecars/t_*") if base else glob.glob("/opt/unsloth-studio/.venv_t*"))
+print("sidecars:", [os.path.basename(d) for d in dirs])
+get = """
+import os, tempfile
+from importlib.util import find_spec
+from huggingface_hub import hf_hub_download, __version__ as v
+print('flag', os.environ.get('HF_HUB_ENABLE_HF_TRANSFER'), 'hub', v, 'hf_transfer', bool(find_spec('hf_transfer')), end=' ')
+hf_hub_download('unsloth/gemma-3-270m-it', 'tokenizer_config.json', cache_dir=tempfile.mkdtemp())
+"""
+bad = []
+for d in dirs:
+    for how, first in (("hub alone", ""), ("after import unsloth", "import unsloth\n"), ("tokenizer", None)):
+        code = first + get if first is not None else "import transformers\nprint(transformers.__version__, end=' ')\nfrom transformers import AutoTokenizer\nAutoTokenizer.from_pretrained('unsloth/gemma-3-270m-it')"
+        env = dict(os.environ, PYTHONPATH=d, HF_HUB_ENABLE_HF_TRANSFER="1", UNSLOTH_ALLOW_CPU="1", HF_HOME="/tmp/side" + os.path.basename(d) + how.replace(" ", ""))
+        p = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True, cwd="/")
+        last = (p.stderr.strip().splitlines() or [""])[-1][:170] if p.returncode else ""
+        print("OK  " if not p.returncode else "FAIL", os.path.basename(d), "|", how, "|", (p.stdout.strip().splitlines() or [""])[-1][:150], last)
+        if p.returncode: bad.append((os.path.basename(d), how))
+print("BROKEN:", bad); assert not bad; print("SIDECARS OK")
+'''
+
+
+PREVIEW = r'''
+import os, sys, tempfile
+os.environ["HF_HOME"] = tempfile.mkdtemp(); os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+sys.path.insert(0, "/opt/unsloth-studio/src/studio/backend")
+import queue
+from core.training.token_preview_worker import run_token_preview_process
+c, r = queue.Queue(), queue.Queue()
+c.put({"id": 1, "op": "preview"}); c.put({"op": "shutdown"})
+run_token_preview_process(cmd_queue=c, resp_queue=r, config={"model_name": "unsloth/DeepSeek-OCR"})
+a = r.get(timeout=5); print(str(a)[:900])
+import huggingface_hub; print("hub", huggingface_hub.__version__)
+assert "Could not load the tokenizer" not in str(a); print("PREVIEW OK")
+'''
+
+
 def codec_both(tag, c):
     for n, v in (("base", BASE), ("studio", STU)):
         inpy(f"{tag} torchcodec {n}", f"{v}/bin/python", CODEC, want="CODEC OK", c=c)
@@ -178,11 +222,13 @@ def image():
         for cmd in ("train", "export", "chat", "inference", "studio"):
             check(f"cli {cmd} {n}", f"docker exec -e UNSLOTH_ALLOW_CPU=1 c {v}/bin/unsloth {cmd} --help", want="Usage", tail=3)
         inpy(f"hf download with HF_TRANSFER=1 {n}", py, HFT, want="DOWNLOAD OK", env="-e HF_HUB_ENABLE_HF_TRANSFER=1")
+        inpy(f"old variable in every sidecar {n}", py, SIDE, want="SIDECARS OK", timeout=1500, tail=40)
         inpy(f"torchcodec {n}", py, CODEC, want="CODEC OK", info=ROCM and n == "base")  # the ROCm base has none
     inpy("import vllm base", f"{BASE}/bin/python", "import vllm\nprint(vllm.__version__)\nfrom vllm import LLM, SamplingParams\nprint('VLLM OK')", want="VLLM OK", info=ROCM)
     inpy("import studio backend", f"{STU}/bin/python", "import studio.backend.main, studio\nprint(studio.__file__, 'BACKEND OK')", want="BACKEND OK")
     sm = "smoke_test_rocm" if ROCM else "smoke_test"
     inpy("smoke test imports", f"{BASE}/bin/python", f"import sys\nsys.path.insert(0,'/workspace')\nimport {sm} as s\ns.check_imports()\ns.check_unsloth_import()\nprint('SMOKE OK')", want="SMOKE OK", env="-e UNSLOTH_ALLOW_CPU=1")
+    inpy("token preview DeepSeek-OCR with the old variable", f"{STU}/bin/python", PREVIEW, want="PREVIEW OK")
     inpy("tools", f"{STU}/bin/python", TOOLS, want="TOOLS OK")
     inpy("gguf chat on cpu", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
     inpy("notebook pip cell", f"{BASE}/bin/python", NB, want="NOTEBOOK OK", env="-e UNSLOTH_ALLOW_CPU=1")
@@ -204,7 +250,15 @@ def volume(old):
     health(f"volume {tag} new image", "c")
     inpy(f"volume {tag} chat new", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
     check(f"volume {tag} listing", "docker exec c ls -la /opt/unsloth-studio; docker logs c 2>&1 | grep -i unsloth-studio | tail", info=True, tail=40)
-    sh("docker rm -f c")
+    sh("docker stop -t 150 c; docker rm c")
+    # a home as the images before the split left it: real code folders on the volume
+    check(f"volume {tag} pre-split home", f"docker run --rm -v vol:/opt/unsloth-studio --entrypoint bash {IMAGE} -c '/usr/local/bin/unsloth-studio-home --restore && ls -la /opt/unsloth-studio && test ! -L /opt/unsloth-studio/src'", 2400, tail=30)
+    bare("ref"); want = snap("ref", BASE); sh("docker rm -f ref")
+    start("c", IMAGE, "-v vol:/opt/unsloth-studio")
+    health(f"volume {tag} pre-split home new image", "c")
+    inpy(f"volume {tag} pre-split chat", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
+    base_same(f"volume {tag} pre-split keeps the base venv", "c", want)
+    sh("docker rm -f c; docker volume rm vol")
 
 
 UVU = f"docker exec {{c}} {BASE}/bin/uv pip uninstall --python {STU}/bin/python {{p}}"
@@ -218,7 +272,7 @@ def symlink():
     for label, cmd in {
         "uv uninstall npp": UVU.format(c="s", p="nvidia-npp-cu12"),
         "pip uninstall npp": f"docker exec s {STU}/bin/python -m pip uninstall -y nvidia-npp-cu12",
-        "uv uninstall cublas": UVU.format(c="s", p="nvidia-cublas-cu12"),
+        "uv uninstall cudnn": UVU.format(c="s", p="nvidia-cudnn-cu12"),
         "uv reinstall npp": f"docker exec s {BASE}/bin/uv pip install --python {STU}/bin/python --no-deps --reinstall nvidia-npp-cu12",
         "pip reinstall npp": f"docker exec s {STU}/bin/python -m pip install --no-deps --force-reinstall nvidia-npp-cu12",
     }.items():
@@ -240,6 +294,7 @@ def update():
         "helper ref": f"docker exec c unsloth-studio-update --ref {ref} --zoo-ref main",
         "helper ref with deps": f"docker exec c unsloth-studio-update --ref {ref} --zoo-ref main --with-deps",
         "helper release": "docker exec c unsloth-studio-update",
+        "cli release": "docker exec c supervisorctl stop studio; docker exec c unsloth studio update; rc=$?; docker exec c supervisorctl start studio; exit $rc",
         "cli local": f"docker exec c supervisorctl stop studio; docker exec c bash -c '[ -d /tmp/u ] || {{ {clone}; }}' && docker exec -e STUDIO_LOCAL_REPO=/tmp/u c {STU}/bin/unsloth studio update --local; rc=$?; docker exec c supervisorctl start studio; exit $rc",
     }
     for label, cmd in routes.items():
