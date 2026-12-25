@@ -1,6 +1,6 @@
-name: SmartScreen now
-on: {push: {branches: [safe-now-ages]}}
-permissions: {contents: read}
+name: SmartScreen by age
+on: {push: {branches: [ss-age]}}
+permissions: {contents: write}
 jobs:
   ages:
     strategy: {fail-fast: false, matrix: {os: [windows-2025]}}
