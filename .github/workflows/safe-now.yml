@@ -1,5 +1,5 @@
 name: release 2026.12.17 with Smart App Control
-on: {push: {branches: [main-sac17]}}
+on: {push: {branches: [main-sac17b]}}
 permissions: {contents: read}
 jobs:
   run:
@@ -16,6 +16,8 @@ jobs:
       - name: Install main
         shell: pwsh
         run: |
+          # As on a user's PC with Smart App Control on, where the installer takes the signed Python. Enforced only from the next step: Git here is refused by it.
+          Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -Value 1 -Type DWord
           $t = Get-Date
           Set-Location C:\u; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT install exit $LASTEXITCODE"
           & $env:GITHUB_WORKSPACE\events.ps1 install $t
