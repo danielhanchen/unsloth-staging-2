@@ -1,0 +1,236 @@
+diff --git a/tests/test_bf16_exact_sums.py b/tests/test_bf16_exact_sums.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b542e141a729af3b5660a1fbb52fc30671b7f16
+--- /dev/null
++++ b/tests/test_bf16_exact_sums.py
+@@ -0,0 +1,121 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""RTX 50: the base product that joins an already written LoRA term keeps exact partial sums, and only that product."""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++from real_accelerator import has_real_cuda
++
++from unsloth.kernels import fast_lora as FL, utils as U
++
++MATMUL = torch.backends.cuda.matmul
++
++
++@pytest.fixture
++def reduced():
++    before = MATMUL.allow_bf16_reduced_precision_reduction
++    MATMUL.allow_bf16_reduced_precision_reduction = True
++    yield
++    MATMUL.allow_bf16_reduced_precision_reduction = before
++
++
++class _Out:
++    """Stands for a bf16 tensor on cuda:0; notes the switch while the product runs."""
++
++    dtype, is_cuda, device = torch.bfloat16, True, SimpleNamespace(index = 0)
++
++    def __init__(self, fail = False):
++        self.seen, self.fail = [], fail
++
++    def addmm_(self, X, Wt):
++        self.seen.append(MATMUL.allow_bf16_reduced_precision_reduction)
++        if self.fail:
++            raise RuntimeError("out of memory")
++        return self
++
++
++def _card(
++    monkeypatch,
++    name,
++    capability,
++    rocm = False,
++):
++    monkeypatch.setattr(U, "_EXACT_SUMS_DEVICE", {})
++    monkeypatch.setattr(U, "_is_rocm_torch", lambda torch: rocm)
++    monkeypatch.setattr(torch.version, "cuda", "13.0")
++    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device = None: name)
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: capability)
++
++
++@pytest.mark.parametrize(
++    "name, capability, rocm, during",
++    [
++        ("NVIDIA GeForce RTX 5060 Ti", (12, 0), False, False),
++        ("NVIDIA RTX PRO 6000 Blackwell", (12, 0), False, True),
++        ("NVIDIA GeForce RTX 4090", (8, 9), False, True),
++        ("AMD Radeon RX 9070 XT", (12, 0), True, True),
++    ],
++)
++def test_only_rtx_50_and_only_during_the_product(
++    monkeypatch, reduced, name, capability, rocm, during
++):
++    _card(monkeypatch, name, capability, rocm)
++    out = _Out()
++    assert U.add_product_(out, None, None) is out and out.seen == [during]
++    assert MATMUL.allow_bf16_reduced_precision_reduction is True
++    out = _Out(fail = True)
++    with pytest.raises(RuntimeError):
++        U.add_product_(out, None, None)
++    assert MATMUL.allow_bf16_reduced_precision_reduction is True
++
++
++def test_the_variable_and_the_users_own_setting(monkeypatch, reduced):
++    _card(monkeypatch, "NVIDIA GeForce RTX 5080", (12, 0))
++    monkeypatch.setattr(U, "_REDUCED_SUMS_WANTED", True)
++    out = _Out()
++    U.add_product_(out, None, None)
++    assert out.seen == [True]
++    _card(monkeypatch, "NVIDIA GeForce RTX 5080", (12, 0))
++    monkeypatch.setattr(U, "_REDUCED_SUMS_WANTED", False)
++    MATMUL.allow_bf16_reduced_precision_reduction = False
++    U.add_product_(out, None, None)
++    assert out.seen == [True, False]
++    assert MATMUL.allow_bf16_reduced_precision_reduction is False
++
++
++@pytest.mark.parametrize("compiled", [False, True])
++def test_forward_and_input_gradient_go_through_it(monkeypatch, compiled):
++    calls, product = [], U.add_product_
++    monkeypatch.setattr(
++        U, "add_product_", lambda out, X, Wt: calls.append(1) or product(out, X, Wt)
++    )
++    W = torch.randn(64, 128, dtype = torch.bfloat16)
++    A, B = (torch.nn.Parameter(torch.randn(*s)) for s in ((8, 128), (64, 8)))
++
++    def layer(x):
++        return FL._apply(FL.LoRA_W, x, W, None, A, B, 2.0)
++
++    x = torch.randn(1, 40, 128, dtype = torch.bfloat16, requires_grad = True)
++    y = (torch.compile(layer, backend = "aot_eager") if compiled else layer)(x)
++    y.sum().backward()
++    assert len(calls) == 2 and x.grad is not None
++
++
++@pytest.mark.skipif(not has_real_cuda(), reason = "needs a GPU")
++@pytest.mark.parametrize("rows", [64, 96, 256])
++def test_a_small_lora_counts_once(rows):
++    if not torch.cuda.is_bf16_supported(False):
++        pytest.skip("no bf16")
++    g = torch.Generator("cuda").manual_seed(0)
++    X, W = (
++        torch.randn(*s, generator = g, device = "cuda").to(torch.bfloat16)
++        for s in ((rows, 4096), (4096, 4096))
++    )
++    base = X.float() @ W.float().t()
++    lora = torch.randn(base.shape, generator = g, device = "cuda")
++    lora = (lora * (2e-4 * base.norm() / lora.norm())).to(torch.bfloat16)
++    out = U.add_product_(lora.clone(), X, W.t()).float()
++    kept = ((out - base) * lora.float()).sum() / lora.float().square().sum()
++    assert abs(kept.item() - 1) < 0.1
+diff --git a/unsloth/kernels/dequant_cache.py b/unsloth/kernels/dequant_cache.py
+index c72a7e97646c1d2a0121162cd35ffbbdc879959d..ee460f15d32ad6f0cc9895a77d0b130e25b25569 100644
+--- a/unsloth/kernels/dequant_cache.py
++++ b/unsloth/kernels/dequant_cache.py
+@@ -857,7 +857,9 @@ def _addmm_impl(
+     if Wd.dtype != out.dtype:
+         # NF4 decodes to the quant state's dtype, and in-place addmm_ needs matching dtypes (autocast skips it).
+         Wd = Wd.to(out.dtype)
+-    out.addmm_(X, Wd.t())
++    from .utils import add_product_
++
++    add_product_(out, X, Wd.t())
+ 
+ 
+ _HAS_OPS = False
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 3fcd87db476c46fa72a4697f3d521ef8f63f93a7..f75dfe9f203787331564a6f7ceacfc29fec5f08f 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -2732,6 +2732,45 @@ def _lora_16bit_autocast_swap(X, W, W_quant):
+     return base is X.dtype
+ 
+ 
++_REDUCED_SUMS_WANTED = os.environ.get("UNSLOTH_BF16_REDUCED_SUMS", "0") == "1"
++_EXACT_SUMS_DEVICE = {}
++
++
++def _exact_sums_pay(device):
++    """RTX 50: a bf16 product whose partial sums are rounded to bf16 as well (PyTorch's default) is 1.4 times less exact
++    for batches of 24 to 384 tokens, and a small LoRA below it counts up to 2.5 times. It saves no time there (RTX 5060 Ti
++    and RTX 5090, 1 to 2,048 tokens). UNSLOTH_BF16_REDUCED_SUMS=1 keeps the default."""
++    exact = _EXACT_SUMS_DEVICE.get(device.index)
++    if exact is None:
++        exact = (
++            not _REDUCED_SUMS_WANTED
++            and torch.version.cuda is not None
++            and not _is_rocm_torch(torch)
++            and tuple(torch.cuda.get_device_capability(device)) == (12, 0)
++            and _is_geforce_device(device)
++            and hasattr(torch._C, "_set_cublas_allow_bf16_reduced_precision_reduction")
++        )
++        _EXACT_SUMS_DEVICE[device.index] = exact
++    return exact
++
++
++def add_product_(out, X, Wt):
++    """out += X @ Wt where `out` already holds the LoRA term. Never called while tracing."""
++    if out.dtype is not torch.bfloat16 or not out.is_cuda or not _exact_sums_pay(out.device):
++        return out.addmm_(X, Wt)
++    before = torch._C._get_cublas_allow_bf16_reduced_precision_reduction()
++    if type(before) is not tuple:
++        before = (before,)  # newer torch adds a second value: whether split K is allowed at all
++    if not before[0]:
++        return out.addmm_(X, Wt)
++    set_reduction = torch._C._set_cublas_allow_bf16_reduced_precision_reduction
++    set_reduction(False, *before[1:])
++    try:
++        return out.addmm_(X, Wt)
++    finally:
++        set_reduction(*before)
++
++
+ def _lora_first_addmm(X, Wt, XA, Bt, alpha):
+     # alpha * XA @ Bt into a fresh buffer (beta 0 never reads it), then the base GEMM accumulates onto it.
+     # Wrapped tensors only exist inside an active torch.func transform.
+@@ -2742,7 +2781,7 @@ def _lora_first_addmm(X, Wt, XA, Bt, alpha):
+         return out if out.dtype is X.dtype else out.to(X.dtype)
+     out = torch.empty((X.shape[0], Wt.shape[1]), dtype = X.dtype, device = X.device)
+     # Both updates mutate the plain buffer; a subclass operand's returned type is kept for the result.
+-    return _accumulated(out.addmm_(XA, Bt, alpha = alpha, beta = 0), out.addmm_(X, Wt))
++    return _accumulated(out.addmm_(XA, Bt, alpha = alpha, beta = 0), add_product_(out, X, Wt))
+ 
+ 
+ def _accumulated(lora_out, base_out):
+@@ -2759,7 +2798,10 @@ if _HAS_ADDMM_OP:
+     def _addmm_op(
+         out: torch.Tensor, A: torch.Tensor, B: torch.Tensor, alpha: float, beta: float
+     ) -> None:
+-        out.addmm_(A, B, alpha = alpha, beta = beta)
++        if alpha == 1 and beta == 1:
++            add_product_(out, A, B)
++        else:
++            out.addmm_(A, B, alpha = alpha, beta = beta)
+ 
+     # Traced fused LoRA order as one opaque op, so Inductor does not copy the rank-r term into a new
+     # output before the base GEMM. Returns a new tensor, so a saved output aliases nothing.
+@@ -2844,6 +2886,13 @@ def addmm_(
+     ):
+         torch.ops.unsloth.addmm_(out, A, B, alpha, beta)
+         return out
++    if (
++        type(alpha) in (int, float)
++        and alpha == 1
++        and beta == 1
++        and not torch.compiler.is_compiling()
++    ):
++        return add_product_(out, A, B)
+     return out.addmm_(A, B, alpha = alpha, beta = beta)
+ 
+ 
+@@ -3092,7 +3141,7 @@ def matmul_lora(
+                     dtype = dtype,
+                     rows = X.shape[0],
+                 )
+-            out = _accumulated(addmm_(out, XA, B, alpha = s, beta = 0), out.addmm_(X, W.t()))
++            out = _accumulated(addmm_(out, XA, B, alpha = s, beta = 0), add_product_(out, X, W.t()))
+         elif (
+             W_quant is not None
+             and _HAS_LORA_FIRST_OP

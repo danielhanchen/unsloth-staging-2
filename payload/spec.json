@@ -1,0 +1,126 @@
+{
+ "arms": [
+  {
+   "pkg": "unsloth",
+   "url": "https://github.com/unslothai/unsloth",
+   "sha": "8b71503014298b88ae702a1848806dbd7c7dc1ad"
+  },
+  {
+   "pkg": "unsloth",
+   "url": "https://github.com/unslothai/unsloth",
+   "sha": "8b71503014298b88ae702a1848806dbd7c7dc1ad",
+   "patch": "arm1.patch"
+  }
+ ],
+ "with": [
+  {
+   "pkg": "unsloth_zoo",
+   "url": "https://github.com/unslothai/unsloth-zoo",
+   "sha": "523af8f1ed175e463a8ecf846195c132b6e55419"
+  }
+ ],
+ "envs": [
+  [
+   "transformers==5.27.1"
+  ],
+  [
+   "transformers==4.57.6",
+   "peft==0.18.0",
+   "trl==0.24.0",
+   "torchao==0.16.0"
+  ]
+ ],
+ "shards": [
+  [
+   "tests/test_bf16_exact_sums.py",
+   "tests/test_dequant_cache_block_swap_slot.py",
+   "tests/test_dequant_cache_compiled_step_hook.py",
+   "tests/test_fast_lora_cast_cache.py",
+   "tests/test_fast_lora_retained_graph.py",
+   "tests/test_fused_lora_dropout_bias.py",
+   "tests/test_fused_lora_dropout_bias_compile_memory.py",
+   "tests/test_fused_lora_fp32_master_autocast.py",
+   "tests/test_fused_lora_frozen_factor_grads.py",
+   "tests/test_fused_lora_input_shapes.py",
+   "tests/test_fused_lora_peft_bias.py",
+   "tests/test_fused_lora_peft_fallbacks.py",
+   "tests/test_fused_lora_unloaded_trainable_base.py",
+   "tests/test_lora_first_addmm_op.py",
+   "tests/test_lora_fused_passes.py",
+   "tests/test_lora_traced_inplace.py",
+   "tests/test_qlora_notice_with_quantization_config.py"
+  ]
+ ],
+ "opts": [],
+ "reqs": [
+  "typer>=0.19.0,<0.29",
+  "rich",
+  "pydantic",
+  "pyyaml",
+  "json5>=0.9.25",
+  "nest-asyncio",
+  "huggingface-hub>=0.34.0",
+  "structlog>=24.1.0",
+  "click>=8.0",
+  "certifi>=2026.10.19",
+  "pyarrow<24 ; sys_platform == 'win32' and platform_machine != 'ARM64'",
+  "wheel>=0.42.0",
+  "packaging",
+  "numpy",
+  "tqdm",
+  "psutil",
+  "protobuf",
+  "sentencepiece>=0.2.0,<0.2.3 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+  "sentencepiece>=0.2.0 ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<=5.2.0",
+  "accelerate>=0.34.1",
+  "peft>=0.18.0,!=0.11.0",
+  "huggingface_hub>=0.34.0",
+  "hf_transfer ; sys_platform != 'win32' or platform_machine != 'ARM64'",
+  "diffusers>=0.39.0 ; python_version >= '3.10'",
+  "diffusers ; python_version < '3.10'",
+  "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
+  "trl>=0.18.2,!=0.19.0,<=1.20.0",
+  "sentence-transformers",
+  "torch>=2.4.0,<2.17.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "torchao>=0.13.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "triton>=3.0.0 ; ('linux' in sys_platform)",
+  "accelerate>=0.34.1 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "trl>=0.18.2,!=0.19.0,<=1.20.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "peft>=0.18.0,!=0.11.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "cut_cross_entropy ; python_version >= '3.10' and (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "einops ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "mlx==0.33.0 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and python_version >= '3.11' and '23.' not in platform_release",
+  "mlx==0.32.5 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and (python_version < '3.11' or '23.' in platform_release)",
+  "mlx-lm>=0.31.3,<=0.32.2 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
+  "mlx-vlm>=0.6.4,<=0.8.6 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
+  "packaging>=24.1",
+  "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
+  "sentencepiece>=0.2.0",
+  "pillow",
+  "regex",
+  "msgspec",
+  "typing_extensions",
+  "filelock",
+  "requests>=2.32.4",
+  "torch",
+  "torchvision",
+  "torchao",
+  "bitsandbytes",
+  "transformers",
+  "trl",
+  "peft",
+  "accelerate",
+  "einops",
+  "gguf>=0.19",
+  "compressed-tensors",
+  "datasets",
+  "timm",
+  "pytest>=8,<9.2",
+  "pytest-xdist>=3"
+ ],
+ "timeout_min": 45,
+ "alone_min": 15,
+ "batch": 0,
+ "procs": 3
+}
