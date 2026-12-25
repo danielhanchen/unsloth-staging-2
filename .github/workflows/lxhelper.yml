@@ -37,3 +37,15 @@ jobs:
           printf 'static int f(){return 0;}\nint hipDriverGetVersion(int*v){*v=70000000;return 0;}\nint hipGetProcAddress(const char*s,void**p){*p=f;return 0;}\n' > hip.c
           gcc -shared -fPIC -o stubs/libamdhip64.so hip.c
       - run: docker run --rm -v "$PWD:/w:ro" ${{ matrix.image }} bash /w/in.sh
+  zig:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, ubuntu-24.04-arm]}}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Studio's way without a compiler (ziglang), with a stand-in for the driver
+        run: |
+          mkdir stubs
+          sort -u names.txt | sed 's/.*/int &(){return 0;}/' > cuda.c
+          gcc -shared -fPIC -o stubs/libcuda.so.1 -Wl,-soname,libcuda.so.1 cuda.c
+          docker run --rm -v "$PWD:/w:ro" ubuntu:24.04 bash /w/zig.sh
