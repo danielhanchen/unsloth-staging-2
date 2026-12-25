@@ -167,6 +167,27 @@ def test_the_pass_removes_reports_and_remembers(venv, stack, monkeypatch, capsys
     assert "jiwer" in settled and "mammoth" not in settled, "a failed one is tried next time"
 
 
+@pytest.mark.parametrize("name, said", [("bitsandbytes", True), ("jiwer", False)])
+def test_who_needs_bitsandbytes_for_his_own_script_is_told_once(
+    venv, stack, monkeypatch, capsys, name, said
+):
+    monkeypatch.setattr(im, "DROPPED_PACKAGES", (name,))
+    monkeypatch.setattr(stack, "REQ_ROOT", venv.requirements)
+    monkeypatch.setattr(stack, "_uninstall_distribution", lambda name: True)
+    venv.add(name)
+    stack._remove_dropped_packages(LAST_PASS * 1000)
+    assert ("imports bitsandbytes without Unsloth" in capsys.readouterr().out) == said
+    stack._remove_dropped_packages(LAST_PASS * 1000)
+    assert capsys.readouterr().out == ""
+
+
+def test_bitsandbytes_leaves_only_on_windows_and_only_when_unsloth_does_not_require_it(venv):
+    assert ("bitsandbytes" in im.DROPPED_PACKAGES) == (sys.platform == "win32")
+    venv.add("bitsandbytes")
+    venv.add("unsloth", "bitsandbytes>=0.45.5")
+    assert venv.ask()[0] == []
+
+
 def test_a_failure_never_reaches_the_user(venv, stack, monkeypatch, capsys):
     monkeypatch.setattr(stack.install_manifest, "dropped_packages", lambda *a: 1 / 0)
     stack._remove_dropped_packages(LAST_PASS * 1000)

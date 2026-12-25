@@ -77,6 +77,7 @@ DROPPED_PACKAGES: Tuple[str, ...] = (
     *("standard-aifc", "standard-chunk", "standard-sunau"),
     *("inflect", "markdown2", "pystoi", "torch-stoi"),
     *("prompt-toolkit", "contourpy", "msgspec", "hf-transfer"),
+    *(("bitsandbytes",) if sys.platform == "win32" else ()),
 )
 # Installed with --no-deps: what these declare but Studio leaves out does not keep a dropped package.
 NO_DEPS_REQUIREMENT_FILES: Tuple[str, ...] = ("extras-no-deps.txt", "single-env/data-designer.txt")

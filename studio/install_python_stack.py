@@ -5385,6 +5385,10 @@ def _remove_dropped_packages(last_pass_ms: "float | None") -> None:
         return
     if removed:
         _note(f"removed packages Studio no longer uses: {', '.join(removed)}")
+    if "bitsandbytes" in removed:
+        _note(
+            "a script of yours that imports bitsandbytes without Unsloth needs it installed again"
+        )
 
 
 def _resident_xformers_build_torch() -> "str | None":
