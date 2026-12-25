@@ -4,6 +4,7 @@ on:
     branches: ['docker-check-ci*']
 permissions:
   contents: read
+  packages: write
 env:
   MAIN: 599a682c43e60ab165166127de1c90fd7d484d7a
   OPEN: 2a71ea9c6b545b3e27c18274740c254aa3b7add0
@@ -70,3 +71,12 @@ jobs:
           name: docker-check-${{ matrix.label }}
           path: out
           retention-days: 7
+      - name: Image for the graphics card tests
+        if: ${{ !cancelled() && env.LLAMA && (matrix.label == 'main-amd64' || matrix.label == 'main-rocm') }}
+        env:
+          T: ${{ github.token }}
+        run: |
+          docker ps -aq | xargs -r docker rm -f >/dev/null
+          printf %s "$T" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          D=ghcr.io/danielhanchen/unsloth-staging-2-docker-check:${{ matrix.label }}
+          docker tag chk:studio "$D" && docker push -q "$D"
