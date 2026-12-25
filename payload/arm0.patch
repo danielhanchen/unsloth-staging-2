@@ -1,0 +1,331 @@
+diff --git a/tests/pk_measure_helper.py b/tests/pk_measure_helper.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c59dea1ee70c0b0a449eb05398d9e70e27e7fd83
+--- /dev/null
++++ b/tests/pk_measure_helper.py
+@@ -0,0 +1,53 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import sys, json, gc, logging, warnings; warnings.filterwarnings("ignore")
++import unsloth, torch, transformers
++from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES as NAMES
++from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++from unsloth import _packed_rows as PR; from unsloth.utils.packing import packing_boundary_blocker, splits_rows_per_document
++torch.set_num_threads(4); V = 160
++SMALL = dict(vocab_size=V, hidden_size=64, n_embd=64, d_model=64, word_embed_proj_dim=64, embedding_size=64, intermediate_size=128, ffn_dim=128, n_inner=128, d_ff=128, ffn_hidden_size=128, num_attention_heads=4, n_head=4, num_heads=4, decoder_attention_heads=4, encoder_attention_heads=4, num_key_value_heads=2, multi_query_group_num=2, head_dim=16, attention_head_size=16, max_position_embeddings=512, n_positions=512, n_ctx=512, seq_length=512,
++    num_experts=4, num_local_experts=4, n_routed_experts=4, moe_num_experts=4, num_experts_per_tok=2, moe_k=2, moe_top_k=2, moe_topk=2, moe_intermediate_size=32, expert_ffn_hidden_size=32, shared_expert_intermediate_size=32, n_shared_experts=1, num_shared_experts=1, first_k_dense_replace=1, n_group=1, topk_group=1, q_lora_rank=16, kv_lora_rank=16, v_head_dim=16, qk_rope_head_dim=8, qk_nope_head_dim=8, rotary_dim=8, num_nextn_predict_layers=0, pad_token_id=0, bos_token_id=1, eos_token_id=2, hidden_size_per_layer_input=16, vocab_size_per_layer_input=V, query_pre_attn_scalar=16, sliding_window=256,
++    attention_dropout=0.0, hidden_dropout=0.0, dropout=0.0, layerdrop=0.0, resid_pdrop=0.0, embd_pdrop=0.0, attn_pdrop=0.0, is_decoder=True)
++def tiny(kind):
++    C = CONFIG_MAPPING[kind]; d = C(); t = d.get_text_config(); has = lambda k: getattr(d, k, None) is not None
++    kw = {k: v for k, v in SMALL.items() if has(k) or k in getattr(C, "attribute_map", {})}
++    n = 2; kinds = []
++    if isinstance(getattr(d, "layer_types", None), (list, tuple)): [kinds.append(x) for x in d.layer_types if x not in kinds]; n = max(2, len(kinds)); kw["layer_types"] = (kinds * 2)[:n]
++    for k in ("num_hidden_layers", "n_layer", "num_layers", "n_layers", "decoder_layers", "encoder_layers"):
++        if has(k): kw[k] = n
++    last = None
++    for drop in ((), ("head_dim",), ("qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim", "head_dim", "num_key_value_heads"), ("layer_types",), ("layer_types", "head_dim"), ("layer_types", "num_key_value_heads", "head_dim"), ("layer_types", "word_embed_proj_dim", "embedding_size")):
++        try:
++            c = C(**{k: v for k, v in kw.items() if k not in drop}); yield c, drop
++        except Exception as e: last = e
++    if last is not None: raise last
++def moves(m, lengths=True):
++    """independent of the check: change document 1, look at document 2; and the same without a border as control"""
++    g = torch.Generator().manual_seed(1); a, a2, b = (torch.randint(10, V, (n,), generator=g) for n in (12, 12, 9)); kw = dict(use_cache=False)
++    f = lambda x, p: m(input_ids=torch.cat([x, b])[None], position_ids=p, **kw).logits[0, 12:].float()
++    p = torch.cat([torch.arange(12), torch.arange(9)])[None]; q = torch.arange(21)[None]
++    with torch.no_grad(): return float((f(a, p) - f(a2, p)).abs().max()), float((f(a, q) - f(a2, q)).abs().max())
++KINDS = sorted(NAMES)
++def measure(kind):
++    name = NAMES[kind]; name = name if isinstance(name, str) else name[0]; r = {"class": name}; cls = getattr(transformers, name, None)
++    if cls is None: r["build_error"] = "class not importable"; return r
++    for impl in ("sdpa", "eager"):
++        x = r[impl] = {}; m = None
++        try:
++            for c, drop in tiny(kind):
++                try:
++                    c._attn_implementation = impl; torch.manual_seed(0); m = cls(c).float().eval(); moves(m); x["drop"] = drop; break
++                except Exception as e: x["build_error"] = f"{type(e).__name__}: {str(e)[:160]}"; m = None
++        except Exception as e: x["config_error"] = f"{type(e).__name__}: {str(e)[:160]}"
++        if m is None: continue
++        x.pop("build_error", None); x.pop("config_error", None)
++        x.update(module=type(m).__module__.split(".")[0], blocker=packing_boundary_blocker(m, (kind,)), hybrid=bool(PR._is_hybrid_linear_attention_model(m)), split=bool(splits_rows_per_document(m)), mrope=bool(PR._uses_multimodal_rope(m.config)), params=sum(p.numel() for p in m.parameters()))
++        try: x["moves"], x["control"] = moves(m)
++        except Exception as e: x["moves_error"] = f"{type(e).__name__}: {str(e)[:120]}"
++        try: x["verdict"] = PR._packed_rows_verdict(m, m.config)
++        except Exception as e: x["raised"] = f"{type(e).__name__}: {str(e)[:120]}"
++        try: x["moves_after"], x["control_after"] = moves(m)   # the check may install a mask hook
++        except Exception as e: x["moves_after_error"] = f"{type(e).__name__}: {str(e)[:120]}"
++        del m; gc.collect()
++    return r
+diff --git a/tests/test_pk_measure_00.py b/tests/test_pk_measure_00.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd9e7015339d9b6e069b28343622f96e9b6e3650
+--- /dev/null
++++ b/tests/test_pk_measure_00.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[0::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_01.py b/tests/test_pk_measure_01.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d5a5c778960b4b02c42ec0322f073b832c5b6cd
+--- /dev/null
++++ b/tests/test_pk_measure_01.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[1::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_02.py b/tests/test_pk_measure_02.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c398152f8e077a4520977c544098e60c3b2138bd
+--- /dev/null
++++ b/tests/test_pk_measure_02.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[2::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_03.py b/tests/test_pk_measure_03.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..af6f779313a6d02ae2872387a9f75704c2ff417c
+--- /dev/null
++++ b/tests/test_pk_measure_03.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[3::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_04.py b/tests/test_pk_measure_04.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..69f1dcfd5db302b944f8bce593d03d2b2687479a
+--- /dev/null
++++ b/tests/test_pk_measure_04.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[4::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_05.py b/tests/test_pk_measure_05.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6447621412fc227a0d284f367e150bb5ffacd362
+--- /dev/null
++++ b/tests/test_pk_measure_05.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[5::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_06.py b/tests/test_pk_measure_06.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..49aa2cda6c31b32f04d9a4fdbee1102cedfe7811
+--- /dev/null
++++ b/tests/test_pk_measure_06.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[6::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_07.py b/tests/test_pk_measure_07.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3d8fef9176bb6afb8bd7d7387a8eb98577f47b5
+--- /dev/null
++++ b/tests/test_pk_measure_07.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[7::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_08.py b/tests/test_pk_measure_08.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6895334d4d3f87d9784695a8cf0bcfd3feae85f2
+--- /dev/null
++++ b/tests/test_pk_measure_08.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[8::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_09.py b/tests/test_pk_measure_09.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc371f206158699b801c6d4528db95524691950d
+--- /dev/null
++++ b/tests/test_pk_measure_09.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[9::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_10.py b/tests/test_pk_measure_10.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdbb5c3ab894fbfb52cbc42915c8da01ac6cc745
+--- /dev/null
++++ b/tests/test_pk_measure_10.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[10::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_11.py b/tests/test_pk_measure_11.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8751f55debae6a9b0a0703735d56c0f2e9e8cf7
+--- /dev/null
++++ b/tests/test_pk_measure_11.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[11::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_12.py b/tests/test_pk_measure_12.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a7f33397c09947daafded8b04e9404d59772317
+--- /dev/null
++++ b/tests/test_pk_measure_12.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[12::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_13.py b/tests/test_pk_measure_13.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2522acea28d2c9d1b09ce269069012bf83a8e0d4
+--- /dev/null
++++ b/tests/test_pk_measure_13.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[13::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_14.py b/tests/test_pk_measure_14.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..be12791f0d852045b5a0f89a32ecbd418a171f9c
+--- /dev/null
++++ b/tests/test_pk_measure_14.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[14::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
+diff --git a/tests/test_pk_measure_15.py b/tests/test_pk_measure_15.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bad7d8a0765de12abe31b820c023a43a74754b0d
+--- /dev/null
++++ b/tests/test_pk_measure_15.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++import json, os, sys
++import pytest
++sys.path.insert(0, os.path.dirname(__file__))
++import pk_measure_helper as h
++
++
++@pytest.mark.parametrize("kind", h.KINDS[15::16])
++def test_measure(kind, record_property):
++    r = h.measure(kind); record_property("packed", json.dumps(r)); print("M", kind, json.dumps(r))
