@@ -1,0 +1,334 @@
+diff --git a/tests/test_batch_prefetch.py b/tests/test_batch_prefetch.py
+index c35c7ec520d3343a80ae3478a3eb64456e3cf7b6..8c3b485be21e8fbcf4cda19c901d17bd5f79d249 100644
+--- a/tests/test_batch_prefetch.py
++++ b/tests/test_batch_prefetch.py
+@@ -2,6 +2,7 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+ import importlib.util
++import inspect
+ import pathlib
+ import random
+ import sys
+@@ -103,7 +104,7 @@ def make(tmp_path, monkeypatch):
+     monkeypatch.setattr(module, "skip_first_batches", module.skip_first_batches)
+ 
+     class Prefetching(Trainer):
+-        pass
++        evaluation_loop = inspect.unwrap(Trainer.evaluation_loop)
+ 
+     # unsloth may have wrapped Trainer already: switch that wrapper off.
+     installed_by_unsloth = sys.modules.get("unsloth.models._batch_prefetch")
+@@ -118,6 +119,13 @@ def make(tmp_path, monkeypatch):
+         return installed(self, *args, **kwargs)
+ 
+     Prefetching.train = train_in_mode
++    looped = Prefetching.evaluation_loop
++
++    def evaluate_in_mode(self, *args, **kwargs):
++        monkeypatch.setenv("UNSLOTH_BATCH_PREFETCH", self.mode)
++        return looped(self, *args, **kwargs)
++
++    Prefetching.evaluation_loop = evaluate_in_mode
+ 
+     def build(
+         mode,
+@@ -313,6 +321,95 @@ def test_a_first_random_draw_on_the_thread_ends_the_prefetch(make):
+     assert calls[2:10] == [False] * 8 and all(calls[13:]) and len(calls) == 40
+ 
+ 
++@pytest.mark.parametrize("data", [Rows, Stream])
++@pytest.mark.parametrize("batch", [1, 4])
++def test_evaluate_and_predict_give_the_same_result(make, data, batch):
++    results = {}
++    for mode in ("0", "1"):
++        trainer = make(mode, evaluate = data(), per_device_eval_batch_size = batch)
++        metrics = trainer.evaluate()
++        out = trainer.predict(data(15))
++        results[mode] = (
++            metrics["eval_loss"],
++            out.metrics["test_loss"],
++            out.predictions,
++            out.label_ids,
++        )
++        seen = trainer.data_collator.seen
++        results[mode] += (torch.cat(seen).numpy(),)
++        assert trainer.data_collator.threads == ({True} if mode == "0" else {True, False})
++        assert not trainer.data_collator.overlaps
++        assert not alive()
++        names = [type(c).__name__ for c in trainer.callback_handler.callbacks]
++        assert not [n for n in names if "Prefetch" in n]
++    for before, after in zip(*results.values()):
++        assert (before == after).all() if hasattr(before, "shape") else before == after
++
++
++def test_evaluation_during_training_changes_nothing(make):
++    options = {"eval_strategy": "steps", "eval_steps": 2, "per_device_eval_batch_size": 3}
++    base, head = (make(mode, evaluate = Rows(13), **options) for mode in ("0", "1"))
++    train(base)
++    train(head)
++    # Training batches wait while an evaluation runs, so only the order of building differs.
++    assert losses(base) == losses(head) and losses(base)
++    for x, y in zip(base.model.parameters(), head.model.parameters()):
++        assert torch.equal(x, y)
++    scores = [
++        [r["eval_loss"] for r in t.state.log_history if "eval_loss" in r] for t in (base, head)
++    ]
++    assert scores[0] == scores[1] and scores[0]
++    assert head.data_collator.threads == {True, False}
++
++
++def test_an_evaluation_error_comes_with_its_message_and_leaves_nothing(make):
++    trainer = make("1", evaluate = Rows(20, fail_at = 17), per_device_eval_batch_size = 2)
++    with pytest.raises(ValueError, match = "row 17 is broken"):
++        trainer.evaluate()
++    assert len(trainer.data_collator.seen) == 8 and not alive()
++    assert not [c for c in trainer.callback_handler.callbacks if "Prefetch" in type(c).__name__]
++    trainer.eval_dataset = Rows(20)
++    assert trainer.evaluate()["eval_loss"] > 0
++
++
++def test_metrics_of_each_batch_find_the_collator_idle(make):
++    collator, busy = Collator(0.01), []
++    trainer = make(
++        "1",
++        evaluate = Rows(20),
++        collator = collator,
++        per_device_eval_batch_size = 2,
++        batch_eval_metrics = True,
++    )
++
++    def compute_metrics(prediction, compute_result):
++        busy.append(collator.inside)
++        return {"rows": len(prediction.predictions)}
++
++    trainer.compute_metrics = compute_metrics
++    trainer.evaluate()
++    assert len(busy) == 10 and not any(busy)
++    assert collator.threads == {True, False}
++
++
++def test_random_numbers_in_evaluation_stay_on_the_main_thread(make):
++    torch.manual_seed(5)
++    trainer = make("1", evaluate = Rows(20), collator = Collator(draw = True))
++    trainer.args.per_device_eval_batch_size = 2
++    prefetch.STATS["ahead"] = 0
++    trainer.evaluate()
++    assert trainer.data_collator.threads == {True} and prefetch.STATS["ahead"] == 0
++
++
++def test_auto_evaluation_starts_only_when_batches_wait(make, monkeypatch):
++    monkeypatch.setattr(prefetch, "_wanted", lambda trainer: "auto")
++    for seconds, threads in ((0.0, {True}), (0.06, {True, False})):
++        trainer = make("auto", evaluate = Rows(20), collator = Collator(seconds))
++        trainer.args.per_device_eval_batch_size = 2
++        trainer.evaluate()
++        assert trainer.data_collator.threads == threads
++
++
+ def test_arrays_and_images_count_towards_the_ram_limit():
+     np = pytest.importorskip("numpy")
+     image = pytest.importorskip("PIL.Image").new("RGB", (20, 10))
+@@ -351,13 +448,41 @@ def test_only_one_step_ahead_and_nothing_for_a_step_that_never_comes(make):
+ 
+ def test_auto_starts_only_when_steps_wait(make, monkeypatch):
+     monkeypatch.setattr(prefetch, "_wanted", lambda trainer: "auto")
+-    fast, slow = Collator(), Collator(0.02)
+-    for collator in (fast, slow):
++    fast, small, slow = Collator(), Collator(0.015), Collator(0.06)
++    for collator in (fast, small, slow):
+         make("auto", Rows(60), collator, num_train_epochs = 1).train()
+-    assert fast.threads == {True}
++    assert fast.threads == small.threads == {True}
+     assert slow.threads == {True, False}
+ 
+ 
++@pytest.mark.parametrize(
++    "waits, batches, step, starts",
++    [
++        # Measured waits. RTX 3090 with a slow CPU: the thread made these steps up to 5% slower ...
++        ([0.0095] * 20, 1, 0.381, False),
++        ([0.0184] * 20, 1, 0.388, False),
++        ([0.0159] * 20, 1, 0.2315, False),
++        # ... and these up to 26% faster, as with 4 batches a step on an RTX 5060 Ti and on a T4.
++        ([0.0625] * 20, 1, 0.297, True),
++        ([0.134] * 20, 4, 1.122, True),
++        ([0.285] * 20, 4, 6.311, True),
++        # Less than 1% of the step, and single slow reads.
++        ([0.13] * 20, 4, 14.4, False),
++        ([0.002, 0.2, 0.2, 0.002, 0.2] * 4, 1, 0.3, False),
++    ],
++)
++def test_auto_weighs_the_wait_for_each_batch(monkeypatch, waits, batches, step, starts):
++    now = [0.0]
++    monkeypatch.setattr(prefetch.time, "perf_counter", lambda: now[0])
++    run = prefetch._Run("auto", 1)
++    for wait in waits:
++        for _ in range(batches):
++            run.note_inline(wait / batches, {"x": torch.zeros(1)}, False)
++        now[0] += step
++        run.step_end()
++    assert run.engaged is starts
++
++
+ def test_auto_leaves_cpu_training_and_worker_processes_alone(make, monkeypatch):
+     monkeypatch.setenv("UNSLOTH_BATCH_PREFETCH", "auto")
+     trainer = make("auto")
+diff --git a/tests/test_packed_host_lengths_and_eval_flush.py b/tests/test_packed_host_lengths_and_eval_flush.py
+index 976a1924336dcc0d41b951960dc925349866de5d..2c3464a7dac18df253d7dd916ab3f373f1ef17a6 100644
+--- a/tests/test_packed_host_lengths_and_eval_flush.py
++++ b/tests/test_packed_host_lengths_and_eval_flush.py
+@@ -3,6 +3,8 @@
+ 
+ """Host lengths ride the packed batch device move (meta stand-in raises on any read); loss-only eval skips empty_cache."""
+ 
++import inspect
++
+ import pytest
+ 
+ torch = pytest.importorskip("torch")
+@@ -117,9 +119,8 @@ def _eval_flushes(
+ 
+ 
+ def test_loss_only_eval_skips_the_flush(monkeypatch, tmp_path):
+-    original = getattr(
+-        transformers.Trainer.evaluation_loop, "__wrapped__", transformers.Trainer.evaluation_loop
+-    )
++    # More than one wrapper of ours can be on it: the batch thread is another.
++    original = inspect.unwrap(transformers.Trainer.evaluation_loop)
+     base = type("BaseTrainer", (transformers.Trainer,), {"evaluation_loop": original})
+     head = type("HeadTrainer", (transformers.Trainer,), {"evaluation_loop": original})
+     rl_module._patch_loss_only_eval_flush(head)
+diff --git a/unsloth/models/_batch_prefetch.py b/unsloth/models/_batch_prefetch.py
+index 994c4f5ebc5b8dd59307417819f3813ccb1a45e6..f286f3c976699e1bfbc4cc70107330b93bf21954 100644
+--- a/unsloth/models/_batch_prefetch.py
++++ b/unsloth/models/_batch_prefetch.py
+@@ -13,8 +13,10 @@ from collections import deque
+ 
+ import torch
+ 
++# The thread competes with the main thread, which launches the step from Python: 17 to 28 ms per small batch, measured.
+ MIN_WAIT_SHARE = 0.01
+-MIN_WAIT_SECONDS = 0.005
++MIN_WAIT_SECONDS = 0.025  # per batch
++WAITING_STEPS = 3  # in a row: one slow read is no reason to start
+ MAX_RAM_SHARE = 0.1
+ IDLE_SECONDS = 30.0
+ _WATCHED_BATCHES = 64
+@@ -99,7 +101,8 @@ class _Run:
+         self.refused = None
+         self.last_step = False
+         self.waited = 0.0
+-        self.batches = 0
++        self.waiting_steps = 0
++        self.batches = self.batches_before = 0
+         self.largest = 0
+         self.step_began = None
+         self.iterator = None
+@@ -137,17 +140,21 @@ class _Run:
+         guard_tokenizers()
+         self.engaged = True
+ 
+-    def step_end(self, state):
++    def step_end(self, last_step = False):
+         now = time.perf_counter()
+-        self.last_step = 0 < state.max_steps <= state.global_step + 1
++        self.last_step = last_step
+         if self.iterator is not None:
+             self.iterator.wait_idle()
+         if self.step_began is not None and not self.engaged and self.mode == "auto":
+             step = now - self.step_began
+-            if self.waited >= max(MIN_WAIT_SECONDS, MIN_WAIT_SHARE * step):
++            taken = self.batches - self.batches_before
++            waits = self.waited >= max(MIN_WAIT_SECONDS * taken, MIN_WAIT_SHARE * step)
++            self.waiting_steps = self.waiting_steps + 1 if waits and taken else 0
++            if self.waiting_steps >= WAITING_STEPS:
+                 self.engage()
+         STATS["verdict"] = self.refused or ("ahead" if self.engaged else "inline")
+         self.waited = 0.0
++        self.batches_before = self.batches
+         self.step_began = now
+ 
+     def close(self):
+@@ -375,7 +382,7 @@ def _callback(run):
+             self.loader = train_dataloader if attach(train_dataloader, run) else None
+ 
+         def on_step_end(self, args, state, control, **kwargs):
+-            run.step_end(state)
++            run.step_end(0 < state.max_steps <= state.global_step + 1)
+ 
+         def on_train_end(self, args, state, control, **kwargs):
+             run.close()
+@@ -383,6 +390,16 @@ def _callback(run):
+     return BatchPrefetchCallback()
+ 
+ 
++def _evaluation_callback(run):
++    from transformers import TrainerCallback
++    class EvaluationBatchPrefetchCallback(TrainerCallback):
++        def on_prediction_step(self, args, state, control, **kwargs):
++            # The thread is idle from here to the next batch: compute_metrics may use the tokenizer then.
++            run.step_end()
++
++    return EvaluationBatchPrefetchCallback()
++
++
+ def _wanted(trainer):
+     mode = _mode()
+     args = getattr(trainer, "args", None)
+@@ -393,6 +410,38 @@ def _wanted(trainer):
+     return mode
+ 
+ 
++def _on_cpu(trainer):
++    return getattr(getattr(trainer.args, "device", None), "type", "cpu") == "cpu"
++
++
++def _evaluation_with_prefetch(evaluation_loop):
++    @functools.wraps(evaluation_loop)
++    def evaluation_loop_with_prefetch(self, dataloader, *args, **kwargs):
++        mode = _wanted(self)
++        if (
++            mode is None
++            or getattr(self, "callback_handler", None) is None
++            or hasattr(_torch_loader(dataloader), "_unsloth_prefetch_run")
++        ):
++            return evaluation_loop(self, dataloader, *args, **kwargs)
++        run = _Run(mode, 1, on_cpu = _on_cpu(self))
++        if not attach(dataloader, run):
++            return evaluation_loop(self, dataloader, *args, **kwargs)
++        callback = _evaluation_callback(run)
++        callbacks = self.callback_handler.callbacks
++        callbacks.insert(0, callback)
++        try:
++            return evaluation_loop(self, dataloader, *args, **kwargs)
++        finally:
++            run.close()
++            detach(dataloader)
++            if callback in callbacks:
++                callbacks.remove(callback)
++
++    evaluation_loop_with_prefetch._unsloth_batch_prefetch = True
++    return evaluation_loop_with_prefetch
++
++
+ def install(Trainer = None):
+     import transformers.trainer as module
+ 
+@@ -409,7 +458,7 @@ def install(Trainer = None):
+         run = _Run(
+             mode,
+             int(getattr(self.args, "gradient_accumulation_steps", 1) or 1),
+-            on_cpu = getattr(getattr(self.args, "device", None), "type", "cpu") == "cpu",
++            on_cpu = _on_cpu(self),
+         )
+         callback = _callback(run)
+         callbacks = self.callback_handler.callbacks
+@@ -424,6 +473,7 @@ def install(Trainer = None):
+                 callbacks.remove(callback)
+ 
+     Trainer.train = train_with_prefetch
++    Trainer.evaluation_loop = _evaluation_with_prefetch(Trainer.evaluation_loop)
+     Trainer._unsloth_batch_prefetch = True
+ 
+     skip = getattr(module, "skip_first_batches", None)

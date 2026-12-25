@@ -1,0 +1,51 @@
+name: pytest
+on:
+  push:
+    branches: ['ws6-pytest-1798227793-93480e']
+permissions:
+  contents: read
+jobs:
+  t:
+    name: a${{ matrix.arm }} e${{ matrix.env }} s${{ matrix.shard }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"arm": 0, "env": 0, "os": "ubuntu-latest", "shard": 0}, {"arm": 1, "env": 0, "os": "ubuntu-latest", "shard": 0}, {"arm": 0, "env": 0, "os": "windows-latest", "shard": 0}, {"arm": 1, "env": 0, "os": "windows-latest", "shard": 0}, {"arm": 0, "env": 1, "os": "ubuntu-latest", "shard": 0}, {"arm": 1, "env": 1, "os": "ubuntu-latest", "shard": 0}, {"arm": 0, "env": 1, "os": "windows-latest", "shard": 0}, {"arm": 1, "env": 1, "os": "windows-latest", "shard": 0}]
+    defaults:
+      run:
+        shell: bash
+    env:
+      STG_OS: ${{ matrix.os }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q uv
+      - run: python payload/driver.py --arm ${{ matrix.arm }} --env ${{ matrix.env }} --shard ${{ matrix.shard }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: r-a${{ matrix.arm }}-e${{ matrix.env }}-s${{ matrix.shard }}-${{ matrix.os }}
+          path: out
+          retention-days: 1
+  collect:
+    needs: t
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: r-*
+          path: all
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: results
+          path: all
+          retention-days: 3
