@@ -15,7 +15,7 @@ do("charts", charts)
 def contour():
     from core.inference import science_packages as s
     code = "import numpy as np, matplotlib.pyplot as plt\nplt.contourf(np.eye(5)); plt.savefig('x.png')"
-    why = s.add_what_code_imports(code, "", tempfile.gettempdir()) if sys.platform == "win32" else None
+    why = s.add_what_code_imports(code, tempfile.gettempdir()) if sys.platform == "win32" else None
     r = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, cwd = tempfile.gettempdir())
     if r.returncode: raise RuntimeError(f"{why} {r.stderr[-250:]}")
 do("contour plot in a chat", contour)
