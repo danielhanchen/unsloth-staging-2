@@ -326,6 +326,24 @@ def _clear_triton_compiler_cache() -> None:
             clear()
 
 
+def _use_ready_made_helper() -> None:
+    """The one C file Triton 3.7+ compiles, from unsloth-triton-helper. It has none for other sources: those are built."""
+    try:
+        if importlib.util.find_spec("unsloth_triton_helper") is None:
+            return
+        from triton.runtime import build  # noqa: PLC0415
+
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "_windows_refused_libraries.py"
+        )
+        spec = importlib.util.spec_from_file_location("_unsloth_triton_helper_loader", path)
+        loader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(loader)
+        loader._use_signed_triton_helper(build)
+    except Exception:  # noqa: BLE001 - Triton then builds the file, as without the package
+        logger.debug("The ready-made Triton helper is not used", exc_info = True)
+
+
 def ensure_linux_c_compiler(
     log: logging.Logger | None = None,
     warn: bool = True,
@@ -342,6 +360,8 @@ def ensure_linux_c_compiler(
         found = system_c_compiler()
         if found:
             _clear_triton_compiler_cache()
+    if not found or not python_headers_present():
+        _use_ready_made_helper()
     if found:
         return found
     if not _fallback_enabled():

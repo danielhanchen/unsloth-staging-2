@@ -688,6 +688,16 @@ def test_a_triton_imported_before_unsloth_gets_the_signed_helper_too(windows, mo
     assert getattr(build._compile_so, windows.module._MARK, False)
 
 
+def test_a_driver_that_took_the_function_by_name_gets_the_signed_helper_too(monkeypatch):
+    """Triton 3.7: `from triton.runtime.build import compile_module_from_src`."""
+    build = SimpleNamespace(compile_module_from_src = lambda src, **kwargs: "built here")
+    driver = SimpleNamespace(compile_module_from_src = build.compile_module_from_src)
+    monkeypatch.setitem(sys.modules, "triton.backends.nvidia.driver", driver)
+    _load()._use_signed_triton_helper(build)
+    assert driver.compile_module_from_src is build.compile_module_from_src
+    assert driver.compile_module_from_src.__name__ == "compile_module"
+
+
 def test_triton_builds_its_own_helper_when_the_signed_one_does_not_load(
     tmp_path, monkeypatch, capsys
 ):
@@ -700,7 +710,7 @@ def test_triton_builds_its_own_helper_when_the_signed_one_does_not_load(
         _raise_for("cuda_utils", importlib.util.module_from_spec),
     )
     assert _triton_loads(folder, monkeypatch, "3.8", sources) == [("built here", "cuda_utils")]
-    assert "the signed one does not load" in capsys.readouterr().err
+    assert "the ready-made one does not load" in capsys.readouterr().err
 
 
 def _raise_for(name, original):

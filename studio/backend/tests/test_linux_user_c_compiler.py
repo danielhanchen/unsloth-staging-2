@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import hashlib
+import importlib.machinery
 import logging
 import os
 import subprocess
@@ -83,6 +85,45 @@ def test_no_compiler_uses_zig_cc_shim(clean_env, monkeypatch):
     monkeypatch.delenv("CC")
     assert _linux_cc.ensure_linux_c_compiler(_log) == shim
     assert os.stat(shim).st_mtime_ns == mtime
+
+
+@posix_shim
+@pytest.mark.parametrize(
+    "compiler, header, source, ready_made",
+    [
+        (None, True, "known", True),
+        ("gcc", False, "known", True),
+        ("gcc", True, "known", False),
+        (None, True, "of a newer Triton", False),
+    ],
+)
+def test_the_ready_made_helper_takes_the_place_of_a_missing_compiler(
+    clean_env, monkeypatch, compiler, header, source, ready_made
+):
+    package = clean_env / "unsloth_triton_helper"
+    folder = package / hashlib.sha256(b"known").hexdigest()[:16]
+    folder.mkdir(parents = True)
+    (package / "__init__.py").touch()
+    (folder / "cuda_utils.py").write_text("ready_made = True\n")
+    monkeypatch.syspath_prepend(str(clean_env))
+    monkeypatch.setattr(importlib.machinery, "EXTENSION_SUFFIXES", [".py"])
+    build = types.ModuleType("triton.runtime.build")
+    build._compile_so = lambda src, *args, **kwargs: "built here"
+    runtime = types.ModuleType("triton.runtime")
+    runtime.build = build
+    for module in (types.ModuleType("triton"), runtime, build):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    _which_only(monkeypatch, {compiler: f"/usr/bin/{compiler}"} if compiler else {})
+    monkeypatch.setattr(_linux_cc, "python_headers_present", lambda: header)
+    zig = _fake_zig(clean_env)
+    monkeypatch.setattr(_linux_cc, "ziglang_binary", lambda: zig)
+
+    for _ in range(2):
+        found = _linux_cc.ensure_linux_c_compiler(_log)
+    # Newer sources still have a compiler to be built with.
+    assert os.path.basename(found) == (compiler or _linux_cc.SHIM_NAME)
+    got = build._compile_so(src = source.encode(), src_path = "driver.c", name = "cuda_utils")
+    assert got == "built here" if not ready_made else got.ready_made
 
 
 @posix_shim
