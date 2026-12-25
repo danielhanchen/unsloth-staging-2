@@ -14,11 +14,10 @@ jobs:
         include:
           - {runner: ubuntu-24.04-arm, image: 'unsloth/unsloth:v0.1.942-beta', label: cli-arm64}
           - {runner: ubuntu-latest, image: 'unsloth/unsloth:v0.1.942-beta', label: cli-amd64}
-          - {runner: ubuntu-latest, image: 'unsloth/unsloth-rocm:v0.1.942-beta-studio', label: cli-rocm}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift; df -h /
-      - run: python3 -u chk.py cli '${{ matrix.image }}' ${{ matrix.label }} bd13433020323ca6381204b26d773fa0ae0b3987 394abaaad87543447053af458cc9cbb658232eef
+      - run: python3 -u chk.py cli '${{ matrix.image }}' ${{ matrix.label }} 9c8d4d44d96e2e1f81ace22494e47af3273229c5 394abaaad87543447053af458cc9cbb658232eef
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

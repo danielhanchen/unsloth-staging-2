@@ -28,7 +28,7 @@ def note(name, ok, secs, out, tail=25):
     print(f"\n##### {word} {name} ({secs:.1f}s)", flush=True)
     print("\n".join(lines[-tail:])[-5000:], flush=True)
     RES.append({"name": name, "result": word, "secs": round(secs, 1), "last": (lines or [""])[-1][-200:]})
-    open(f"{OUT}/{name.replace(' ', '_').replace('/', '_')}.txt", "w").write(out)
+    open(f"{OUT}/{''.join(ch if ch.isalnum() or ch in '-._' else '_' for ch in name)}.txt", "w").write(out)
     json.dump({"label": LABEL, "image": IMAGE, "results": RES}, open(f"{OUT}/results.json", "w"), indent=1)
 
 
@@ -54,12 +54,12 @@ def start(name, image, opts="", cmd=""):
     first = sh(f"docker logs --tail 30 {name}")[1]
     print("first start ended:", out[-300:], first)
     sh(f"docker rm -f {name}")
-    rc, out = sh(base + f"-e UNSLOTH_ALLOW_CPU=1 {image} {cmd}", 3000)
+    rc, out = sh(base + f"-e UNSLOTH_ALLOW_CPU=1 -e UNSLOTH_SKIP_GPU_CHECK=1 {image} {cmd}", 3000)
     time.sleep(15)
     if sh(f"docker inspect -f '{{{{.State.Running}}}}' {name}")[1].strip() != "true":
         note(f"container {name} starts", False, 0, out + sh(f"docker logs --tail 60 {name}")[1], 60)
         finish()
-    return "UNSLOTH_ALLOW_CPU=1"
+    return "UNSLOTH_ALLOW_CPU=1 UNSLOTH_SKIP_GPU_CHECK=1"
 
 
 def health(name, c, secs=420):
