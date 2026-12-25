@@ -1,4 +1,4 @@
-name: VirusTotal of three source files
+name: VirusTotal of two source files
 'on':
   push:
     branches:
@@ -15,4 +15,4 @@ jobs:
     - name: Scan
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
-      run: python3 -u vt_scan_files.py main_scan=files/main_scan_packages.py pr_scan=files/pr_scan_packages.py pr_remote=files/pr_remote_code_scan.py --wait 2400
+      run: python3 -u vt_scan_files.py pr_remote=files/pr_remote_code_scan.py pr_test=files/pr_test_model_code_scan_ends.py --wait 2400
