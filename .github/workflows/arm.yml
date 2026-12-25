@@ -1,0 +1,79 @@
+name: Docker image check
+on:
+  push:
+    branches: ['docker-check-arm*']
+permissions:
+  contents: read
+  packages: write
+env:
+  MAIN: 18b9307a1a8493d4fa59a7d2682b28b63adb2858
+  OPEN: 5da1037c3ae0fcb3283f1a072e9382e9eec560da
+  ZOO: 49c1efcecae1e5a184a7c2e34f1bd9cd80ac50d4
+jobs:
+  check:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: main-arm64, runner: ubuntu-24.04-arm, mode: image, build: nvidia, ref: MAIN}
+          - {label: main-arm64-b, runner: ubuntu-24.04-arm, mode: image, build: nvidia, ref: MAIN}
+    env:
+      REFNAME: ${{ matrix.ref }}
+      LABEL: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Reclaim disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache "$AGENT_TOOLSDIRECTORY" /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules /usr/local/julia* /opt/microsoft /usr/share/miniconda /opt/az /usr/local/share/boost /usr/local/share/chromium || true
+          df -h / ; docker version | grep -i version; docker info | grep -i -E 'storage|root dir'; mkdir -p out
+          [ -z "$REFNAME" ] || echo "SHA=${!REFNAME}" >> "$GITHUB_ENV"
+      - name: Record what runs, to see where a build stands still
+        run: |
+          nohup bash -c 'while sleep 60; do echo "== $(date -u +%T) load $(cut -d" " -f1-3 /proc/loadavg)"; ps -eo pid,ppid,etimes,pcpu,args --sort=-etimes ww | grep -v -E "\\[|provjobd|hosted-compute|Runner|systemd" | awk "\$3<4000" | cut -c1-260 | head -40; ss -tnp state established | head -12; done' > out/processes.log 2>&1 &
+      - name: Build core
+        if: matrix.build
+        run: |
+          set -o pipefail
+          git init -q /tmp/src && cd /tmp/src && git fetch -q --depth 1 https://github.com/unslothai/unsloth "$SHA" && git checkout -q FETCH_HEAD
+          TAG="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/unslothai/llama.cpp/releases/latest | sed -n 's#.*/releases/tag/##p')"; test -n "$TAG"
+          echo "LLAMA=$TAG" >> "$GITHUB_ENV"
+          if [ '${{ matrix.build }}' = rocm ]; then
+            docker build --progress plain -f docker/Dockerfile.rocm -t chk:core --build-arg UNSLOTH_REF="$SHA" --build-arg UNSLOTH_ZOO_REF="$ZOO" docker
+          else
+            docker build --progress plain -f docker/Dockerfile -t chk:core --build-arg UNSLOTH_REF="$SHA" --build-arg UNSLOTH_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG="$TAG" docker
+          fi 2>&1 | tee "$GITHUB_WORKSPACE/out/build_core.log"
+          docker image inspect -f '{{.Size}}' chk:core; df -h /
+      - name: Build studio
+        timeout-minutes: 30
+        if: matrix.build
+        run: |
+          set -o pipefail
+          cd /tmp/src
+          F=docker/Dockerfile.studio; [ '${{ matrix.build }}' = rocm ] && F=docker/Dockerfile.studio-rocm
+          docker build --progress plain -f $F -t chk:studio --build-arg BASE_IMAGE=chk:core --build-arg UNSLOTH_STUDIO_REF="$SHA" --build-arg UNSLOTH_STUDIO_ZOO_REF="$ZOO" --build-arg LLAMA_PREBUILT_TAG="$LLAMA" docker 2>&1 | tee "$GITHUB_WORKSPACE/out/build_studio.log"
+          docker builder prune -af | tail -1; df -h /
+      - name: Where it stood still
+        if: failure()
+        run: tail -120 out/processes.log
+      - name: Checks
+        run: python3 -u chk.py ${{ matrix.mode }} '${{ matrix.image || 'chk:studio' }}' '${{ matrix.label }}' ${{ matrix.old }} ${{ matrix.args }} $SHA_ARG
+        env:
+          SHA_ARG: ${{ matrix.mode == 'update' && (matrix.ref == 'MAIN' && '18b9307a1a8493d4fa59a7d2682b28b63adb2858' || '5da1037c3ae0fcb3283f1a072e9382e9eec560da') || '' }}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: docker-check-${{ matrix.label }}
+          path: out
+          retention-days: 7
+      - name: Image for the graphics card tests
+        if: ${{ !cancelled() && env.LLAMA && (matrix.label == 'main-amd64' || matrix.label == 'main-rocm') }}
+        env:
+          T: ${{ github.token }}
+        run: |
+          docker ps -aq | xargs -r docker rm -f >/dev/null
+          printf %s "$T" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          D=ghcr.io/danielhanchen/unsloth-staging-2-docker-check:${{ matrix.label }}
+          docker tag chk:studio "$D" && docker push -q "$D"
