@@ -1,18 +1,18 @@
-name: VirusTotal stored results
+name: VirusTotal of three source files
 'on':
   push:
     branches:
-    - vt-now
+    - vt-scanfile
 permissions:
   contents: read
 jobs:
   vt:
-    name: VirusTotal again
+    name: VirusTotal
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@v4
-    - name: Scan again
+    - name: Scan
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
-      run: python3 -u vt_read.py 942/Windows-ARM64.exe=dd42340b489540060dcd21a862fac379f7dc431e4823851a8330c762c5842c80 942/Windows-x64.exe=c6e8f66134a17e22c3c3615b755f18955cf57351f729452b5d8650535e2acb3d 942/Windows.exe=f11d02973922547de39d472d705524947903f266d1133b911c7b3a1af4d0764b 941/Windows-ARM64.exe=585bb568fa1ca49bd8a22aa0b3834860908b623341cf28fd3aaebf19af46bfda 941/Windows-x64.exe=6b370e9686ab0899d2c4de7f54e586660dc0846b553324ec7532b963fdc8a273 941/Windows.exe=15409955baa857d6b98fd7280cf5a240b7c19805a5d9e6c31cb4332b9b9aad72
+      run: python3 -u vt_scan_files.py main_scan=files/main_scan_packages.py pr_scan=files/pr_scan_packages.py pr_remote=files/pr_remote_code_scan.py --wait 2400
