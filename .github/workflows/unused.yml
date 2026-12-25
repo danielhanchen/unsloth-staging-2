@@ -1,0 +1,49 @@
+name: unused packages, real installs
+on: {push: {branches: [unused-packages]}}
+permissions: {contents: read}
+env: {HEAD_SHA: 612341f2eaaec5eaeb9631d006a471b728cdd8b9, BASE_SHA: fa1fd5b58bf9f4f6a43b9a5e128060f6b686d9c1, UNSLOTH_SKIP_AUTOSTART: '1'}
+jobs:
+  windows:
+    strategy: {fail-fast: false, matrix: {os: [windows-latest, windows-11-arm], mode: [new, update]}}
+    name: ${{ matrix.os }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        shell: pwsh
+        run: |
+          git clone -q --filter=blob:none https://github.com/unslothai/unsloth C:\u; Set-Location C:\u
+          $py = "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe"; $list = "import importlib.metadata as m; print('\n'.join(sorted(d.metadata['Name'].lower() + ' ' + d.version for d in m.distributions())))"
+          if ('${{ matrix.mode }}' -eq 'update') { git checkout -q $env:BASE_SHA; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT main exit $LASTEXITCODE"; "RESULT main packages " + (& $py -c $list).Count }
+          git checkout -q $env:HEAD_SHA; powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT branch exit $LASTEXITCODE"
+          & $py -c $list > C:\one.txt
+          powershell -ExecutionPolicy Bypass -File .\install.ps1 --local; echo "RESULT again exit $LASTEXITCODE"
+          & $py -c $list > C:\two.txt
+          "RESULT second run changed: " + @(Compare-Object (Get-Content C:\one.txt) (Get-Content C:\two.txt)).Count; exit 0
+      - name: Use it
+        shell: pwsh
+        run: |
+          $py = "$env:USERPROFILE\.unsloth\studio\unsloth_studio\Scripts\python.exe"; & $py -X utf8 uses.py C:\u; $rc = $LASTEXITCODE
+          Start-Process -NoNewWindow "$env:USERPROFILE\.unsloth\studio\bin\unsloth.cmd" -ArgumentList 'studio','-p','8899'
+          $ok = $false; foreach ($i in 1..90) { try { $r = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8899/api/health -TimeoutSec 3; $ok = $true; break } catch { Start-Sleep 2 } }
+          "RESULT studio starts: $ok $($r.StatusCode)"; if (-not $ok) { exit 1 }; exit $rc
+  unix:
+    strategy: {fail-fast: false, matrix: {os: [macos-15, ubuntu-latest], mode: [new, update]}}
+    name: ${{ matrix.os }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          set +e; git clone -q --filter=blob:none https://github.com/unslothai/unsloth ~/u; cd ~/u
+          PY=~/.unsloth/studio/unsloth_studio/bin/python; L="import importlib.metadata as m; print('\n'.join(sorted(d.metadata['Name'].lower() + ' ' + d.version for d in m.distributions())))"
+          if [ '${{ matrix.mode }}' = update ]; then git checkout -q $BASE_SHA; bash install.sh --local </dev/null; echo "RESULT main exit $?"; echo "RESULT main packages $($PY -c "$L" | wc -l)"; fi
+          git checkout -q $HEAD_SHA; bash install.sh --local </dev/null; echo "RESULT branch exit $?"; $PY -c "$L" > ~/one.txt
+          bash install.sh --local </dev/null; echo "RESULT again exit $?"; $PY -c "$L" > ~/two.txt; echo "RESULT second run changed: $(diff ~/one.txt ~/two.txt | wc -l)"
+      - name: Use it
+        run: |
+          set +e; PY=~/.unsloth/studio/unsloth_studio/bin/python; $PY uses.py ~/u; rc=$?
+          U=$(ls ~/.unsloth/studio/bin/unsloth ~/.local/bin/unsloth 2>/dev/null | head -1); $U studio -p 8899 > ~/studio.log 2>&1 &
+          for i in $(seq 90); do curl -fsS -m 3 http://127.0.0.1:8899/api/health >/dev/null 2>&1 && ok=1 && break; sleep 2; done; echo "RESULT studio starts: ${ok:-no}"; [ -n "$ok" ] || { tail -40 ~/studio.log; exit 1; }; exit $rc
