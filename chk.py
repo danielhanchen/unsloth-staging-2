@@ -40,7 +40,7 @@ def check(name, cmd, timeout=900, inp=None, want=None, info=False, tail=25):
     return ok, out
 
 
-def inpy(name, py, code, timeout=900, env="", c="c", **k):
+def inpy(name, py, code, timeout=900, env="", c="chkc", **k):
     return check(name, f"docker exec -i {env} -w / {c} {py} -", timeout, code, **k)
 
 
@@ -54,7 +54,11 @@ def start(name, image, opts="", cmd=""):
     first = sh(f"docker logs --tail 30 {name}")[1]
     print("first start ended:", out[-300:], first)
     sh(f"docker rm -f {name}")
-    sh(base + f"-e UNSLOTH_ALLOW_CPU=1 {image} {cmd}", 3000)
+    rc, out = sh(base + f"-e UNSLOTH_ALLOW_CPU=1 {image} {cmd}", 3000)
+    time.sleep(15)
+    if sh(f"docker inspect -f '{{{{.State.Running}}}}' {name}")[1].strip() != "true":
+        note(f"container {name} starts", False, 0, out + sh(f"docker logs --tail 60 {name}")[1], 60)
+        finish()
     return "UNSLOTH_ALLOW_CPU=1"
 
 
@@ -210,17 +214,17 @@ def codec_both(tag, c):
 
 def image():
     check("image size", f"docker image inspect -f '{{{{.Size}}}}' {IMAGE}; docker history --format '{{{{.Size}}}} {{{{.CreatedBy}}}}' {IMAGE} | cut -c1-120 | head -40", info=True, tail=45)
-    print("started with", start("c", IMAGE))
-    health("studio health", "c")
-    check("services", "docker exec c supervisorctl status; docker exec c supervisorctl status studio && docker exec c supervisorctl status jupyter", tail=12)
-    check("jupyter login page", "for i in $(seq 40); do docker exec c curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/login && exit 0; sleep 3; done; exit 1")
+    print("started with", start("chkc", IMAGE))
+    health("studio health", "chkc")
+    check("services", "docker exec chkc supervisorctl status; docker exec chkc supervisorctl status studio && docker exec chkc supervisorctl status jupyter", tail=12)
+    check("jupyter login page", "for i in $(seq 40); do docker exec chkc curl -sf -o /dev/null -w '%{http_code}' http://127.0.0.1:8888/login && exit 0; sleep 3; done; exit 1")
     for n, v in (("base", BASE), ("studio", STU)):
         py = f"{v}/bin/python"
         inpy(f"packages {n}", py, FREEZE, info=True, tail=2)
-        check(f"dependency check {n}", f"docker exec c {BASE}/bin/uv pip check --python {py}", info=True, tail=40)
+        check(f"dependency check {n}", f"docker exec chkc {BASE}/bin/uv pip check --python {py}", info=True, tail=40)
         inpy(f"import unsloth {n}", py, "import unsloth, unsloth_zoo, transformers, trl, peft\nprint(unsloth.__version__, unsloth_zoo.__version__, transformers.__version__, trl.__version__)\nfrom unsloth import FastLanguageModel\nprint('IMPORT OK')", want="IMPORT OK", env="-e UNSLOTH_ALLOW_CPU=1")
         for cmd in ("train", "export", "chat", "inference", "studio"):
-            check(f"cli {cmd} {n}", f"docker exec -e UNSLOTH_ALLOW_CPU=1 c {v}/bin/unsloth {cmd} --help", want="Usage", tail=3)
+            check(f"cli {cmd} {n}", f"docker exec -e UNSLOTH_ALLOW_CPU=1 chkc {v}/bin/unsloth {cmd} --help", want="Usage", tail=3)
         inpy(f"hf download with HF_TRANSFER=1 {n}", py, HFT, want="DOWNLOAD OK", env="-e HF_HUB_ENABLE_HF_TRANSFER=1")
         inpy(f"old variable in every sidecar {n}", py, SIDE, want="SIDECARS OK", timeout=1500, tail=40)
         inpy(f"torchcodec {n}", py, CODEC, want="CODEC OK", info=ROCM and n == "base")  # the ROCm base has none
@@ -232,8 +236,8 @@ def image():
     inpy("tools", f"{STU}/bin/python", TOOLS, want="TOOLS OK")
     inpy("gguf chat on cpu", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
     inpy("notebook pip cell", f"{BASE}/bin/python", NB, want="NOTEBOOK OK", env="-e UNSLOTH_ALLOW_CPU=1")
-    check("jit symlinks", f"docker exec c bash -c 'ls -l {STU}/lib/python3.12/site-packages/nvidia/*/ | grep -e \"->\"; ls -l {STU}/lib/python3.12/site-packages/nvidia/*/lib/libnvrtc* {BASE}/lib/python3.12/site-packages/nvidia/npp/lib'", info=True, tail=60)
-    check("container log", "docker logs c 2>&1 | tail -150", info=True, tail=60)
+    check("jit symlinks", f"docker exec chkc bash -c 'ls -l {STU}/lib/python3.12/site-packages/nvidia/*/ | grep -e \"->\"; ls -l {STU}/lib/python3.12/site-packages/nvidia/*/lib/libnvrtc* {BASE}/lib/python3.12/site-packages/nvidia/npp/lib'", info=True, tail=60)
+    check("container log", "docker logs chkc 2>&1 | tail -150", info=True, tail=60)
     for old in EXTRA:
         volume(old)
 
@@ -241,24 +245,24 @@ def image():
 def volume(old):
     sh("docker volume rm -f vol; docker volume create vol")
     tag = old.split(":")[-1]
-    print("old image:", start("o", old, "-v vol:/opt/unsloth-studio"))
-    if not health(f"volume {tag} old image", "o")[0]:
+    print("old image:", start("chko", old, "-v vol:/opt/unsloth-studio"))
+    if not health(f"volume {tag} old image", "chko")[0]:
         return
-    inpy(f"volume {tag} login old", f"{BASE}/bin/python", CHAT.replace("len(sys.argv) > 1 and sys.argv[1] == \"login\"", "True"), want="login ok", c="o", env=f"-e PW={PW}")
-    sh("docker stop -t 150 o; docker rm o")
-    start("c", IMAGE, "-v vol:/opt/unsloth-studio")
-    health(f"volume {tag} new image", "c")
+    inpy(f"volume {tag} login old", f"{BASE}/bin/python", CHAT.replace("len(sys.argv) > 1 and sys.argv[1] == \"login\"", "True"), want="login ok", c="chko", env=f"-e PW={PW}")
+    sh("docker stop -t 150 chko; docker rm chko")
+    start("chkc", IMAGE, "-v vol:/opt/unsloth-studio")
+    health(f"volume {tag} new image", "chkc")
     inpy(f"volume {tag} chat new", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
-    check(f"volume {tag} listing", "docker exec c ls -la /opt/unsloth-studio; docker logs c 2>&1 | grep -i unsloth-studio | tail", info=True, tail=40)
-    sh("docker stop -t 150 c; docker rm c")
+    check(f"volume {tag} listing", "docker exec chkc ls -la /opt/unsloth-studio; docker logs chkc 2>&1 | grep -i unsloth-studio | tail", info=True, tail=40)
+    sh("docker stop -t 150 chkc; docker rm chkc")
     # a home as the images before the split left it: real code folders on the volume
     check(f"volume {tag} pre-split home", f"docker run --rm -v vol:/opt/unsloth-studio --entrypoint bash {IMAGE} -c '/usr/local/bin/unsloth-studio-home --restore && ls -la /opt/unsloth-studio && test ! -L /opt/unsloth-studio/src'", 2400, tail=30)
     bare("ref"); want = snap("ref", BASE); sh("docker rm -f ref")
-    start("c", IMAGE, "-v vol:/opt/unsloth-studio")
-    health(f"volume {tag} pre-split home new image", "c")
+    start("chkc", IMAGE, "-v vol:/opt/unsloth-studio")
+    health(f"volume {tag} pre-split home new image", "chkc")
     inpy(f"volume {tag} pre-split chat", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
-    base_same(f"volume {tag} pre-split keeps the base venv", "c", want)
-    sh("docker rm -f c; docker volume rm vol")
+    base_same(f"volume {tag} pre-split keeps the base venv", "chkc", want)
+    sh("docker rm -f chkc; docker volume rm vol")
 
 
 UVU = f"docker exec {{c}} {BASE}/bin/uv pip uninstall --python {STU}/bin/python {{p}}"
@@ -270,20 +274,20 @@ def symlink():
     check("links at the start", LINKS.format(c="s0"), info=True, tail=60)
     codec_both("start", "s0")
     for label, cmd in {
-        "uv uninstall npp": UVU.format(c="s", p="nvidia-npp-cu12"),
-        "pip uninstall npp": f"docker exec s {STU}/bin/python -m pip uninstall -y nvidia-npp-cu12",
-        "uv uninstall cudnn": UVU.format(c="s", p="nvidia-cudnn-cu12"),
-        "uv reinstall npp": f"docker exec s {BASE}/bin/uv pip install --python {STU}/bin/python --no-deps --reinstall nvidia-npp-cu12",
-        "pip reinstall npp": f"docker exec s {STU}/bin/python -m pip install --no-deps --force-reinstall nvidia-npp-cu12",
+        "uv uninstall npp": UVU.format(c="chks", p="nvidia-npp-cu12"),
+        "pip uninstall npp": f"docker exec chks {STU}/bin/python -m pip uninstall -y nvidia-npp-cu12",
+        "uv uninstall cudnn": UVU.format(c="chks", p="nvidia-cudnn-cu12"),
+        "uv reinstall npp": f"docker exec chks {BASE}/bin/uv pip install --python {STU}/bin/python --no-deps --reinstall nvidia-npp-cu12",
+        "pip reinstall npp": f"docker exec chks {STU}/bin/python -m pip install --no-deps --force-reinstall nvidia-npp-cu12",
     }.items():
-        bare("s")
-        before = snap("s", BASE)
+        bare("chks")
+        before = snap("chks", BASE)
         check(f"{label} command", cmd, info=True)
-        base_same(f"{label} keeps the base venv", "s", before)
-        check(f"{label} links after", LINKS.format(c="s"), info=True, tail=40)
-        codec_both(f"{label} then", "s")
-        inpy(f"{label} then torch base", f"{BASE}/bin/python", "import torch; print(torch.__version__, 'TORCH OK')", want="TORCH OK", c="s")
-        sh("docker rm -f s")
+        base_same(f"{label} keeps the base venv", "chks", before)
+        check(f"{label} links after", LINKS.format(c="chks"), info=True, tail=40)
+        codec_both(f"{label} then", "chks")
+        inpy(f"{label} then torch base", f"{BASE}/bin/python", "import torch; print(torch.__version__, 'TORCH OK')", want="TORCH OK", c="chks")
+        sh("docker rm -f chks")
 
 
 def update():
@@ -291,37 +295,41 @@ def update():
     ref = EXTRA[0]
     clone = f"git init -q /tmp/u && cd /tmp/u && git remote add origin https://github.com/unslothai/unsloth && git fetch -q --depth 1 origin {ref} && git checkout -q FETCH_HEAD"
     routes = {
-        "helper ref": f"docker exec c unsloth-studio-update --ref {ref} --zoo-ref main",
-        "helper ref with deps": f"docker exec c unsloth-studio-update --ref {ref} --zoo-ref main --with-deps",
-        "helper release": "docker exec c unsloth-studio-update",
-        "cli release": "docker exec c supervisorctl stop studio; docker exec c unsloth studio update; rc=$?; docker exec c supervisorctl start studio; exit $rc",
-        "cli local": f"docker exec c supervisorctl stop studio; docker exec c bash -c '[ -d /tmp/u ] || {{ {clone}; }}' && docker exec -e STUDIO_LOCAL_REPO=/tmp/u c {STU}/bin/unsloth studio update --local; rc=$?; docker exec c supervisorctl start studio; exit $rc",
+        "helper ref": f"docker exec chkc unsloth-studio-update --ref {ref} --zoo-ref main",
+        "helper ref with deps": f"docker exec chkc unsloth-studio-update --ref {ref} --zoo-ref main --with-deps",
+        "helper release": "docker exec chkc unsloth-studio-update",
+        "cli release": "docker exec chkc supervisorctl stop studio; docker exec chkc unsloth studio update; rc=$?; docker exec chkc supervisorctl start studio; exit $rc",
+        "cli local": f"docker exec chkc supervisorctl stop studio; docker exec chkc bash -c '[ -d /tmp/u ] || {{ {clone}; }}' && docker exec -e STUDIO_LOCAL_REPO=/tmp/u chkc {STU}/bin/unsloth studio update --local; rc=$?; docker exec chkc supervisorctl start studio; exit $rc",
     }
     for label, cmd in routes.items():
-        start("c", IMAGE)
-        health(f"{label} before", "c")
-        before = snap("c", BASE)
+        start("chkc", IMAGE)
+        health(f"{label} before", "chkc")
+        before = snap("chkc", BASE)
         inpy(f"{label} packages before", f"{STU}/bin/python", FREEZE, info=True, tail=1)
         for n in (1, 2):
             check(f"{label} run {n}", cmd, 3000, tail=45)
-            base_same(f"{label} run {n} keeps the base venv", "c", before)
+            base_same(f"{label} run {n} keeps the base venv", "chkc", before)
             inpy(f"{label} packages after {n}", f"{STU}/bin/python", FREEZE, info=True, tail=1)
-        check(f"{label} links after", LINKS.format(c="c"), info=True, tail=50)
-        health(f"{label} after", "c")
-        codec_both(label, "c")
+        check(f"{label} links after", LINKS.format(c="chkc"), info=True, tail=50)
+        health(f"{label} after", "chkc")
+        codec_both(label, "chkc")
         inpy(f"{label} chat", f"{BASE}/bin/python", CHAT, want="CHAT OK", env=f"-e PW={PW}")
         inpy(f"{label} HF_TRANSFER=1", f"{STU}/bin/python", HFT, want="DOWNLOAD OK", env="-e HF_HUB_ENABLE_HF_TRANSFER=1")
-        check(f"{label} dependency check", f"docker exec c {BASE}/bin/uv pip check --python {STU}/bin/python", info=True, tail=40)
-        check(f"{label} container log", "docker logs c 2>&1 | tail -80", info=True, tail=30)
-        sh("docker rm -f c")
+        check(f"{label} dependency check", f"docker exec chkc {BASE}/bin/uv pip check --python {STU}/bin/python", info=True, tail=40)
+        check(f"{label} container log", "docker logs chkc 2>&1 | tail -80", info=True, tail=30)
+        sh("docker rm -f chkc")
+
+
+def finish():
+    bad = [r["name"] for r in RES if r["result"] == "FAIL"]
+    with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
+        f.write(f"### {LABEL}\n\n| check | result | s |\n|---|---|---|\n" + "".join(f"| {r['name']} | {r['result']} | {r['secs']} |\n" for r in RES))
+    print("\n===== SUMMARY", LABEL)
+    for r in RES:
+        print(f"{r['result']:4} {r['secs']:7} {r['name']}")
+    print("FAILED:", bad)
+    sys.exit(1 if bad else 0)
 
 
 {"image": image, "symlink": symlink, "update": update}[MODE]()
-bad = [r["name"] for r in RES if r["result"] == "FAIL"]
-with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
-    f.write(f"### {LABEL}\n\n| check | result | s |\n|---|---|---|\n" + "".join(f"| {r['name']} | {r['result']} | {r['secs']} |\n" for r in RES))
-print("\n===== SUMMARY", LABEL)
-for r in RES:
-    print(f"{r['result']:4} {r['secs']:7} {r['name']}")
-print("FAILED:", bad)
-sys.exit(1 if bad else 0)
+finish()
