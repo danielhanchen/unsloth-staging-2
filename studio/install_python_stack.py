@@ -9968,6 +9968,64 @@ def _parse_pinned_pip_config(
     return overrides
 
 
+_LINKED_FOLDERS_RECORD = ".unsloth-linked-folders.json"
+
+
+def _put_linked_folders_back() -> None:
+    """Restores each recorded link whose folder no install filled, also after an update that was killed."""
+    record = install_manifest.venv_root() / _LINKED_FOLDERS_RECORD
+    try:
+        links = json.loads(record.read_text(encoding = "utf-8"))
+    except (OSError, ValueError):
+        return
+    for folder, target in links.items():
+        path = Path(folder)
+        try:
+            if path.is_dir() and not path.is_symlink() and not any(path.iterdir()):
+                path.rmdir()
+            if not os.path.lexists(path):
+                path.parent.mkdir(parents = True, exist_ok = True)
+                path.symlink_to(target)
+        except OSError as exc:
+            _note(f"could not link {path} to {target} again: {exc}")
+            return
+    record.unlink(missing_ok = True)
+
+
+@contextlib.contextmanager
+def _linked_folders_aside(args: "tuple[str, ...]"):
+    """Our Docker image links nvidia/*/lib folders into its notebooks' environment, and an install that moves
+    torch would write or delete there. Without the link it writes here; a folder it leaves out is linked again."""
+    _put_linked_folders_back()
+    links = {}
+    if IS_LINUX and any(re.match(r"torch|nvidia-", arg) for arg in args):
+        root = install_manifest.venv_root().resolve()
+        for path in Path(sysconfig.get_path("purelib")).glob("nvidia/*/lib"):
+            if path.is_symlink() and not path.resolve().is_relative_to(root):
+                links[str(path)] = os.readlink(path)
+    if not links:
+        yield
+        return
+    record = install_manifest.venv_root() / _LINKED_FOLDERS_RECORD
+    record.write_text(json.dumps(links), encoding = "utf-8")
+    try:
+        for folder in links:
+            os.unlink(folder)
+        yield
+    finally:
+        _put_linked_folders_back()
+
+
+def _keeps_linked_folders(install):
+    @functools.wraps(install)
+    def wrapper(label: str, *args: str, **kwargs):
+        with _linked_folders_aside(args):
+            return install(label, *args, **kwargs)
+
+    return wrapper
+
+
+@_keeps_linked_folders
 def pip_install_try(
     label: str,
     *args: str,
@@ -10333,6 +10391,7 @@ def pip_install(
             raise
 
 
+@_keeps_linked_folders
 def _pip_install_once(
     label: str,
     *args: str,
