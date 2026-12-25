@@ -1,0 +1,39 @@
+name: linux triton helper
+on: push
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-24.04, ubuntu-24.04-arm]}}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: {python-version: '3.12'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q ziglang==0.17.1
+          python build.py --out dist
+          sha256sum dist/*
+          unzip -l dist/*manylinux*x86_64.whl
+      - uses: actions/upload-artifact@v7
+        with: {name: "wheels-${{ matrix.os }}", path: dist/*manylinux*.whl}
+  load:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:12', 'debian:13', 'fedora:latest', 'python:3.14-slim-bullseye', 'rockylinux/rockylinux:8']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: {name: "wheels-${{ matrix.os }}", path: dist}
+      - name: stand-ins for the drivers
+        run: |
+          mkdir stubs
+          grep -ohE '\b(cu[A-Z][A-Za-z0-9_]+)' names.txt | sort -u | sed 's/.*/int &(){return 0;}/' > cuda.c
+          gcc -shared -fPIC -o stubs/libcuda.so.1 -Wl,-soname,libcuda.so.1 cuda.c
+          printf 'static int f(){return 0;}\nint hipDriverGetVersion(int*v){*v=70000000;return 0;}\nint hipGetProcAddress(const char*s,void**p){*p=f;return 0;}\n' > hip.c
+          gcc -shared -fPIC -o stubs/libamdhip64.so hip.c
+      - run: docker run --rm -v "$PWD:/w:ro" ${{ matrix.image }} bash /w/in.sh
