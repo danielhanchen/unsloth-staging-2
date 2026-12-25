@@ -563,6 +563,7 @@ import {
   listOpenAIContainers,
 } from "./openai-containers";
 import { isProviderKeyRotationError } from "./providers-api";
+import { watchSandboxCheck } from "./sandbox-capability";
 import {
   beginExternalResearchFollow,
   ingestResearchUpdate,
@@ -6382,6 +6383,7 @@ export function createOpenAIStreamAdapter(
       const forwardAbort = () => runAbort.abort(abortSignal.reason);
       // Declared here because it doubles as this run's identity token on the per-thread maps.
       const serverCancel = () => runAbort.abort();
+      let stopSandboxNotice: (() => void) | undefined;
       if (abortSignal.aborted) {
         forwardAbort();
       } else {
@@ -8190,6 +8192,24 @@ export function createOpenAIStreamAdapter(
               externalProvider?.providerType === CLAUDE_AGENT_PROVIDER_TYPE;
             if (claudeStarting) {
               runtime.setLiveStarting(liveThreadKey(serverCancel), true);
+            }
+
+            if (
+              requestPayload.sandbox_level === "high" &&
+              !requestPayload.bypass_permissions &&
+              requestPayload.enabled_tools?.includes("terminal")
+            ) {
+              const checking = translate("sandboxSetup.checking");
+              stopSandboxNotice = watchSandboxCheck((active) => {
+                const key = liveThreadKey(serverCancel);
+                const mine = useChatRuntimeStore
+                  .getState()
+                  .toolStatusByThreadId[key]?.find((entry) => entry.owner === serverCancel);
+                // Never over a tool's own status, nor clearing one that replaced this.
+                if (active ? !mine : mine?.status === checking) {
+                  runtime.setToolStatus(key, active ? checking : null, serverCancel);
+                }
+              });
             }
 
             for await (const chunk of stream) {
@@ -10218,6 +10238,7 @@ export function createOpenAIStreamAdapter(
         runSignal.removeEventListener("abort", onAbortCancel);
         abortSignal.removeEventListener("abort", forwardAbort);
         // Resolve once: the clears below drop the owner the lookup keys on.
+        stopSandboxNotice?.();
         const cleanupKey = liveThreadKey(serverCancel);
         useChatRuntimeStore.getState().clearUnadoptedChatFullAccessRun(cancelId);
         const confirmStore = useChatRuntimeStore.getState();

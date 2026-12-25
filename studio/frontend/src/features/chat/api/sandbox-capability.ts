@@ -184,6 +184,27 @@ export function loadSandboxCapability({
   return request;
 }
 
+/** Calls ``show(true)`` once the sandbox check, which chat replies wait for, outlasts ``delayMs``. */
+export function watchSandboxCheck(
+  show: (checking: boolean) => void,
+  delayMs = 1000,
+): () => void {
+  let live = true;
+  let shown = false;
+  const timer = setTimeout(() => {
+    shown = true;
+    show(true);
+  }, delayMs);
+  const stop = () => {
+    if (!live) return;
+    live = false;
+    clearTimeout(timer);
+    if (shown) show(false);
+  };
+  void loadSandboxCapability().then(stop);
+  return stop;
+}
+
 const PENDING_RETRY_MS = 1500;
 
 /** A forced read that retries a few times while the backend is still "unknown". */
