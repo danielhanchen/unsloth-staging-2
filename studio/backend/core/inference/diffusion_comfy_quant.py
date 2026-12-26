@@ -736,6 +736,34 @@ def _is_power_of_four(size: Any) -> bool:
     return is_power_of_four(size)
 
 
+def foreign_quant_format(keys: Any) -> Optional[str]:
+    """Quantized by a tool whose weights no single-file loader here reads (bitsandbytes INT8 even loads, as noise)."""
+    ends = {key.rsplit(".", 1)[-1] for key in keys}
+    if "SCB" in ends:
+        return "bitsandbytes INT8"
+    if any(".quant_state.bitsandbytes__" in key for key in keys):
+        return "bitsandbytes 4-bit"
+    if any(end.startswith("_weight_") for end in ends):
+        return "TorchAO"
+    if {"qweight", "wscales"} <= ends:
+        return "SVDQuant"
+    if {"scales", "biases"} <= ends:
+        return "MLX"
+    if any(key.endswith(".weight._data") for key in keys):
+        return "Quanto"
+    return None
+
+
+def foreign_quant_error(keys: Any, filename: str = "") -> Optional[str]:
+    fmt = foreign_quant_format(keys)
+    if fmt is None:
+        return None
+    return (
+        f"{filename or 'This checkpoint'} is quantized in the {fmt} format, which Unsloth cannot load from a "
+        "single file. Pick a GGUF, FP8, INT8 or BF16 file of this model instead."
+    )
+
+
 def comfy_quant_error(scan: Optional[ComfyQuantScan], filename: str = "") -> Optional[str]:
     if scan is None or not scan.problems:
         return None
@@ -749,9 +777,17 @@ def comfy_quant_error(scan: Optional[ComfyQuantScan], filename: str = "") -> Opt
     )
 
 
+def _header_keys(path: Optional[str]) -> tuple:
+    try:
+        return tuple(_read_header(str(path))[0])
+    except Exception:  # noqa: BLE001 -- not ours to diagnose; from_single_file will
+        return ()
+
+
 def refuse_comfy_quant(path: Optional[str], *, plain_fp8: bool = False) -> Optional[ComfyQuantScan]:
+    name = os.path.basename(str(path or ""))
     scan = scan_comfy_quant(path, plain_fp8 = plain_fp8)
-    problem = comfy_quant_error(scan, os.path.basename(str(path or "")))
+    problem = foreign_quant_error(_header_keys(path), name) or comfy_quant_error(scan, name)
     if problem:
         raise ValueError(problem)
     return scan
