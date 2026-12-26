@@ -93,7 +93,7 @@ _KREA2_TOP = {
     "last.modulation.lin": "final_layer.scale_shift_table",
 }
 
-# Left over from training in some files (Comfy-Org's krea2_turbo_fp8); no Krea 2 forward pass reads them.
+# Left over from training in some files; no Krea 2 forward pass reads them.
 _KREA2_UNUSED = frozenset({"last.down.weight", "last.up.weight"})
 
 _KREA2_BLOCK = {
