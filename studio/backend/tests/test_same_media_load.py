@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Load pressed again for the image model that is already on the card, with the same settings."""
+"""Load pressed again for the image or video model that is already on the card, with the same settings."""
 
 from __future__ import annotations
 
@@ -31,11 +31,15 @@ class _Engine(_FakeBackend):
         self._load_token = 0
         self._state = None
         self.offload = "none"
+        self.base = "Tongyi-MAI/Z-Image-Turbo"
 
     def begin_load(self, model_path, **kwargs):
         self._load_token += 1
-        self._state = types.SimpleNamespace(offload_policy = self.offload)
         self.answer = super().begin_load(model_path, **kwargs)
+        self.answer["base_repo"] = self.base
+        self._state = types.SimpleNamespace(
+            offload_policy = self.offload, repo_id = model_path, base_repo = self.base
+        )
         return self.answer
 
     def unload(self):
@@ -159,3 +163,55 @@ def test_a_file_that_changed_on_disk_loads(tmp_path):
     assert same_media_load.same_load(key({"m": now}), key({"m": now}), state)
     # Not on disk before the first load: that load downloaded it.
     assert same_media_load.same_load(key({"m": None}), key({"m": now}), state)
+
+
+VIDEO = {"model_path": "unsloth/LTX-2.3-GGUF", "gguf_filename": "ltx-2.3-Q4_K_M.gguf"}
+
+
+@pytest.fixture
+def video(monkeypatch, tmp_path, healthy_diffusers):
+    from studio.backend.tests import test_video_routes as routes
+
+    class _Video(routes._FakeBackend):
+        broken = False
+
+        def begin_load(self, model_path, **kwargs):
+            self._load_token += 1
+            self.answer = super().begin_load(model_path, **kwargs)
+            return self.answer
+
+        def status(self):
+            return self.answer
+
+        def generate(self, **kwargs):
+            if self.broken:
+                raise RuntimeError("Expected all tensors to be on the same device")
+            return super().generate(**kwargs)
+
+    monkeypatch.setattr(routes, "_FakeBackend", _Video)
+    media_load_ids._reset_for_tests()
+    video_client = routes.client.__wrapped__(monkeypatch, tmp_path)
+    backend = routes.video_module.get_video_backend()
+    yield types.SimpleNamespace(client = video_client, backend = backend, routes = routes)
+    media_load_ids._reset_for_tests()
+
+
+def test_the_video_model_stays_too(video):
+    def load(**more):
+        answer = video.client.post("/api/inference/video/load", json = {**VIDEO, **more})
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["loaded"] is True
+        return video.backend._load_token
+
+    first = load(load_token = "tab-1")
+    assert load(load_token = "tab-2") == first
+    assert media_load_ids.current_id("video", video.backend) == "tab-2"
+    assert load(memory_mode = "low_vram") == first + 1
+    # A clip that failed: the next load is a real one.
+    video.backend.broken = True
+    assert (
+        video.client.post("/api/inference/video/generate", json = {"prompt": "a cat"}).status_code
+        == 200
+    )
+    assert video.routes._wait_terminal(video.client)["phase"] == "failed"
+    assert load(memory_mode = "low_vram") == first + 2

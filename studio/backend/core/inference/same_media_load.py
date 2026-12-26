@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Is a load the one that made the resident image model? Then the model stays, as it does for chat."""
+"""Is a load the one that made the resident image or video model? Then the model stays, as it does for chat."""
 
 from __future__ import annotations
 
@@ -61,6 +61,24 @@ def _on_disk(reference: str, filename: Optional[str]) -> Optional[tuple]:
     return None
 
 
+def _text_encoder_files(request: Any) -> list:
+    supplied = getattr(request, "supplied_text_encoder_files", None)  # image loads only
+    return (supplied() if supplied else None) or []
+
+
+def _account_may_join(state: Any) -> bool:
+    """The route checked what the request names; the base the load resolved is checked here. In doubt: a real load."""
+    from hub.services.models import account_access
+
+    if not account_access.managed_account():
+        return True
+    refs = (getattr(state, "repo_id", None), getattr(state, "base_repo", None))
+    try:
+        return all(isinstance(r, str) and account_access.model_visible(r) for r in refs if r != "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
     """None: never the same load. LoRAs reload: their files change by training, their weights by request."""
     if (os.environ.get(KEEP_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
@@ -71,9 +89,8 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
         refs = {request.model_path: request.gguf_filename}
         for ref in (
             request.base_repo,
-            request.vae_file,
-            request.transformer_prequant_path,
-            *(request.supplied_text_encoder_files() or ()),
+            *(getattr(request, name, None) for name in ("vae_file", "transformer_prequant_path")),
+            *_text_encoder_files(request),
         ):
             if ref:
                 refs.setdefault(ref, None)
@@ -89,7 +106,7 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
 
 
 def same_load(then: LoadKey, now: LoadKey, state: Any) -> bool:
-    if (then.request, then.env) != (now.request, now.env):
+    if (then.request, then.env) != (now.request, now.env) or not _account_may_join(state):
         return False
     if any(sig is not None and sig != now.files.get(ref) for ref, sig in then.files.items()):
         return False
