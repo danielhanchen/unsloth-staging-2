@@ -71915,6 +71915,23 @@ class LlamaCppBackend:
                 _batch_marker = object()
                 batch_conversation_start = len(conversation)
 
+                def _receipts_due() -> bool:
+                    if (
+                        not self._effective_context_length
+                        or estimate_messages_tokens_dense(self._countable_messages(conversation))
+                        + estimate_messages_tokens_dense(safe_tools or [])
+                        <= 0.7 * _receipts_past
+                    ):
+                        return False
+                    try:
+                        return (
+                            _fit_count_tokens(conversation, safe_tools, _reasoning_kw)
+                            > _receipts_past
+                        )
+                    except Exception:
+                        logger.debug("declined call: prompt count failed", exc_info = True)
+                        return True
+
                 # Reuse the text card's id for the first same-name call, or a duplicate card opens.
                 _text_provisional_id = _text_args_id if not has_structured_tc else ""
                 _started_reads: dict = {}
@@ -72146,7 +72163,7 @@ class LlamaCppBackend:
                             _forced_choice_resolved = True
                             resolved_provisional_tool_call_ids.add(decision.tool_call_id)
                             denial = decision.tool_denied_event(_decision_reason)
-                            tool_controller.record_refusal(_decision_reason)
+                            tool_controller.record_refusal(_decision_reason, decision.key)
                             yield denial
                             denied_message = {
                                 "role": "tool",
@@ -72157,8 +72174,8 @@ class LlamaCppBackend:
                                 denied_message["tool_call_id"] = decision.tool_call_id
                                 _tool_card_by_message[id(denied_message)] = decision.tool_call_id
                             conversation.append(denied_message)
-                            # Refused args are rendered; compact them or the context overflows.
-                            if decision.tool_call_id:
+                            # Without room only: a model may send the marker back as its next call.
+                            if decision.tool_call_id and _receipts_due():
                                 conversation[:] = compact_refused_tool_arguments(
                                     conversation, decision.tool_call_id
                                 )
@@ -72743,7 +72760,7 @@ class LlamaCppBackend:
                                 ):
                                     _compact_after = _result_budget < _MIN_USEFUL_RESULT_TOKENS
                                     _every, _n_every = compact_completed_tool_arguments(
-                                        conversation, protect_last = 1
+                                        conversation, protect_last = 1, declined = True
                                     )
                                     _spent_every = None
                                     if _n_every:
@@ -73010,7 +73027,7 @@ class LlamaCppBackend:
                         if _with_result_tokens is None:
                             # Unverified, so apply the compaction the budget assumed rather than overflow the next fit.
                             _fitted, _n_fitted = compact_completed_tool_arguments(
-                                conversation, protect_last = 1
+                                conversation, protect_last = 1, declined = True
                             )
                             _why = "its prompt could not be counted"
                         elif _with_result_tokens > _result_ceiling:
