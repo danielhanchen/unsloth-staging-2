@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import types
 
@@ -44,6 +45,7 @@ class _Engine(_FakeBackend):
             repo_id = model_path,
             base_repo = self.base,
             family = FAMILY,
+            hf_token = kwargs.get("hf_token"),
         )
         return self.answer
 
@@ -215,8 +217,48 @@ def test_a_file_that_changed_on_disk_loads(tmp_path):
     state = types.SimpleNamespace(offload_policy = "none")
     assert not same_media_load.same_load(key({"m": then}), key({"m": now}), state)
     assert same_media_load.same_load(key({"m": now}), key({"m": now}), state)
-    # Not on disk before the first load: that load downloaded it.
-    assert same_media_load.same_load(key({"m": None}), key({"m": now}), state)
+    # Not on disk before the first load: that load downloaded it, and a later change counts.
+    first = key({"m": None})
+    assert same_media_load.same_load(first, key({"m": now}), state)
+    assert not same_media_load.same_load(first, key({"m": then}), state)
+
+
+def test_another_card_loads():
+    key = lambda ordinal: same_media_load.LoadKey("r", {}, {}, ordinal, None)  # noqa: E731
+    state = types.SimpleNamespace(offload_policy = "none")
+    assert same_media_load.same_load(key(0), key(0), state)
+    assert not same_media_load.same_load(key(0), key(1), state)
+
+
+def test_the_kept_model_fetches_with_the_new_token(client, engine):  # noqa: F811
+    _load(client, hf_token = "first")
+    state = engine._state
+    assert state.hf_token == "first"
+    _load(client, hf_token = " second ")
+    assert engine._state is state and state.hf_token == "second"
+    # The copies on other cards keep the first token.
+    engine._card_replica_pool = object()
+    _load(client, hf_token = "second")
+    assert engine._load_token == 1
+    _load(client, hf_token = "third")
+    assert engine._load_token == 2
+
+
+@pytest.mark.parametrize(
+    "module, name",
+    [
+        ("diffusion", "_LoadState"),
+        ("sd_cpp_backend", "_SdState"),
+        ("mlx_diffusion_backend", "_MlxState"),
+    ],
+)
+def test_the_token_of_a_real_state_can_change(module, name):
+    cls = getattr(importlib.import_module(f"core.inference.{module}"), name)
+    state = object.__new__(cls)
+    object.__setattr__(state, "hf_token", "first")
+    key = same_media_load.LoadKey("r", {}, {}, None, None, hf_token = "second")
+    assert same_media_load.same_load(key, key, state)
+    assert state.hf_token == "second"
 
 
 VIDEO = {"model_path": "unsloth/LTX-2.3-GGUF", "gguf_filename": "ltx-2.3-Q4_K_M.gguf"}

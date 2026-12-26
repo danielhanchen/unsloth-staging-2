@@ -58248,7 +58248,7 @@ async def load_diffusion_model_gated(
         from core.inference.same_media_load import load_key, same_load
 
         same_key = (
-            await asyncio.to_thread(load_key, asked, gpu_ordinal, getattr(engine, "_state", None))
+            await asyncio.to_thread(load_key, asked, gpu_ordinal, engine)
             if user_initiated
             else None
         )

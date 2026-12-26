@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,6 +34,9 @@ class LoadKey:
     cache_only: bool = False
     # What the asking account may read of the resident; None: everything.
     readable: Optional[frozenset] = None
+    hf_token: Optional[str] = field(default = None, repr = False)
+    # Copies on other cards, each with the first loader's token.
+    replicas: bool = False
 
 
 def _others_mib(ordinal: Optional[int]) -> Optional[int]:
@@ -105,7 +108,7 @@ def _sd_cpp_streamed(state: Any) -> bool:
 def load_key(
     request: Any,
     ordinal: Optional[int],
-    state: Any = None,
+    engine: Any = None,
 ) -> Optional[LoadKey]:
     """None: never the same load. LoRAs reload: their files change by training, their weights by request."""
     if (os.environ.get(KEEP_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
@@ -131,7 +134,12 @@ def load_key(
             others_mib = _others_mib(ordinal),
             budget = snapshot_upcoming_load_budget(),
             cache_only = bool(getattr(request, "local_files_only", False)),
-            readable = _readable(state),
+            readable = _readable(getattr(engine, "_state", None)),
+            hf_token = (request.hf_token or "").strip() or None,
+            replicas = any(
+                getattr(engine, name, None) is not None
+                for name in ("_card_replica_pool", "_replicas")
+            ),
         )
     except Exception:  # noqa: BLE001 - an unreadable file: the load itself says what is wrong
         return None
@@ -140,6 +148,8 @@ def load_key(
 def _difference(then: LoadKey, now: LoadKey, state: Any) -> Optional[str]:
     if then.request != now.request:
         return "another setting"
+    if then.ordinal != now.ordinal:
+        return "another card"
     # New names do not count: the first load imports Unsloth, which sets some.
     changed = [name for name, value in then.env.items() if now.env.get(name) != value]
     if changed:
@@ -150,6 +160,8 @@ def _difference(then: LoadKey, now: LoadKey, state: Any) -> Optional[str]:
         return "it may download now"
     if now.readable is not None and not now.readable.issuperset(_built_from(state)):
         return "the account"
+    if now.replicas and getattr(state, "hf_token", None) != now.hf_token:
+        return "the Hugging Face token"
     for ref, sig in then.files.items():
         if sig is not None and sig != now.files.get(ref):
             return f"the files of {ref}"
@@ -168,4 +180,10 @@ def same_load(then: LoadKey, now: LoadKey, state: Any) -> bool:
     difference = _difference(then, now, state)
     if difference:
         logger.info("media.load: loads again, changed since the last load: %s", difference)
-    return difference is None
+        return False
+    # What the first load downloaded: from here on a change of it counts.
+    then.files.update({ref: sig for ref, sig in now.files.items() if then.files.get(ref) is None})
+    if hasattr(state, "hf_token"):
+        # Later pictures fetch LoRAs and ControlNets with it. The state is frozen and known by identity.
+        object.__setattr__(state, "hf_token", now.hf_token)
+    return True
