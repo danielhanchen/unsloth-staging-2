@@ -51,6 +51,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs = "+")
     ap.add_argument("--wait", type = int, default = 900)
+    ap.add_argument("--again", action = "store_true", help = "analyse a known file again")
     args = ap.parse_args()
     key = os.environ["VT_API_KEY"]
     for spec in args.files:
@@ -60,6 +61,11 @@ def main():
         try:
             attrs = call(key, "GET", f"/files/{sha}")["data"]["attributes"]
             results, stats = attrs.get("last_analysis_results", {}), attrs.get("last_analysis_stats", {})
+            if args.again:
+                old = sorted(f"{n}={r.get('result')}" for n, r in results.items() if r.get("category") in ("malicious", "suspicious"))
+                a = wait_analysis(key, call(key, "POST", f"/files/{sha}/analyse", b"")["data"]["id"], args.wait)
+                if a is not None:
+                    source, results, stats = f"analysed again, before: {old}", a.get("results", {}), a.get("stats", {})
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise
