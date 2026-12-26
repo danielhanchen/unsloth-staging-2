@@ -10,6 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from loggers import get_logger
+
+logger = get_logger(__name__)
+
 KEEP_ENV = "UNSLOTH_DIFFUSION_KEEP_SAME_LOAD"
 # Neither the caller's token nor its download permission changes what is loaded.
 _NOT_COMPARED = {"load_token", "hf_token", "local_files_only", "planned_te_bf16_auto"}
@@ -105,15 +109,28 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
         return None
 
 
-def same_load(then: LoadKey, now: LoadKey, state: Any) -> bool:
-    if then.request != now.request or not _account_may_join(state):
-        return False
+def _difference(then: LoadKey, now: LoadKey, state: Any) -> Optional[str]:
+    if then.request != now.request:
+        return "another setting"
     # New names do not count: the first load imports Unsloth, which sets some.
-    if any(now.env.get(name) != value for name, value in then.env.items()):
-        return False
-    if any(sig is not None and sig != now.files.get(ref) for ref, sig in then.files.items()):
-        return False
+    changed = [name for name, value in then.env.items() if now.env.get(name) != value]
+    if changed:
+        return ", ".join(changed)
+    if not _account_may_join(state):
+        return "the account"
+    for ref, sig in then.files.items():
+        if sig is not None and sig != now.files.get(ref):
+            return f"the files of {ref}"
     if getattr(state, "offload_policy", "none") == "none" or then.others_mib is None:
-        return True
+        return None
     others = _others_mib(then.ordinal)
-    return others is None or others + _ROOM_MIB > then.others_mib
+    if others is None or others + _ROOM_MIB > then.others_mib:
+        return None
+    return f"{then.others_mib - others} MiB more free on the card"
+
+
+def same_load(then: LoadKey, now: LoadKey, state: Any) -> bool:
+    difference = _difference(then, now, state)
+    if difference:
+        logger.info("media.load: loads again, changed since the last load: %s", difference)
+    return difference is None
