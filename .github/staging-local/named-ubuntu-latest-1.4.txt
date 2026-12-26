@@ -1,0 +1,13 @@
+tests/test_parallel_env.py
+tests/test_pp_moe_checkpoint_gloo.py
+tests/test_pp_schedules_gloo.py
+tests/test_rocm_torch_gates.py
+tests/test_strict_dynamo_flag.py
+tests/test_tiling_block_compile.py
+tests/test_trainer_checkpoints_save_and_resume.py
+tests/test_two_forwards_before_one_backward.py
+tests/test_ulysses_deepseek.py
+tests/test_ulysses_hybrid_mixer_exchange_gloo.py
+tests/test_varlen_pack.py
+tests/utils/test_hybrid_packing_default.py
+tests/utils/test_rocm_sdpa_check.py

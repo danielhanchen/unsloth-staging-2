@@ -1,0 +1,2 @@
+tests/test_parallel_capabilities_evidence.py
+tests/test_parallel_cp_compose_gloo.py
