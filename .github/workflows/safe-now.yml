@@ -15,4 +15,4 @@ jobs:
     - name: Scan
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
-      run: python3 -u vt_scan_files.py main_live=files/install_main.ps1 pr26736=files/install_pr26736.ps1 main_without_comments=files/install_main_nocomments.ps1 rel17=files/install_rel17.ps1 pip_16=files/install_pip.ps1 --again --wait 2400
+      run: python3 -u vt_scan_files.py now_install=files/now_install.ps1 now_setup=files/now_setup.ps1 old_plus_line=files/old_plus_line.ps1 new_plus_line=files/new_plus_line.ps1 old_without_comments=files/install_main_nocomments.ps1 --wait 900
