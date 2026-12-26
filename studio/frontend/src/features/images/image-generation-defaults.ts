@@ -53,6 +53,7 @@ const MODEL_DEFAULTS: Array<{
   { match: "qwen-image-2512", steps: 50, guidance: 4 },
   { match: "qwen-image-flash", steps: 4, guidance: 1 },
   { match: "qwen-image", steps: 20, guidance: 4 },
+  { match: "qwen-rapid", steps: 4, guidance: 1 },
   { match: "z-image", steps: 25, guidance: 3 },
   { match: "lumina", steps: 50, guidance: 4 },
   // Distilled keys must precede their family's key.
@@ -99,6 +100,17 @@ export function stepsSliderMax(modelDefault: number, current: number): number {
   return Math.min(STEPS_REQUEST_MAX, Number.isFinite(wanted) ? Math.ceil(wanted) : STEPS_SLIDER_MAX);
 }
 
+// Mirrors backend _few_steps_of: Qwen-Image files with a speed LoRA inside name their steps and run without guidance.
+const FEW_STEP_ROWS = new Set(["qwen-image", "qwen-image-edit", "qwen-image-edit-2509", "qwen-image-2512", "qwen-rapid"]);
+const NAMED_STEPS = /(?:^|[^0-9])([1-9]|1[0-6])[-_ ]?steps?(?![a-z])/;
+
+function fewStepsOf(match: string, id: string): number | null {
+  if (!FEW_STEP_ROWS.has(match)) return null;
+  const named = NAMED_STEPS.exec(id);
+  if (named) return Number(named[1]);
+  return id.includes("rapid") ? 4 : id.includes("lightning") ? 8 : null;
+}
+
 export function defaultsFor(repoId: string): {
   steps: number;
   guidance: number;
@@ -110,9 +122,9 @@ export function defaultsFor(repoId: string): {
   const matched = MODEL_DEFAULTS.find(
     (entry) => id.includes(entry.match) || folded.includes(fold(entry.match)),
   );
-  return matched
-    ? { steps: matched.steps, guidance: matched.guidance }
-    : DEFAULT_GEN;
+  if (!matched) return DEFAULT_GEN;
+  const few = fewStepsOf(matched.match, id);
+  return few ? { steps: few, guidance: 1 } : { steps: matched.steps, guidance: matched.guidance };
 }
 
 const DEFAULT_SIZES: ReadonlyArray<{ match: string; width: number; height: number }> = [

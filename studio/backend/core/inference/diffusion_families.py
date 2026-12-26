@@ -2083,6 +2083,8 @@ _GENERATION_DEFAULTS: tuple[tuple[str, int, float], ...] = (
     ("qwen-image-2512", 50, 4.0),
     ("qwen-image-flash", 4, 1.0),
     ("qwen-image", 20, 4.0),
+    # Rapid-AIO's files are named without "image": Qwen-Rapid-AIO-NSFW-v11.1_Q4_K_M.gguf.
+    ("qwen-rapid", 4, 1.0),
     # diffusers Z-Image g = ComfyUI cfg - 1 (pos + g * (pos - neg)).
     ("z-image", 25, 3.0),
     ("lumina", 50, 4.0),
@@ -2208,12 +2210,30 @@ def transformer_variant_differs_from_base(
     return base_row is not None and _first_variant(rows, identifiers) not in (None, base_row)
 
 
+# Qwen-Image files with a speed LoRA already inside (LightX2V's Lightning files, Rapid-AIO): the name states the
+# steps, and they run without guidance. Mirrored by the UI's fewStepsOf.
+_FEW_STEP_ROWS = frozenset(
+    {"qwen-image", "qwen-image-edit", "qwen-image-edit-2509", "qwen-image-2512", "qwen-rapid"}
+)
+_NAMED_STEPS = re.compile(r"(?<![0-9])([1-9]|1[0-6])[-_ ]?steps?(?![a-z])")
+
+
+def _few_steps_of(key: str, needle: str) -> Optional[int]:
+    if key not in _FEW_STEP_ROWS:
+        return None
+    named = _NAMED_STEPS.search(needle)
+    if named:
+        return int(named.group(1))
+    return 4 if "rapid" in needle else 8 if "lightning" in needle else None
+
+
 def _generation_defaults_row(*identifiers: Optional[str]) -> Optional[tuple[str, int, float]]:
     for identifier in identifiers:
         needle = model_identity(identifier).lower()
         for row in _GENERATION_DEFAULTS:
             if name_key_in(row[0], needle):
-                return row
+                few = _few_steps_of(row[0], needle)
+                return (row[0], few, 1.0) if few else row
     return None
 
 
