@@ -562,7 +562,8 @@ def _safetensors_header_for_pick(
         else:
             return {}, {}
     except Exception:  # noqa: BLE001 -- offline, gated or odd: the loader's own check still runs
-        return {}, {}
+        # Remembered too: plan, preflight and load would each wait out the timeout.
+        tensors, metadata = {}, {}
     found = (tensors, metadata)
     with _CACHE_LOCK:
         if len(_SAFETENSORS_HEADER_CACHE) >= _HEADER_PREFIX_CACHE_MAX:

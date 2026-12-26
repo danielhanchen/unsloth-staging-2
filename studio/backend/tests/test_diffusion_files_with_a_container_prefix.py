@@ -372,7 +372,7 @@ def test_a_foreign_hub_file_is_refused_from_its_header_before_the_download(
 ):
     from types import SimpleNamespace
 
-    asked = []
+    asked, tokens = [], []
 
     class _Hub:
         def parse_safetensors_file_metadata(
@@ -382,6 +382,7 @@ def test_a_foreign_hub_file_is_refused_from_its_header_before_the_download(
             token = None,
         ):
             asked.append(filename)
+            tokens.append(token)
             if "gone" in filename:
                 raise OSError("offline")
             info = SimpleNamespace(dtype = "I8", shape = [4, 4])
@@ -393,10 +394,16 @@ def test_a_foreign_hub_file_is_refused_from_its_header_before_the_download(
     for _ in range(2):
         assert "bitsandbytes INT8" in d._single_file_refusal(fam, "me/q", "int8.safetensors", None)
     assert asked == ["int8.safetensors"]
-    assert d._single_file_refusal(fam, "me/q", "gone.safetensors", None) is None
+    for _ in range(2):
+        assert d._single_file_refusal(fam, "me/q", "gone.safetensors", None) is None
     assert d._single_file_refusal(fam, "me/q", "other.safetensors", None, False) is None
     assert d._single_file_refusal(fam, "me/q", "int8.gguf", None) is None
     assert asked == ["int8.safetensors", "gone.safetensors"]
+    # an answer given to one account is never served to another, and anonymous stays anonymous
+    for token in ("hf_a", "hf_b", False):
+        d._single_file_refusal(fam, "me/q", "int8.safetensors", token)
+    assert asked[2:] == ["int8.safetensors"] * 3
+    assert tokens == [None, None, "hf_a", "hf_b", False]
 
 
 @pytest.mark.parametrize("prefix", ["", PREFIX])
