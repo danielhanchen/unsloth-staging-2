@@ -560,7 +560,7 @@ def _safetensors_header_for_pick(
             tensors = {name: (str(v.dtype), tuple(v.shape)) for name, v in meta.tensors.items()}
         else:
             return {}, {}
-    except Exception:  # noqa: BLE001 -- offline, gated or odd: the loader's own check still runs
+    except Exception:  # noqa: BLE001 -- fails open; cached so later checks do not wait again
         tensors, metadata = {}, {}
     found = (tensors, metadata)
     with _CACHE_LOCK:

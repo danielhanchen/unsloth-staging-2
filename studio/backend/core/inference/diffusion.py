@@ -5731,6 +5731,7 @@ def _single_file_plain_fp8_native(fam: Any, *, lora: bool = False) -> bool:
 
 
 def _single_file_widens_plain_fp8(fam: Any) -> bool:
+    """Only from_single_file widens; the other loaders keep FP8 stored when RAM is short."""
     if fam is None or getattr(fam, "single_file_is_pipeline", False) or is_anima_family(fam):
         return False
     try:
