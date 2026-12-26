@@ -1,0 +1,709 @@
+diff --git a/studio/frontend/src/lib/assistant-ui-message-client.ts b/studio/frontend/src/lib/assistant-ui-message-client.ts
+new file mode 100644
+index 0000000000..c187e9f8fd
+--- /dev/null
++++ b/studio/frontend/src/lib/assistant-ui-message-client.ts
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++/*
++ * assistant-ui's MessageClient with part clients made on request. Upstream mounts four nested resources
++ * and a store subscription for every part of every message, but only the rows near the reader are on
++ * screen, so a long agent chat held thousands of clients nobody asked for: most of its memory, and most
++ * of the freeze on opening it. A part has no state of its own, so its state is derived from the message
++ * here, and its client is built the first time `part()` asks. The rest follows @assistant-ui/core 0.1.17
++ * (dist/store/runtime-clients/message-runtime-client.js).
++ */
++
++import { tapClientLookup, tapClientResource } from "@assistant-ui/store";
++import { resource, tapEffect, tapMemo, tapResource, tapState, withKey } from "@assistant-ui/tap";
++import { symbolInnerMessage } from "../../node_modules/@assistant-ui/core/dist/runtime/utils/external-store-message.js";
++import { toMessagePartStatus } from "../../node_modules/@assistant-ui/core/dist/runtime/api/message-runtime.js";
++import { AttachmentRuntimeClient } from "../../node_modules/@assistant-ui/core/dist/store/runtime-clients/attachment-runtime-client.js";
++import { ComposerClient } from "../../node_modules/@assistant-ui/core/dist/store/runtime-clients/composer-runtime-client.js";
++import { tapSubscribable } from "../../node_modules/@assistant-ui/core/dist/store/runtime-clients/tap-subscribable.js";
++import { getClientState } from "../../node_modules/@assistant-ui/store/dist/tapClientResource.js";
++import {
++  SYMBOL_CLIENT_INDEX,
++  tapClientStack,
++} from "../../node_modules/@assistant-ui/store/dist/utils/tap-client-stack-context.js";
++
++/* eslint-disable @typescript-eslint/no-explicit-any -- upstream's runtime layer, which it types internally */
++type Runtime = any;
++type PartState = Record<string, unknown>;
++
++/** The store's private "current output" symbol: the one property getClientState reads. */
++const SYMBOL_GET_OUTPUT: symbol = (() => {
++  let seen: string | symbol | undefined;
++  getClientState(
++    new Proxy({}, { get: (_target, prop) => ((seen = prop), {}) }) as Parameters<typeof getClientState>[0],
++  );
++  if (typeof seen !== "symbol") throw new Error("assistant-ui store: client output symbol not found");
++  return seen;
++})();
++
++const partKey = (part: any, index: number): string =>
++  "toolCallId" in part && part.toolCallId != null ? `toolCallId-${part.toolCallId}` : `index-${index}`;
++
++/** Upstream's ShallowMemoizeSubject rule: the keys of the new state decide. */
++const sameState = (next: PartState, previous: PartState | undefined): boolean =>
++  previous !== undefined && Object.keys(next).every((key) => Object.is(next[key], previous[key]));
++
++const partState = (message: any, index: number): PartState => {
++  const part = message.content[index];
++  return Object.freeze({
++    ...part,
++    ...{ [symbolInnerMessage]: part[symbolInnerMessage] },
++    status: toMessagePartStatus(message, index, part),
++  });
++};
++
++type Parts = { content: readonly any[]; keys: string[]; index: Map<string, number>; states: PartState[] };
++const NO_PARTS: Parts = { content: [], keys: [], index: new Map(), states: [] };
++
++function deriveParts(message: any, previous: Parts): Parts {
++  const { content } = message;
++  let same = content.length === previous.keys.length;
++  const keys: string[] = [];
++  const index = new Map<string, number>();
++  const states: PartState[] = [];
++  for (let i = 0; i < content.length; i++) {
++    const key = partKey(content[i], i);
++    if (index.has(key)) throw new Error(`Duplicate key ${key} in message parts`);
++    index.set(key, i);
++    keys.push(key);
++    const at = previous.keys[i] === key ? i : previous.index.get(key);
++    const last = at === undefined ? undefined : previous.states[at];
++    // A streamed token replaces one part: the others are the same objects.
++    const kept =
++      last !== undefined &&
++      content[i] === previous.content[at as number] &&
++      last.status === toMessagePartStatus(message, i, content[i]);
++    const next = kept ? last : partState(message, i);
++    const state = kept || sameState(next, last) ? (last as PartState) : next;
++    states.push(state);
++    if (at !== i || state !== last) same = false;
++  }
++  return same ? previous : { content, keys, index, states };
++}
++
++/** What `part()` returns: upstream's client proxy surface over one part. */
++function createPartClient(message: Runtime, state: PartState, partIndex: number, clientIndex: number) {
++  const committed = { state, partIndex };
++  let runtime: Runtime;
++  let runtimeIndex = -1;
++  const getRuntime = () => {
++    if (runtimeIndex !== committed.partIndex) {
++      runtimeIndex = committed.partIndex;
++      runtime = message.getMessagePartByIndex(runtimeIndex);
++    }
++    return runtime;
++  };
++  const output = {
++    getState: () => committed.state,
++    addToolResult: (result: unknown) => getRuntime().addToolResult(result),
++    resumeToolCall: (payload: unknown) => getRuntime().resumeToolCall(payload),
++    __internal_getRuntime: getRuntime,
++  };
++  const client = Object.defineProperties({ ...output }, {
++    [SYMBOL_GET_OUTPUT]: { value: output },
++    [SYMBOL_CLIENT_INDEX]: { value: clientIndex },
++    toJSON: { value: () => "ClientProxy" },
++  });
++  return { committed, client: Object.freeze(client) };
++}
++
++type PartClient = ReturnType<typeof createPartClient>;
++
++function tapPartClients(runtime: Runtime, message: any) {
++  const clientIndex = tapClientStack().length;
++  const store = tapMemo(() => ({ parts: NO_PARTS, clients: new Map<string, PartClient>() }), [runtime, clientIndex]);
++  const parts = tapMemo(() => (store.parts = deriveParts(message, store.parts)), [store, message]);
++
++  tapEffect(() => {
++    // A client whose part is gone keeps its last state, as upstream's does.
++    for (const [key, { committed }] of store.clients) {
++      const index = parts.index.get(key);
++      if (index === undefined) store.clients.delete(key);
++      else {
++        committed.state = parts.states[index];
++        committed.partIndex = index;
++      }
++    }
++  }, [store, parts]);
++
++  return tapMemo(() => {
++    const at = (index: number) => {
++      const key = parts.keys[index];
++      let entry = store.clients.get(key);
++      if (!entry) store.clients.set(key, (entry = createPartClient(runtime, parts.states[index], index, clientIndex)));
++      return entry.client;
++    };
++    return {
++      state: parts.states,
++      get: (lookup: { index: number } | { key: string }) => {
++        if ("index" in lookup) {
++          if (lookup.index < 0 || lookup.index >= parts.keys.length) {
++            throw new Error(`tapClientLookup: Index ${lookup.index} out of bounds (length: ${parts.keys.length})`);
++          }
++          return at(lookup.index);
++        }
++        const index = parts.index.get(lookup.key);
++        if (index === undefined) throw new Error(`tapClientLookup: Key "${lookup.key}" not found`);
++        return at(index);
++      },
++    };
++  }, [store, parts, runtime, clientIndex]);
++}
++
++const MessageAttachmentClientByIndex = resource(({ runtime, index }: { runtime: Runtime; index: number }) => {
++  const attachmentRuntime = tapMemo(() => runtime.getAttachmentByIndex(index), [runtime, index]);
++  return tapResource(AttachmentRuntimeClient({ runtime: attachmentRuntime }));
++});
++
++export const MessageClient = resource(({ runtime, threadIdRef }: { runtime: Runtime; threadIdRef: any }) => {
++  const runtimeState: any = tapSubscribable(runtime);
++  const [isCopiedState, setIsCopied] = tapState(false);
++  const [isHoveringState, setIsHovering] = tapState(false);
++  const messageIdRef = tapMemo(
++    () => ({
++      get current() {
++        return runtime.getState().id;
++      },
++    }),
++    [runtime],
++  );
++  const composer = tapClientResource(ComposerClient({ runtime: runtime.composer, threadIdRef, messageIdRef }) as never) as any;
++  const parts = tapPartClients(runtime, runtimeState);
++  const attachments = tapClientLookup(
++    () =>
++      (runtimeState.attachments ?? []).map((attachment: any, idx: number) =>
++        withKey(attachment.id, MessageAttachmentClientByIndex({ runtime, index: idx }) as never),
++      ),
++    [runtimeState.attachments, runtime],
++  ) as any;
++  const state = tapMemo(
++    () => ({
++      ...runtimeState,
++      parts: parts.state,
++      composer: composer.state,
++      isCopied: isCopiedState,
++      isHovering: isHoveringState,
++    }),
++    [runtimeState, parts.state, composer.state, isCopiedState, isHoveringState],
++  );
++  return {
++    getState: () => state,
++    composer: () => composer.methods,
++    reload: (config: unknown) => runtime.reload(config),
++    speak: () => runtime.speak(),
++    stopSpeaking: () => runtime.stopSpeaking(),
++    submitFeedback: (feedback: unknown) => runtime.submitFeedback(feedback),
++    switchToBranch: (options: unknown) => runtime.switchToBranch(options),
++    getCopyText: () => runtime.unstable_getCopyText(),
++    part: (selector: { index: number } | { toolCallId: string }) =>
++      "index" in selector ? parts.get({ index: selector.index }) : parts.get({ key: `toolCallId-${selector.toolCallId}` }),
++    attachment: (selector: { id: string } | { index: number }) =>
++      "id" in selector ? attachments.get({ key: selector.id }) : attachments.get(selector),
++    setIsCopied,
++    setIsHovering,
++    __internal_getRuntime: () => runtime,
++  };
++});
+diff --git a/studio/frontend/src/lib/assistant-ui-tap-cells.ts b/studio/frontend/src/lib/assistant-ui-tap-cells.ts
+new file mode 100644
+index 0000000000..26ed3f3bec
+--- /dev/null
++++ b/studio/frontend/src/lib/assistant-ui-tap-cells.ts
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++/*
++ * tap's memo, ref and const hooks without the parts of a reducer they never use. Upstream 0.5.10 builds
++ * all three on `tapReducer`, so each one allocates a dispatch closure, two scopes and a Set for updates
++ * that can never arrive. assistant-ui runs about 18 of them per message part, mounted or not: 137,000 in
++ * a 600-turn chat. Commit, rollback and strict-mode double calls follow upstream.
++ */
++
++import { isDevelopment } from "../../node_modules/@assistant-ui/tap/dist/core/helpers/env.js";
++import { getCurrentResourceFiber } from "../../node_modules/@assistant-ui/tap/dist/core/helpers/execution-context.js";
++import { markCellDirty } from "../../node_modules/@assistant-ui/tap/dist/core/helpers/root.js";
++import type { tapConst as upstreamConst } from "../../node_modules/@assistant-ui/tap/dist/hooks/tap-const.js";
++import { depsShallowEqual } from "../../node_modules/@assistant-ui/tap/dist/hooks/utils/depsShallowEqual.js";
++import { tapHook } from "../../node_modules/@assistant-ui/tap/dist/hooks/utils/tapHook.js";
++
++type Memoized = { value: unknown; deps: readonly unknown[] };
++
++/** Shared by every cell: these hooks never queue an update, and root.js only clears the queue. */
++const NO_UPDATES: ReadonlySet<never> & { clear: () => void } = new Set<never>();
++
++/** The fields root.js commits and rolls back. */
++class Cell {
++  type = "reducer" as const;
++  queue = NO_UPDATES;
++  dirty = false;
++  workInProgress: unknown;
++  current: unknown;
++  constructor(initial: unknown) {
++    this.workInProgress = initial;
++    this.current = initial;
++  }
++}
++
++const newMemoCell = () => new Cell(null);
++
++export function tapMemo<T>(fn: () => T, deps: readonly unknown[]): T {
++  const fiber = getCurrentResourceFiber();
++  const cell = tapHook("reducer", newMemoCell as never) as unknown as Cell;
++  const previous = cell.workInProgress as Memoized | null;
++  if (previous !== null && depsShallowEqual(previous.deps, deps)) return previous.value as T;
++  const value = fn();
++  if (isDevelopment && fiber.devStrictMode) void fn();
++  markCellDirty(fiber, cell as never);
++  cell.workInProgress = { value, deps } satisfies Memoized;
++  return value;
++}
++
++/** Upstream also takes the dependency list its lint rule wants, and ignores it too. */
++export const tapConst = (<T>(getValue: T | (() => T)): T => {
++  const cell = tapHook("reducer", (() => {
++    if (typeof getValue !== "function") return new Cell(getValue);
++    const value = (getValue as () => T)();
++    if (isDevelopment && getCurrentResourceFiber().devStrictMode) void (getValue as () => T)();
++    return new Cell(value);
++  }) as never) as unknown as Cell;
++  return cell.workInProgress as T;
++}) as typeof upstreamConst;
++
++export function tapRef<T>(initialValue?: T): { current: T | undefined } {
++  const cell = tapHook("reducer", (() => new Cell({ current: initialValue })) as never) as unknown as Cell;
++  return cell.workInProgress as { current: T | undefined };
++}
+diff --git a/studio/frontend/src/lib/assistant-ui-tap-fiber.ts b/studio/frontend/src/lib/assistant-ui-tap-fiber.ts
+new file mode 100644
+index 0000000000..cafa6bb04d
+--- /dev/null
++++ b/studio/frontend/src/lib/assistant-ui-tap-fiber.ts
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++/*
++ * tap's resource fibers with arrays cut to size. V8 gives an array 17 slots on its first push, and every
++ * fiber keeps two for as long as its message is in the chat: its hook cells and its last effects.
++ */
++
++import { renderResourceFiber as upstreamRender } from "../../node_modules/@assistant-ui/tap/dist/core/ResourceFiber.js";
++
++export {
++  commitResourceFiber,
++  createResourceFiber,
++  unmountResourceFiber,
++} from "../../node_modules/@assistant-ui/tap/dist/core/ResourceFiber.js";
++
++export const renderResourceFiber: typeof upstreamRender = (fiber, props) => {
++  const first = fiber.isFirstRender;
++  const result = upstreamRender(fiber, props);
++  // The hook count is fixed after the first render, and tasks are only added while rendering.
++  if (first) fiber.cells = fiber.cells.slice();
++  (result as { effectTasks: (() => void)[] }).effectTasks = result.effectTasks.slice();
++  return result;
++};
+diff --git a/studio/frontend/src/lib/assistant-ui-tap-resources.ts b/studio/frontend/src/lib/assistant-ui-tap-resources.ts
+index 57db928d67..375ff3bc14 100644
+--- a/studio/frontend/src/lib/assistant-ui-tap-resources.ts
++++ b/studio/frontend/src/lib/assistant-ui-tap-resources.ts
+@@ -26,7 +26,7 @@ import {
+   createResourceFiber,
+   renderResourceFiber,
+   unmountResourceFiber,
+-} from "../../node_modules/@assistant-ui/tap/dist/core/ResourceFiber.js";
++} from "./assistant-ui-tap-fiber.ts";
+ import { withContextProvider as upstreamWithContextProvider } from "../../node_modules/@assistant-ui/tap/dist/core/context.js";
+ import { getCurrentResourceFiber } from "../../node_modules/@assistant-ui/tap/dist/core/helpers/execution-context.js";
+ 
+diff --git a/studio/frontend/tests/assistant-ui-message-client.test.ts b/studio/frontend/tests/assistant-ui-message-client.test.ts
+new file mode 100644
+index 0000000000..b27fb4f6a0
+--- /dev/null
++++ b/studio/frontend/tests/assistant-ui-message-client.test.ts
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++// The message client with part clients made on request, against assistant-ui's own on the same message:
++// the same states, the same identities kept and dropped, the same calls reaching the runtime.
++
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import test from "node:test";
++
++// Deleting MessageChannel makes tap use setTimeout; a MessageChannel would keep Node's loop alive.
++delete (globalThis as { MessageChannel?: unknown }).MessageChannel;
++/* eslint-disable @typescript-eslint/no-explicit-any -- drives assistant-ui's untyped internals */
++const at = (file: string): Promise<any> => import(`../node_modules/@assistant-ui/${file}`);
++const { createResourceRoot, flushResourcesSync, resource } = await at("tap/dist/index.js");
++const { withAssistantTapContextProvider } = await at("store/dist/utils/tap-assistant-context.js");
++const { getClientIndex } = await at("store/dist/utils/tap-client-stack-context.js");
++const { getClientState, tapClientResource } = await at("store/dist/tapClientResource.js");
++const { MessageRuntimeImpl } = await at("core/dist/runtime/api/message-runtime.js");
++const upstream = (await at("core/dist/store/runtime-clients/message-runtime-client.js")).MessageClient;
++const ours = (await import("../src/lib/assistant-ui-message-client.ts")).MessageClient as any;
++
++type Part = Record<string, unknown> & { type: string };
++const COMPLETE = { type: "complete" };
++const RUNNING = { type: "running" };
++
++function mount(client: any, first: any) {
++  let message = first;
++  let parts = 0;
++  const calls: unknown[] = [];
++  const subscribers = new Set<() => void>();
++  const subscribe = (f: () => void) => (subscribers.add(f), () => void subscribers.delete(f));
++  const thread = {
++    getEditComposer: () => undefined,
++    addToolResult: (o: unknown) => void calls.push(["result", o]),
++    resumeToolCall: (o: unknown) => void calls.push(["resume", o]),
++    subscribe: () => () => undefined,
++    unstable_on: () => () => undefined,
++  };
++  const runtime = new MessageRuntimeImpl(
++    { path: { ref: "m" }, getState: () => message, subscribe },
++    { path: { ref: "t" }, getState: () => thread, subscribe },
++  );
++  const byIndex = runtime.getMessagePartByIndex;
++  runtime.getMessagePartByIndex = (i: number) => (parts++, byIndex(i));
++  const Root = resource(() =>
++    withAssistantTapContextProvider({ clientRef: { current: null }, emit: () => undefined }, () =>
++      tapClientResource(client({ runtime, threadIdRef: { current: "t" } })),
++    ),
++  );
++  const root = createResourceRoot();
++  const sub = root.render(Root());
++  return {
++    calls,
++    root,
++    partRuntimes: () => parts,
++    subscribers: () => subscribers.size,
++    proxy: () => sub.getValue().methods,
++    state: () => sub.getValue().state,
++    set: (next: any) => {
++      message = next;
++      flushResourcesSync(() => [...subscribers].forEach((f) => f()));
++    },
++  };
++}
++
++const message = (content: Part[], extra: object = {}) => ({
++  id: "m1",
++  parentId: null,
++  role: "assistant",
++  status: RUNNING,
++  content,
++  metadata: { custom: {} },
++  ...extra,
++});
++const text = (t: string): Part => ({ type: "text", text: t });
++const tool = (id: string, result?: unknown): Part => ({
++  type: "tool-call", toolCallId: id, toolName: "python", args: { code: id }, argsText: id, ...(result === undefined ? {} : { result }),
++});
++
++/** Which entries of `now` are the same object as in `before`. */
++const kept = (before: unknown[], now: unknown[]) => now.map((v, i) => before.includes(v) && before.indexOf(v) === i);
++
++test("states, kept identities and part clients match assistant-ui's through a random agent reply", () => {
++  let seed = 7;
++  const random = (n: number) => ((seed = (seed * 48271) % 2147483647), seed % n);
++  for (let run = 0; run < 40; run++) {
++    let current = message([text("a")]);
++    const a = mount(upstream, current);
++    const b = mount(ours, current);
++    let calls = 0;
++    for (let step = 0; step < 40; step++) {
++      const content = [...current.content];
++      const i = random(content.length || 1);
++      const op = random(9);
++      if (op === 0) content.push(text(`t${step}`));
++      else if (op === 1) content.push(tool(`c${run}_${step}`));
++      else if (op === 2 && content.length) {
++        const last = content.length - 1;
++        content[last] = content[last].type === "text" ? text(`${content[last].text as string}x`) : { ...content[last], result: "done" };
++      } else if (op === 3 && content.length > 1) content.splice(i, 1);
++      else if (op === 4) content.splice(i, 0, tool(`i${run}_${step}`, "r"));
++      else if (op === 5) content.push({ type: "reasoning", text: `r${step}` });
++      else if (op === 6 && content.length) content[i] = { ...content[i] };
++      const extra = op === 7 ? { status: random(2) ? COMPLETE : RUNNING } : op === 8 ? { metadata: { custom: { step } } } : {};
++      current = { ...current, content, ...extra };
++
++      const before = [a, b].map((m) => ({
++        parts: m.state().parts as unknown[],
++        clients: m.state().parts.map((_: unknown, k: number) => m.proxy().part({ index: k })) as any[],
++      }));
++      a.set(current);
++      b.set(current);
++      const [sa, sb] = [a.state(), b.state()];
++      assert.deepEqual(sb, sa, `run ${run} step ${step} op ${op}`);
++      assert.deepEqual(kept(before[1].parts, sb.parts), kept(before[0].parts, sa.parts), "the same part states are kept");
++      const [ca, cb] = [a, b].map((m) => m.state().parts.map((_: unknown, k: number) => m.proxy().part({ index: k })) as any[]);
++      assert.deepEqual(kept(before[1].clients, cb), kept(before[0].clients, ca), "the same part clients are kept");
++      // A client held from before the update, its part maybe gone, answers as upstream's does.
++      before[0].clients.forEach((old, k) => assert.deepEqual(before[1].clients[k].getState(), old.getState()));
++      sa.parts.forEach((state: Part, k: number) => {
++        assert.equal(getClientState(cb[k]), sb.parts[k]);
++        assert.equal(getClientIndex(cb[k]), getClientIndex(ca[k]));
++        if (state.type !== "tool-call") return;
++        for (const m of [a, b]) {
++          const client = m.proxy().part({ toolCallId: state.toolCallId });
++          assert.equal(client, m.proxy().part({ index: k }));
++          client.addToolResult(`${step}`);
++          client.resumeToolCall({ step });
++        }
++        calls += 2;
++      });
++      assert.deepEqual(b.calls, a.calls);
++    }
++    assert.ok(calls > 0, "tool calls were exercised");
++    a.root.unmount();
++    b.root.unmount();
++    assert.equal(b.subscribers(), 0);
++  }
++});
++
++test("a part nobody asks for costs no client and no subscription", () => {
++  const long = message(Array.from({ length: 50 }, (_, i) => (i % 2 ? tool(`c${i}`, "r") : text(`t${i}`))));
++  const a = mount(upstream, long);
++  const b = mount(ours, long);
++  assert.ok(a.partRuntimes() >= 50, "assistant-ui makes one per part");
++  assert.equal(b.partRuntimes(), 0);
++  assert.ok(b.subscribers() < a.subscribers() / 5, `${b.subscribers()} against ${a.subscribers()} subscriptions`);
++  assert.equal(b.proxy().part({ index: 3 }).getState().toolCallId, "c3");
++  assert.equal(b.partRuntimes(), 0, "reading a part's state needs no runtime for it");
++});
++
++test("what assistant-ui refuses is refused the same way", () => {
++  const messages = [upstream, ours].map((client) => {
++    const m = mount(client, message([text("a"), tool("c1")]));
++    const said: string[] = [];
++    for (const ask of [{ index: 2 }, { index: -1 }, { toolCallId: "nope" }]) {
++      try {
++        m.proxy().part(ask);
++      } catch (error) {
++        said.push((error as Error).message);
++      }
++    }
++    try {
++      m.proxy().part({ index: 0 }).addToolResult("x");
++    } catch (error) {
++      said.push((error as Error).message);
++    }
++    const part = m.proxy().part({ index: 0 });
++    said.push(JSON.stringify(part), String("then" in part), String(part.then));
++    return said;
++  });
++  assert.equal(messages[0].length, 7);
++  assert.deepEqual(messages[1], messages[0]);
++});
++
++test("this follows core 0.1.17 and store 0.2.9", () => {
++  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
++  assert.equal(pkg.dependencies["@assistant-ui/core"], "0.1.17", "re-check assistant-ui-message-client.ts on upgrade");
++  assert.equal(pkg.dependencies["@assistant-ui/store"], "0.2.9", "re-check assistant-ui-message-client.ts on upgrade");
++});
+diff --git a/studio/frontend/tests/assistant-ui-tap-cells.test.ts b/studio/frontend/tests/assistant-ui-tap-cells.test.ts
+new file mode 100644
+index 0000000000..c4934056e7
+--- /dev/null
++++ b/studio/frontend/tests/assistant-ui-tap-cells.test.ts
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++// The memo, ref and const hooks without reducer machinery, and fibers with arrays cut to size, against
++// tap's own: the same values, identities and recomputations through commits and discarded renders.
++
++import assert from "node:assert/strict";
++import { readFileSync, readdirSync } from "node:fs";
++import test from "node:test";
++import { fileURLToPath } from "node:url";
++
++// Deleting MessageChannel makes tap use setTimeout; a MessageChannel would keep Node's loop alive.
++delete (globalThis as { MessageChannel?: unknown }).MessageChannel;
++/* eslint-disable @typescript-eslint/no-explicit-any -- drives assistant-ui's untyped internals */
++const at = (file: string): Promise<any> => import(`../node_modules/@assistant-ui/tap/dist/${file}`);
++const tap = await at("index.js");
++const upstreamFiber = await at("core/ResourceFiber.js");
++const { commitRoot, createResourceFiberRoot, setRootVersion } = await at("core/helpers/root.js");
++const cells: any = await import("../src/lib/assistant-ui-tap-cells.ts");
++const ourFiber: any = await import("../src/lib/assistant-ui-tap-fiber.ts");
++const { ASSISTANT_UI_INNER, assistantUiInner } = await import("../vite-plugin-assistant-ui-inner.ts");
++
++type Hooks = { tapMemo: any; tapRef: any; tapConst: any };
++
++function harness(hooks: Hooks, fibers: any, strict: "root" | null) {
++  const log: string[] = [];
++  let made = 0;
++  let set: (v: number) => void = () => undefined;
++  const root = createResourceFiberRoot((cb: () => boolean) => void (cb() && version++));
++  let version = 0;
++  const type = tap.resource(({ a, b }: { a: number; b: number }) => {
++    const [state, setState] = tap.tapState(0);
++    set = setState;
++    const ref = hooks.tapRef(a);
++    const constant = hooks.tapConst(() => ({ made: ++made }), []);
++    const plain = hooks.tapConst("plain", []);
++    const memo = hooks.tapMemo(() => (log.push(`memo ${a} ${state}`), { sum: a + state }), [a, state]);
++    const nothing = hooks.tapMemo(() => undefined, [b]);
++    tap.tapEffect(() => (log.push(`effect ${memo.sum}`), () => void log.push(`cleanup ${memo.sum}`)), [memo]);
++    return { ref, constant, plain, memo, nothing };
++  });
++  const fiber = fibers.createResourceFiber(type, root, undefined, strict);
++  return {
++    log,
++    fiber,
++    setState: (v: number) => set(v),
++    render: (props: object) => (setRootVersion(root, version), fibers.renderResourceFiber(fiber, props)),
++    commit: (result: any) => (commitRoot(root), fibers.commitResourceFiber(fiber, result)),
++    unmount: () => fibers.unmountResourceFiber(fiber),
++    /** As React does when it drops a render: the next one starts from the committed version. */
++    discard: () => (version++, setRootVersion(root, version), version--, setRootVersion(root, version)),
++  };
++}
++
++for (const strict of ["root", null] as const) {
++  test(`values, identities and recomputations match tap's${strict ? " in strict mode" : ""}`, () => {
++    let seed = 11;
++    const random = (n: number) => ((seed = (seed * 48271) % 2147483647), seed % n);
++    for (let run = 0; run < 50; run++) {
++      const pair = [harness(tap, upstreamFiber, strict), harness(cells, ourFiber, strict)];
++      const last: any[] = [undefined, undefined];
++      let props = { a: 0, b: 0 };
++      for (let step = 0; step < 25; step++) {
++        const op = random(6);
++        if (op === 0) props = { ...props, a: random(3) };
++        if (op === 1) props = { ...props, b: random(3) };
++        if (op === 2 && step > 0) {
++          const v = random(3);
++          pair.forEach((h) => h.setState(v));
++        }
++        const results = pair.map((h) => h.render(props));
++        const seen = results.map((r, i) => {
++          const o = r.output;
++          const was = last[i];
++          return {
++            sum: o.memo.sum, ref: o.ref.current, plain: o.plain, nothing: o.nothing, made: o.constant.made,
++            same: was && [o.memo === was.memo, o.ref === was.ref, o.constant === was.constant],
++          };
++        });
++        assert.deepEqual(seen[1], seen[0], `run ${run} step ${step} op ${op}`);
++        if (op === 3 && step > 0) pair.forEach((h) => h.discard());
++        else pair.forEach((h, i) => (h.commit(results[i]), (last[i] = results[i].output)));
++        assert.deepEqual(pair[1].log, pair[0].log, `run ${run} step ${step} op ${op}`);
++      }
++      pair.forEach((h) => h.unmount());
++      assert.deepEqual(pair[1].log, pair[0].log);
++    }
++  });
++}
++
++test("a hook count that changes between renders is still refused", () => {
++  for (const [hooks, fibers] of [[tap, upstreamFiber], [cells, ourFiber]]) {
++    const type = tap.resource(({ n }: { n: number }) => Array.from({ length: n }, () => hooks.tapRef(0)));
++    for (const [first, then] of [[1, 2], [2, 1]]) {
++      const fiber = fibers.createResourceFiber(type, createResourceFiberRoot(() => undefined), undefined, null);
++      fibers.renderResourceFiber(fiber, { n: first });
++      assert.throws(() => fibers.renderResourceFiber(fiber, { n: then }), /Rendered/);
++    }
++  }
++});
++
++test("a memo, ref or const holds no dispatch and no queue of its own", () => {
++  const type = tap.resource(() => (cells.tapMemo(() => 1, []), cells.tapRef(1), cells.tapConst(1, []), null));
++  const fiber = ourFiber.createResourceFiber(type, createResourceFiberRoot(() => undefined), undefined, null);
++  ourFiber.renderResourceFiber(fiber, {});
++  assert.equal(fiber.cells.length, 3);
++  assert.equal(new Set(fiber.cells.map((c: any) => c.queue)).size, 1, "one shared empty queue");
++  assert.ok(fiber.cells.every((c: any) => !("dispatch" in c) && c.queue.size === 0));
++});
++
++test("every import of a replaced file inside assistant-ui resolves to its stand-in, and nothing else does", () => {
++  const packages = fileURLToPath(new URL("../node_modules/@assistant-ui/", import.meta.url));
++  const found = new Set<string>();
++  for (const name of ["tap", "core", "store", "react"]) {
++    for (const file of readdirSync(`${packages}${name}/dist`, { recursive: true, encoding: "utf8" })) {
++      if (!file.endsWith(".js")) continue;
++      const source = [...ASSISTANT_UI_INNER.keys()][0].split("/tap/dist/")[0];
++      const importer = `${source}/${name}/dist/${file.replaceAll("\\", "/")}`;
++      for (const [, id] of readFileSync(importer, "utf8").matchAll(/from "(\.[^"]+)"/g)) {
++        const target = new URL(id, `file://${importer.startsWith("/") ? "" : "/"}${importer}`).pathname;
++        const expected = [...ASSISTANT_UI_INNER].find(([original]) => target.endsWith(original))?.[1];
++        assert.equal(assistantUiInner(id, importer), expected, `${id} from ${importer}`);
++        assert.equal(assistantUiInner(id, importer.replaceAll("/", "\\")), expected, "with Windows separators");
++        if (expected) found.add(expected);
++      }
++    }
++  }
++  assert.equal(found.size, new Set(ASSISTANT_UI_INNER.values()).size, "every stand-in is reached");
++  const own = fileURLToPath(new URL("../src/lib/assistant-ui-tap-fiber.ts", import.meta.url));
++  assert.equal(assistantUiInner("../../node_modules/@assistant-ui/tap/dist/core/ResourceFiber.js", own), undefined);
++});
+diff --git a/studio/frontend/vite-plugin-assistant-ui-inner.ts b/studio/frontend/vite-plugin-assistant-ui-inner.ts
+new file mode 100644
+index 0000000000..a628c968b4
+--- /dev/null
++++ b/studio/frontend/vite-plugin-assistant-ui-inner.ts
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import { realpathSync } from "node:fs";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++const HERE = path.dirname(fileURLToPath(import.meta.url));
++/** Vite's module ids use forward slashes on Windows too. */
++const slashes = (file: string) => file.replaceAll("\\", "/");
++const PACKAGES = slashes(realpathSync(path.resolve(HERE, "node_modules/@assistant-ui")));
++
++/** assistant-ui files that its other files import by relative path, and what replaces them. */
++export const ASSISTANT_UI_INNER: ReadonlyMap<string, string> = new Map(
++  [
++    ["tap/dist/hooks/tap-memo.js", "assistant-ui-tap-cells.ts"],
++    ["tap/dist/hooks/tap-ref.js", "assistant-ui-tap-cells.ts"],
++    ["tap/dist/hooks/tap-const.js", "assistant-ui-tap-cells.ts"],
++    ["tap/dist/core/ResourceFiber.js", "assistant-ui-tap-fiber.ts"],
++    ["core/dist/store/runtime-clients/message-runtime-client.js", "assistant-ui-message-client.ts"],
++  ].map(([file, standIn]) => [`${PACKAGES}/${file}`, slashes(path.resolve(HERE, "src/lib", standIn))]),
++);
++
++/** The stand-in for a relative import inside assistant-ui; the stand-ins' own imports get upstream's file. */
++export function assistantUiInner(id: string, importer: string | undefined): string | undefined {
++  if (!importer || !id.startsWith(".")) return undefined;
++  const from = slashes(importer);
++  if (!from.startsWith(`${PACKAGES}/`)) return undefined;
++  return ASSISTANT_UI_INNER.get(path.posix.join(path.posix.dirname(from), id));
++}
+diff --git a/studio/frontend/vite.config.ts b/studio/frontend/vite.config.ts
+index 0ce7f59f27..21c1999ae0 100644
+--- a/studio/frontend/vite.config.ts
++++ b/studio/frontend/vite.config.ts
+@@ -5,6 +5,7 @@ import path from "node:path";
+ import tailwindcss from "@tailwindcss/vite";
+ import react from "@vitejs/plugin-react";
+ import { type Plugin, defineConfig } from "vite";
++import { assistantUiInner } from "./vite-plugin-assistant-ui-inner";
+ import { chatPagePreload } from "./vite-plugin-chat-preload";
+ import { childSelectorOrder } from "./vite-plugin-child-selectors";
+ import { englishSplit } from "./vite-plugin-english-split";
+@@ -35,8 +36,8 @@ const TAP_ENTRIES = new Map([
+ function assistantUiTapStandIn() {
+   return {
+     name: "assistant-ui-tap-stand-in",
+-    resolveId(id: string, _importer?: string, options?: { isEntry?: boolean }) {
+-      return TAP_STAND_IN.get(id) ?? (options?.isEntry ? TAP_ENTRIES.get(id) : undefined) ?? null;
++    resolveId(id: string, importer?: string, options?: { isEntry?: boolean }) {
++      return TAP_STAND_IN.get(id) ?? (options?.isEntry ? TAP_ENTRIES.get(id) : undefined) ?? assistantUiInner(id, importer) ?? null;
+     },
+   };
+ }

@@ -1,0 +1,120 @@
+name: studiobench A/B
+'on':
+  push:
+    branches:
+    - uiperf-ws5-wave96
+permissions:
+  contents: read
+jobs:
+  arms:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - arm: result
+          label: Merge base vs head
+        - arm: null-control
+          label: Merge base vs itself, the null
+    env:
+      UNSLOTH_DISABLE_UPDATE_CHECK: '1'
+      PORT_A: '18904'
+      PORT_B: '18905'
+      HOME_A: ${{ github.workspace }}/.parity/home_a
+      HOME_B: ${{ github.workspace }}/.parity/home_b
+      OUT_DIR: outputs/parity-${{ matrix.arm }}
+      SHOT_DIR: outputs/shots-${{ matrix.arm }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      with:
+        node-version: '22'
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: '3.12'
+    - name: Resolve the merge base and the head
+      id: refs
+      run: 'git fetch --no-tags https://github.com/unslothai/unsloth 5e25763449459af41457a518fbf510af912937e4 cb0ad239860e7f62fd746205716e14335f2abef5
+
+        B=cb0ad239860e7f62fd746205716e14335f2abef5; [ "${{ matrix.arm }}" = result ] || B=5e25763449459af41457a518fbf510af912937e4
+
+        echo "merge_base=5e25763449459af41457a518fbf510af912937e4" >> "$GITHUB_OUTPUT"; echo "head=cb0ad239860e7f62fd746205716e14335f2abef5" >> "$GITHUB_OUTPUT"; echo "side_b=$B" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Check the two sides out as separate trees
+      run: 'set -euo pipefail
+
+        # Separate trees: install.sh --local is an editable install of the tree it runs from.
+
+        git worktree add --detach "$RUNNER_TEMP/side_a" "${{ steps.refs.outputs.merge_base }}"
+
+        git worktree add --detach "$RUNNER_TEMP/side_b" "${{ steps.refs.outputs.side_b }}"
+
+        '
+    - name: Restore the uv download cache
+      id: uv-cache
+      uses: ./.github/actions/uv-cache-restore
+    - name: Install the base side
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        HF_TOKEN: ${{ github.event_name != 'pull_request' && secrets.HF_TOKEN || '' }}
+      run: bash .github/scripts/parity-install-side.sh "$RUNNER_TEMP/side_a" "$HOME_A" logs/install_a.log
+    - name: Install the treatment side
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        HF_TOKEN: ${{ github.event_name != 'pull_request' && secrets.HF_TOKEN || '' }}
+      run: bash .github/scripts/parity-install-side.sh "$RUNNER_TEMP/side_b" "$HOME_B" logs/install_b.log
+    - name: Declare this job a uv cache consumer, not a producer
+      uses: ./.github/actions/uv-cache-save
+      with:
+        cache-hit: ${{ steps.uv-cache.outputs.cache-hit }}
+        key: ${{ steps.uv-cache.outputs.key }}
+        save: 'false'
+    - name: Pin the Playwright version so the browser cache has a key
+      id: pw
+      run: 'pip install ''playwright>=1.45,<2'' psutil
+
+        echo "version=$(python -c ''import playwright; from importlib.metadata import version; print(version("playwright"))'')" >> "$GITHUB_OUTPUT"
+
+        # Browser builds differ per OS release; one restored onto another release exits at launch.
+
+        echo "os=$(. /etc/os-release && echo "${ID}-${VERSION_ID}")" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Restore the Playwright browser cache
+      id: pw-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      with:
+        path: ~/.cache/ms-playwright
+        key: ms-playwright-${{ runner.os }}-${{ steps.pw.outputs.os }}-${{ steps.pw.outputs.version }}-c-v2
+    - name: Install the Chromium engine
+      id: pw-install
+      env:
+        RETRY_ATTEMPTS: '2'
+        RETRY_ATTEMPT_TIMEOUT: '300'
+        APT_ACQUIRE_RETRIES: '0'
+      run: "if [ \"${{ steps.pw-cache.outputs.cache-hit }}\" != \"true\" ]; then\n  bash .github/scripts/retry-with-apt-lock.sh \\\n    python -m playwright install chromium\nfi\n\nprobe() {\n  python - <<'PY'\nimport sys\nfrom playwright.sync_api import sync_playwright\nwith sync_playwright() as p:\n    try:\n        browser = p.chromium.launch()\n        browser.close()\n    except Exception as exc:\n        print(f\"chromium will not start: {type(exc).__name__}: {exc}\")\n        sys.exit(1)\nprint(\"chromium launches; system libraries are present\")\nPY\n}\n\nif probe; then\n  echo \"::notice::skipped playwright install-deps; the runner image already has the libraries\"\nelse\n  echo \"system libraries are missing, installing them\"\n  bash .github/scripts/retry-with-apt-lock.sh \\\n    python -m playwright install-deps chromium\n  probe\nfi\n"
+    - name: Boot both Unsloth instances
+      timeout-minutes: 3
+      run: "set -euo pipefail\nboot() {\n  local home=\"$1\" port=\"$2\" label=\"$3\"\n  local bin\n  bin=\"$(bash .github/scripts/parity-find-unsloth.sh \"$home\")\"\n  UNSLOTH_STUDIO_HOME=\"$home\" PATH=\"$(dirname \"$bin\"):$PATH\" \\\n    bash .github/scripts/boot-studio-api-only.sh \\\n      --port \"$port\" --log \"logs/studio_${label}.log\" --pid-var \"STUDIO_${label}_PID\"\n  bash .github/scripts/wait-for-health.sh --port \"$port\" --log \"logs/studio_${label}.log\"\n  # Read the bootstrap password once here: it is deleted after first use.\n  local pw\n  pw=\"$(cat \"$home/auth/.bootstrap_password\")\"\n  echo \"::add-mask::$pw\"\n  echo \"PASSWORD_${label}=$pw\" >> \"$GITHUB_ENV\"\n}\nboot \"$HOME_A\" \"$PORT_A\" a\nboot \"$HOME_B\" \"$PORT_B\" b\n"
+    - name: Both arms start from an empty thread list
+      timeout-minutes: 2
+      run: "set -euo pipefail\npython - \"$HOME_A\" \"$HOME_B\" <<'PY'\nimport pathlib\nimport sqlite3\nimport sys\n\nbad = False\nfor home in sys.argv[1:]:\n    db = pathlib.Path(home) / \"studio.db\"\n    if not db.exists():\n        print(f\"  {home}: no studio.db yet, so no thread can be in it\")\n        continue\n    # Read-only, and immutable so a live writer cannot block the read.\n    con = sqlite3.connect(f\"file:{db}?mode=ro\", uri = True)\n    try:\n        n = con.execute(\"SELECT count(*) FROM chat_threads\").fetchone()[0]\n    except sqlite3.Error as exc:\n        # A schema this does not recognise is NOT MEASURED, and saying so beats\n        # passing quietly on a check that has silently stopped checking.\n        print(f\"::error::{home}: could not count chat_threads ({exc})\")\n        bad = True\n        continue\n    finally:\n        con.close()\n    print(f\"  {home}: {n} existing thread(s)\")\n    if n:\n        bad = True\nif bad:\n    print(\"::error::an arm is\
+        \ not starting clean. Anything it renders is partly some\")\n    print(\"other run, so the pair below would be a real screenshot of the wrong state.\")\n    sys.exit(1)\nPY\n"
+    - name: Drive both sides through one session
+      timeout-minutes: 300
+      run: "set -euo pipefail\npython -m tests.studio.studiobench \\\n  --tier standard --rungs 10K,100K --reps 12 \\\n  --attach \"http://127.0.0.1:${PORT_A}\" \\\n  --attach-b \"http://127.0.0.1:${PORT_B}\" \\\n  --branch \"${{ steps.refs.outputs.merge_base }}\" \\\n  --ab \"${{ steps.refs.outputs.side_b }}\" \\\n  --password \"$PASSWORD_a\" \\\n  --password-b \"$PASSWORD_b\" \\\n  --windowed-arm base,treatment \\\n  --engine chromium \\\n  --parity-shots \"$SHOT_DIR\" \\\n  --out \"$OUT_DIR\"\n"
+    - name: Report
+      if: always()
+      run: python -m tests.studio.studiobench --report "$OUT_DIR/payload.jsonl" --tier standard || true; cat "$OUT_DIR/summary.md" || true
+    - if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: sbench-${{ matrix.arm }}
+        path: outputs/parity-*
