@@ -15,6 +15,23 @@ KEEP_ENV = "UNSLOTH_DIFFUSION_KEEP_SAME_LOAD"
 _NOT_COMPARED = {"load_token", "hf_token", "local_files_only", "planned_te_bf16_auto"}
 # This much more free memory can give a streamed model a faster placement, so it loads again.
 _ROOM_MIB = 512
+# Set by the first load itself, which imports Unsloth.
+SET_BY_UNSLOTH = frozenset(
+    "UNSLOTH_" + name
+    for name in (
+        "IS_PRESENT",
+        "PATCHED",
+        "HAS_FBGEMM",
+        "BNB_ROCM_VERSION_SOURCE",
+        "COMPILE_DISABLE",
+        "FORCE_SINGLE_COMPILE_WORKER",
+        "HIGH_PRECISION_LAYERNORM",
+        "TORCHAO_DISABLED_FOR",
+        "TRITON_LIBHIP",
+        "TRITON_REFUSED",
+        "ZOO_DISABLE_GPU_INIT",
+    )
+)
 
 
 @dataclass(frozen = True)
@@ -96,7 +113,13 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
                 refs.setdefault(ref, None)
         return LoadKey(
             request = request.model_dump_json(exclude = _NOT_COMPARED, exclude_none = True),
-            env = tuple(sorted(i for i in os.environ.items() if i[0].startswith("UNSLOTH_"))),
+            env = tuple(
+                sorted(
+                    (k, v)
+                    for k, v in os.environ.items()
+                    if k.startswith("UNSLOTH_") and k not in SET_BY_UNSLOTH
+                )
+            ),
             files = {ref: _on_disk(ref, name) for ref, name in refs.items()},
             ordinal = ordinal,
             others_mib = _others_mib(ordinal),

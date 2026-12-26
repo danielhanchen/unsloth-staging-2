@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import types
 
 import pytest
@@ -147,6 +149,29 @@ def test_a_changed_switch_or_the_kill_switch_loads(client, engine, monkeypatch):
     _load(client)
     _load(client)
     assert engine._load_token == 4
+
+
+def test_what_the_first_load_sets_by_importing_unsloth_is_no_change(client, engine, monkeypatch):  # noqa: F811
+    monkeypatch.delenv("UNSLOTH_PATCHED", raising = False)
+    _load(client)
+    monkeypatch.setenv("UNSLOTH_PATCHED", "1")
+    _load(client)
+    _load(client)
+    assert engine._load_token == 1
+
+
+def test_every_variable_that_an_import_of_unsloth_sets_is_known():
+    pytest.importorskip("unsloth_zoo")
+    code = (
+        "import os; before = set(os.environ); import unsloth; "
+        "print('SET', *(k for k in os.environ if k.startswith('UNSLOTH_') and k not in before))"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UNSLOTH_")}
+    done = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True)
+    lines = [line for line in done.stdout.splitlines() if line.startswith("SET ")]
+    if not lines:
+        pytest.skip(f"Unsloth cannot be imported here: {done.stderr[-300:]}")
+    assert set(lines[-1].split()[1:]) <= same_media_load.SET_BY_UNSLOTH
 
 
 def test_a_file_that_changed_on_disk_loads(tmp_path):
