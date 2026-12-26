@@ -15,29 +15,12 @@ KEEP_ENV = "UNSLOTH_DIFFUSION_KEEP_SAME_LOAD"
 _NOT_COMPARED = {"load_token", "hf_token", "local_files_only", "planned_te_bf16_auto"}
 # This much more free memory can give a streamed model a faster placement, so it loads again.
 _ROOM_MIB = 512
-# Set by the first load itself, which imports Unsloth.
-SET_BY_UNSLOTH = frozenset(
-    "UNSLOTH_" + name
-    for name in (
-        "IS_PRESENT",
-        "PATCHED",
-        "HAS_FBGEMM",
-        "BNB_ROCM_VERSION_SOURCE",
-        "COMPILE_DISABLE",
-        "FORCE_SINGLE_COMPILE_WORKER",
-        "HIGH_PRECISION_LAYERNORM",
-        "TORCHAO_DISABLED_FOR",
-        "TRITON_LIBHIP",
-        "TRITON_REFUSED",
-        "ZOO_DISABLE_GPU_INIT",
-    )
-)
 
 
 @dataclass(frozen = True)
 class LoadKey:
     request: str
-    env: tuple
+    env: dict[str, str]
     # {reference: what is on disk}; None: nothing yet, the load downloads it.
     files: dict[str, Optional[tuple]]
     ordinal: Optional[int]
@@ -113,13 +96,7 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
                 refs.setdefault(ref, None)
         return LoadKey(
             request = request.model_dump_json(exclude = _NOT_COMPARED, exclude_none = True),
-            env = tuple(
-                sorted(
-                    (k, v)
-                    for k, v in os.environ.items()
-                    if k.startswith("UNSLOTH_") and k not in SET_BY_UNSLOTH
-                )
-            ),
+            env = {k: v for k, v in os.environ.items() if k.startswith("UNSLOTH_")},
             files = {ref: _on_disk(ref, name) for ref, name in refs.items()},
             ordinal = ordinal,
             others_mib = _others_mib(ordinal),
@@ -129,7 +106,10 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
 
 
 def same_load(then: LoadKey, now: LoadKey, state: Any) -> bool:
-    if (then.request, then.env) != (now.request, now.env) or not _account_may_join(state):
+    if then.request != now.request or not _account_may_join(state):
+        return False
+    # New names do not count: the first load imports Unsloth, which sets some.
+    if any(now.env.get(name) != value for name, value in then.env.items()):
         return False
     if any(sig is not None and sig != now.files.get(ref) for ref, sig in then.files.items()):
         return False
