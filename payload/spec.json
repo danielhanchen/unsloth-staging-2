@@ -1,0 +1,153 @@
+{
+ "arms": [
+  {
+   "pkg": "unsloth",
+   "url": "https://github.com/unslothai/unsloth",
+   "sha": "bf5a0cdb0c9cc10e781740b5c42603b73a3fb48b",
+   "patch": "arm0.patch"
+  },
+  {
+   "pkg": "unsloth",
+   "url": "https://github.com/unslothai/unsloth",
+   "sha": "bf5a0cdb0c9cc10e781740b5c42603b73a3fb48b",
+   "patch": "arm1.patch"
+  }
+ ],
+ "with": [
+  {
+   "pkg": "unsloth_zoo",
+   "url": "https://github.com/unslothai/unsloth-zoo",
+   "sha": "5b4796f70ac7ff91a29b8c27d37be0fe2410c89f",
+   "patch": "with_unsloth_zoo.patch"
+  }
+ ],
+ "envs": [
+  [
+   "transformers==5.27.1"
+  ],
+  [
+   "transformers==4.57.6",
+   "peft==0.18.0",
+   "trl==0.24.0",
+   "torchao==0.16.0"
+  ]
+ ],
+ "shards": [
+  [
+   "tests/test_async_grpo_packed_rows.py",
+   "tests/test_async_grpo_patch.py",
+   "tests/test_block_cudagraphs_packed_buckets.py",
+   "tests/test_block_cudagraphs_packed_hf.py",
+   "tests/test_cpu_processes_dpo_padding_free.py",
+   "tests/test_packed_rows_every_class.py",
+   "tests/test_token_budget_rank_skew.py",
+   "tests/test_tolerated_cast_and_compiled_packing.py"
+  ],
+  [
+   "tests/test_deepseek_v41_packing_gate.py",
+   "tests/test_dpo_prefix_share.py",
+   "tests/test_packed_rows_rounding.py",
+   "tests/test_token_balance_vision_estimate.py",
+   "tests/test_ulysses_deepseek.py",
+   "tests/test_ulysses_uneven_heads_gloo.py",
+   "tests/utils/test_lfm2_hub_conv_packing.py"
+  ],
+  [
+   "tests/test_async_grpo_trl_tree.py",
+   "tests/test_mrope_packing_boundary.py",
+   "tests/test_nemochonk_native.py",
+   "tests/test_padding_free_boundary_leak.py",
+   "tests/test_token_balance_attention_cost.py",
+   "tests/test_token_budget_batches.py",
+   "tests/test_trl_async_distillation_patch.py"
+  ]
+ ],
+ "opts": [],
+ "reqs": [
+  "wheel>=0.42.0",
+  "packaging",
+  "torch>=2.4.0,<2.17.0",
+  "torchvision",
+  "numpy",
+  "tqdm",
+  "psutil",
+  "tyro",
+  "protobuf",
+  "bitsandbytes>=0.45.5,!=0.46.0,!=0.48.0",
+  "triton>=3.0.0 ; ('linux' in sys_platform)",
+  "triton-windows ; (sys_platform == 'win32') and (platform_machine == 'AMD64' or platform_machine == 'x86_64')",
+  "sentencepiece>=0.2.0",
+  "datasets>=3.4.1,!=4.0.*,!=4.1.0,!=4.4.*,!=4.5.0,<=5.2.0",
+  "accelerate>=0.34.1",
+  "peft>=0.18.0,!=0.11.0",
+  "huggingface_hub>=0.34.0",
+  "diffusers",
+  "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.0,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
+  "trl>=0.18.2,!=0.19.0,<=1.20.0",
+  "typer>=0.19.0,<0.29",
+  "rich",
+  "pydantic",
+  "pyyaml ; sys_platform != 'win32'",
+  "pyyaml<=6.0.5 ; sys_platform == 'win32'",
+  "hf-xet>=1.5.2,<=1.8.2 ; sys_platform == 'win32' and python_version >= '3.10' and (platform_machine == 'AMD64' or platform_machine == 'ARM64')",
+  "json5>=0.9.25",
+  "nest-asyncio",
+  "huggingface-hub>=0.34.0",
+  "structlog>=24.1.0",
+  "click>=8.0",
+  "certifi>=2026.10.19",
+  "pyarrow<25 ; sys_platform == 'win32' and platform_machine != 'ARM64'",
+  "charset-normalizer<=3.5.3 ; sys_platform == 'win32'",
+  "markupsafe<=3.0.4 ; sys_platform == 'win32'",
+  "numpy<=2.5.5 ; sys_platform == 'win32'",
+  "pillow<=13.0.0 ; sys_platform == 'win32'",
+  "protobuf<=7.37.1 ; sys_platform == 'win32'",
+  "psutil<=7.2.2 ; sys_platform == 'win32'",
+  "regex<=2026.12.23 ; sys_platform == 'win32'",
+  "safetensors<=0.8.0 ; sys_platform == 'win32'",
+  "sentencepiece<=0.2.3 ; sys_platform == 'win32'",
+  "xxhash<=4.1.0 ; sys_platform == 'win32'",
+  "sentencepiece>=0.2.0,<0.2.3 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+  "sentencepiece>=0.2.0 ; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  "diffusers>=0.39.0 ; python_version >= '3.10'",
+  "diffusers ; python_version < '3.10'",
+  "sentence-transformers",
+  "torch>=2.4.0,<2.17.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "torchao>=0.13.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "accelerate>=0.34.1 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "trl>=0.18.2,!=0.19.0,<=1.20.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "peft>=0.18.0,!=0.11.0 ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "cut_cross_entropy ; python_version >= '3.10' and (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "einops ; (sys_platform != 'darwin' or platform_machine != 'arm64')",
+  "mlx==0.33.0 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and python_version >= '3.11' and '23.' not in platform_release",
+  "mlx==0.32.5 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and (python_version < '3.11' or '23.' in platform_release)",
+  "mlx-lm>=0.31.3,<=0.32.2 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
+  "mlx-vlm>=0.6.4,<=0.8.6 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
+  "packaging>=24.1",
+  "transformers>=4.52.4,!=4.53.0,!=4.54.0,!=4.55.0,!=4.55.1,!=4.57.4,!=4.57.5,!=5.0.0,!=5.1.0,<=5.27.1",
+  "hf-xet>=1.1.3,<2.0.0 ; platform_machine == 'AMD64'",
+  "pillow",
+  "regex",
+  "typing_extensions",
+  "filelock",
+  "requests>=2.32.4",
+  "torch",
+  "torchao",
+  "bitsandbytes",
+  "transformers",
+  "trl",
+  "peft",
+  "accelerate",
+  "einops",
+  "gguf>=0.19",
+  "compressed-tensors",
+  "datasets",
+  "timm",
+  "pytest>=8,<9.2",
+  "pytest-xdist>=3"
+ ],
+ "timeout_min": 43,
+ "alone_min": 15,
+ "batch": 0,
+ "procs": 3
+}

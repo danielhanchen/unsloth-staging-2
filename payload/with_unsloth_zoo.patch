@@ -1,0 +1,270 @@
+diff --git a/tests/test_cpu_backend.py b/tests/test_cpu_backend.py
+index f99214f40fdc9596154b847083ba6c42c2d2def2..edd496e851ea60f15d7aa276e5b9c1f80c117657 100644
+--- a/tests/test_cpu_backend.py
++++ b/tests/test_cpu_backend.py
+@@ -66,6 +66,58 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
+     assert dt.cpu_backend_allowed() is expected
+ 
+ 
++@pytest.fixture
++def driver(monkeypatch):
++    """A CUDA build of torch: what reaches the driver."""
++    asked = []
++    monkeypatch.setattr(torch.version, "cuda", "13.0")
++    for module in (torch.cuda, torch.cuda.graphs):
++        monkeypatch.setattr(module, "is_current_stream_capturing", lambda: asked.append(1) or True)
++    monkeypatch.setattr(torch._C, "_cuda_init", lambda: asked.append("start"), raising = False)
++    return asked
++
++
++def test_no_capture_question_reaches_a_missing_driver(monkeypatch, driver):
++    dt = _device_type_module()
++    assert dt._keep_torch_from_a_missing_driver("cpu")
++    assert not dt._keep_torch_from_a_missing_driver("cpu")  # once
++    for module in (torch.cuda, torch.cuda.graphs):
++        assert module.is_current_stream_capturing() is False
++    from transformers.utils import import_utils
++    if hasattr(import_utils, "is_cuda_stream_capturing"):
++        assert import_utils.is_cuda_stream_capturing() is False
++    assert not driver
++    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)  # a GPU made visible later
++    assert torch.cuda.is_current_stream_capturing() is True and driver
++
++
++def test_cuda_does_not_start_without_a_gpu(monkeypatch, driver):
++    """torch.compile starts CUDA for its cache key and takes a RuntimeError for "no GPU"; a missing driver ends Python."""
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
++    dt = _device_type_module()
++    assert dt._keep_torch_from_a_missing_driver("cpu")
++    with pytest.raises(RuntimeError, match = "No CUDA GPUs"):
++        torch._C._cuda_init()
++    assert not driver
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)  # a GPU made visible later
++    torch._C._cuda_init()
++    assert driver == ["start"]
++
++
++@pytest.mark.parametrize("device, build", [("cuda", "13.0"), ("hip", "13.0"), ("mlx", "13.0"), ("cpu", None)])
++def test_the_cuda_functions_of_torch_stay(monkeypatch, driver, device, build):
++    dt = _device_type_module()
++    monkeypatch.setattr(torch.version, "cuda", build)
++    monkeypatch.setattr(torch.version, "hip", None)
++    own, start = torch.cuda.is_current_stream_capturing, torch._C._cuda_init
++    assert not dt._keep_torch_from_a_missing_driver(device)
++    assert torch.cuda.is_current_stream_capturing is own and torch._C._cuda_init is start
++    monkeypatch.setattr(torch.version, "cuda", "13.0")
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", None)  # an old torch
++    dt._keep_torch_from_a_missing_driver("cpu")
++    assert torch.cuda.is_current_stream_capturing is None
++
++
+ @pytest.mark.parametrize("build, expected", [("win-arm64", True), ("win-amd64", False)])
+ def test_windows_on_arm_nvidia_gpu_trains_on_cpu(monkeypatch, build, expected):
+     """No CUDA PyTorch for Windows on Arm (RTX Spark N1X): CPU backend with a warning. x64 Python, native or emulated
+diff --git a/tests/test_frozen_table_read_ahead.py b/tests/test_frozen_table_read_ahead.py
+index 9d6be8f3139e3bb67f2810a91191b8a4c04e6458..0191dbe64c0ed8306c70e5ae4ff7bc51d942cbc6 100644
+--- a/tests/test_frozen_table_read_ahead.py
++++ b/tests/test_frozen_table_read_ahead.py
+@@ -207,3 +207,92 @@ def test_few_rows_are_split_over_threads_only_when_the_drive_is_read(tmp_path, m
+     out = store.gather(ids)
+     monkeypatch.undo()
+     assert torch.equal(out, full[ids]) and bool(pools) == cold
++
++
++@pytest.fixture
++def compiling(monkeypatch):
++    """CI turns torch.compile off with UNSLOTH_COMPILE_DISABLE=1, read when unsloth_zoo is imported."""
++    from unsloth_zoo.temporary_patches import utils
++
++    monkeypatch.setattr(utils, "UNSLOTH_COMPILE_DISABLE", False)
++    disabled = torch._dynamo.config.disable
++    torch._dynamo.config.disable = False
++    torch._dynamo.reset()
++    yield
++    torch._dynamo.config.disable = disabled
++    torch._dynamo.reset()
++
++
++def _table_with_compiled_ids(tmp_path, backend):
++    from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback
++
++    _, store = _store(tmp_path)
++    module = fts.UnslothFrozenTableEmbedding(4000, 16, dtype=torch.float32)
++    module.bind(store)
++    hashed = torch_compile_with_fallback(fullgraph=True, dynamic=True, backend=backend)(lambda ids: ids * 3 % 4000)
++    module._unsloth_ids_of_tokens = lambda tokens, lengths: hashed(tokens)
++    return torch.nn.ModuleList([module]), hashed
++
++
++def test_the_background_thread_compiles_nothing(tmp_path, compiling):
++    compiled_in = []
++
++    def backend(gm, example_inputs):
++        compiled_in.append(threading.current_thread().name)
++        return gm
++
++    model, hashed = _table_with_compiled_ids(tmp_path, backend)
++    tokens = torch.arange(1, 9).view(2, 4)
++    before = fts.FROZEN_TABLE_STATS["read_ahead_rows"]
++    fts.frozen_table_read_ahead(model)(tokens)
++    _wait()
++    assert fts.FROZEN_TABLE_STATS["read_ahead_rows"] - before == 8
++    assert compiled_in == []
++    assert torch.equal(hashed(tokens), tokens * 3)  # other threads still compile it
++    assert compiled_in == [threading.current_thread().name]
++
++
++def test_reading_ahead_does_not_change_how_a_training_step_runs(tmp_path, compiling):
++    """torch >= 2.13: while a thread compiles, every thread sees is_compiling(). A forward that ran uncompiled for that
++    long and a recompute that ran compiled saved other tensors (CheckpointError)."""
++    from torch._dynamo.backends.registry import lookup_backend
++    from torch.utils.checkpoint import checkpoint
++
++    from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback
++
++    started, done = threading.Event(), threading.Event()
++
++    def slow_backend(gm, example_inputs):
++        started.set()
++        done.wait(60)
++        return gm
++
++    model, _ = _table_with_compiled_ids(tmp_path, slow_backend)
++    partition, graphs = lookup_backend("aot_eager_decomp_partition"), []
++
++    def backend(gm, example_inputs, **kwargs):
++        graphs.append(gm)
++        return partition(gm, example_inputs, **kwargs)
++
++    @torch_compile_with_fallback(fullgraph=True, dynamic=True, backend=backend)
++    def layer(x, w):
++        for _ in range(4):
++            x = x / (x.sum(-1, keepdim=True) + 1.0)
++        return torch.sigmoid(x @ w)
++
++    def step(x, w):
++        return checkpoint(layer, x, w, use_reentrant=False)
++
++    x, w = torch.rand(3, 8), torch.rand(8, 8, requires_grad=True)
++    step(x, w).sum().backward()  # compiled before, as in a later step
++    assert graphs
++    want, w.grad = w.grad, None
++    fts.frozen_table_read_ahead(model)(torch.arange(1, 9).view(2, 4))
++    started.wait(3)
++    try:
++        out = step(x, w)
++    finally:
++        done.set()
++        _wait()
++    out.sum().backward()
++    assert torch.allclose(w.grad, want)
+diff --git a/unsloth_zoo/__init__.py b/unsloth_zoo/__init__.py
+index 8800573530eb30c70fd7d8ff0999fb9cc9252ae3..d2427c0584e57ffc3b696b2fbf3196030a4897b1 100644
+--- a/unsloth_zoo/__init__.py
++++ b/unsloth_zoo/__init__.py
+@@ -18,7 +18,7 @@
+ # is a TypeError on the 3.9 floor pyproject declares.
+ from __future__ import annotations
+ 
+-__version__ = "2026.12.13"
++__version__ = "2026.12.14"
+ 
+ import os
+ import multiprocessing
+diff --git a/unsloth_zoo/device_type.py b/unsloth_zoo/device_type.py
+index e4eda98877574c680f2c1a816ac93339ffaeb6c5..f72a132701c792bbb4c04ae3dc190e94e615f315 100644
+--- a/unsloth_zoo/device_type.py
++++ b/unsloth_zoo/device_type.py
+@@ -632,6 +632,36 @@ _PER_DEVICE_CACHED = ("_detect_gfx_arch", "get_amd_attention_implementation", "g
+ AMD_PER_DEVICE_CACHES = False
+ 
+ 
++def _keep_torch_from_a_missing_driver(device_type = None):
++    """On a PC without an NVIDIA driver a CUDA build of torch can end Python (0xC0000005) where it should raise: when it
++    is asked for a graph capture (transformers asks at every padding mask) and when CUDA starts (torch.compile tries it
++    for its cache key and expects a RuntimeError). Nothing is captured before CUDA starts, and CUDA starts only if torch
++    counts a GPU. With a GPU, torch's own functions stay."""
++    if (DEVICE_TYPE if device_type is None else device_type) in ("cuda", "hip", "mlx") or not (torch.version.cuda or torch.version.hip):
++        return False
++    done = False
++    capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
++    if capturing is not None and not getattr(capturing, "_unsloth_asks_first", False):
++        def is_current_stream_capturing():
++            return torch.cuda.is_initialized() and capturing()
++        is_current_stream_capturing._unsloth_asks_first = done = True
++        torch.cuda.is_current_stream_capturing = is_current_stream_capturing
++        if hasattr(torch.cuda, "graphs"):
++            torch.cuda.graphs.is_current_stream_capturing = is_current_stream_capturing
++    start = getattr(torch._C, "_cuda_init", None)
++    if start is not None and not getattr(start, "_unsloth_asks_first", False):
++        def _cuda_init():
++            if torch.cuda.device_count() == 0:
++                raise RuntimeError("No CUDA GPUs are available")  # torch's own words where the driver answers
++            return start()
++        _cuda_init._unsloth_asks_first = done = True
++        torch._C._cuda_init = _cuda_init
++    return done
++
++
++_keep_torch_from_a_missing_driver()
++
++
+ def _use_per_device_caches(device_type, device_count):
+     """Per-device AMD caches only with two or more HIP devices; reuses DEVICE_COUNT, so no
+     extra device probe (UNSLOTH_ZOO_DISABLE_GPU_INIT stays GPU-free)."""
+diff --git a/unsloth_zoo/frozen_table_store.py b/unsloth_zoo/frozen_table_store.py
+index 5a45b8ba7fde40ee9777e4bff8c80cddcbea3667..935a71e5cee3de13c48545d7b1ca516489546657 100644
+--- a/unsloth_zoo/frozen_table_store.py
++++ b/unsloth_zoo/frozen_table_store.py
+@@ -2030,6 +2030,8 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
+             tables.append((weakref.ref(store), ids_of))
+     if not tables:
+         return None
++    from unsloth_zoo.temporary_patches.utils import uncompiled_in_this_thread
++
+     waiting = threading.BoundedSemaphore(64)  # gradient accumulation collates all its micro-batches at once
+ 
+     def read(tokens, lengths):
+@@ -2037,7 +2039,9 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
+             for ref, ids_of in tables:
+                 store = ref()
+                 if store is not None:
+-                    store.read_ahead(ids_of(tokens, lengths))
++                    with uncompiled_in_this_thread():
++                        ids = ids_of(tokens, lengths)
++                    store.read_ahead(ids)
+         except Exception:
+             pass
+         finally:
+diff --git a/unsloth_zoo/temporary_patches/utils.py b/unsloth_zoo/temporary_patches/utils.py
+index 0ca4d01518cf500c4d30b314534c3632300ea483..1bf8d0e90f9f5516cbd531d74727a68b7461d74b 100644
+--- a/unsloth_zoo/temporary_patches/utils.py
++++ b/unsloth_zoo/temporary_patches/utils.py
+@@ -22,6 +22,7 @@ __all__ = [
+     "unsloth_decode_compile",
+     "eager_decode_active",
+     "unsloth_eager_decode",
++    "uncompiled_in_this_thread",
+     "torch_compiler_disable_unless_decode",
+     "compile_with_eager_fallback",
+     "patch_function_past_key_values",
+@@ -2281,6 +2282,19 @@ def unsloth_eager_decode():
+         _EAGER_DECODE_STATE.active = previous
+ 
+ 
++@contextlib.contextmanager
++def uncompiled_in_this_thread():
++    """Unsloth's compiled functions run their original in this thread. For background threads: since torch 2.13
++    torch.compiler.is_compiling() is True in every thread while one compiles, so a training forward would leave its
++    compiled functions meanwhile and its checkpoint recompute would not (CheckpointError)."""
++    previous = eager_decode_active()
++    _EAGER_DECODE_STATE.active = True
++    try:
++        yield
++    finally:
++        _EAGER_DECODE_STATE.active = previous
++
++
+ _SYS_MODULES = __import__("sys").modules
+ 
+ 
