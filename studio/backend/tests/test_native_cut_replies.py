@@ -849,3 +849,62 @@ def test_the_text_of_a_cut_call_stays_out_of_a_shared_project_folder(
     writer = _Writer([_call("xml", _SCRIPT * 9), "Finished."], 4096)
     writer.run(monkeypatch, tools = [_TOOL, _TERMINAL], session_id = session, thread_id = "chat")
     assert len(list(tmp_path.rglob("*.txt"))) == kept
+
+
+def _list_of_calls(
+    style,
+    count,
+    last = None,
+):
+    calls = [_call(style, f"page {n}") for n in range(count)]
+    return "; ".join([*calls, *([last] if last else [])])
+
+
+@pytest.mark.parametrize("window", [4096, 8192])
+@pytest.mark.parametrize("style", ["llama", "json", "xml"])
+def test_a_list_of_more_calls_than_run_is_not_written_on(monkeypatch, style, window):
+    writer = _Writer([_list_of_calls(style, 2000), "Eight are read."], window)
+    whole = writer.reply
+
+    def reply(**kwargs):
+        if kwargs["messages"][-1]["role"] == "user" and len(writer.prompts) == 1:
+            writer.replies.pop(0)
+        return whole(**kwargs)
+
+    ran, shown = writer.run(monkeypatch, reply = reply)
+    assert len(writer.prompts) == 2
+    assert [call["content"] for call in ran] == [f"page {n}" for n in range(8)]
+    assert "more tool call(s) in this batch were not executed" in writer.prompts[1][-1]["content"]
+    assert _count(writer.prompts[1], [_TOOL]) < window // 2
+    assert shown[-1] == "Eight are read."
+
+
+@pytest.mark.parametrize("style", ["json", "xml"])
+@pytest.mark.parametrize("before", [1, 7])
+def test_the_last_call_that_runs_is_written_to_its_end(monkeypatch, style, before):
+    story = _story(700)
+    writer = _Writer([_list_of_calls(style, before, _call(style, story)), "Done."], 4096)
+    ran, _ = writer.run(monkeypatch)
+    assert len(writer.prompts) > 2
+    assert [call["content"] for call in ran] == [*(f"page {n}" for n in range(before)), story]
+
+
+def test_the_same_call_again_leaves_room_for_another(monkeypatch):
+    story = _story(700)
+    same = "; ".join([_call("json", "page 0")] * 9)
+    writer = _Writer([f"{same}; {_call('json', story)}", "Done."], 4096)
+    ran, _ = writer.run(monkeypatch)
+    assert [call["content"] for call in ran] == ["page 0", story]
+
+
+def test_one_call_a_reply_ends_with_the_second(monkeypatch):
+    writer = _Writer([_list_of_calls("xml", 1, _call("xml", _story(3000))), "Done."], 4096)
+    whole = writer.reply
+
+    def reply(**kwargs):
+        if kwargs["messages"][-1]["role"] == "tool":
+            writer.replies.pop(0)
+        return whole(**kwargs)
+
+    ran, _ = writer.run(monkeypatch, reply = reply, disable_parallel_tool_use = True)
+    assert [call["content"] for call in ran] == ["page 0"] and len(writer.prompts) == 2

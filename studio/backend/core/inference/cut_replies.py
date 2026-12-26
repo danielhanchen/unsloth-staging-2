@@ -237,8 +237,10 @@ class CutReplies:
         calls_in: Callable[[str], list[dict]],
         schemas: dict,
         ends: Container[str] = (),
+        runs: Optional[int] = None,
     ) -> bool:
-        """True if the next request resumes text (with thought: only after notes); tools in ends may run ended at a restart."""
+        """True if the next request resumes text (with thought: only after notes); tools in ends may run ended at a restart;
+        runs is how many calls of one reply run."""
         if self._refused:
             stats["finish_reason"], self._refused, self._per_token = "length", False, 0.0
             return self._ended(0)
@@ -295,6 +297,11 @@ class CutReplies:
                     stats.update(truncated = False, finish_reason = "tool_calls")
                     self.was_cut, self.stopped = True, 0
                     return self._ended(spent)
+        # What the last call goes on with cannot run: the calls before it are all a reply may run.
+        if has_room and runs and len({json.dumps(call["function"]) for call in calls[:-1]}) >= runs:
+            stats.update(truncated = False, finish_reason = "tool_calls")
+            self.was_cut, self.stopped = True, 0
+            return self._ended(spent)
         if not has_room:
             self._per_token = 0.0
         elif written.strip() or not unfinished:

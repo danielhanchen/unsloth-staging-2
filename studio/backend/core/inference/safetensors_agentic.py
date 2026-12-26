@@ -1296,6 +1296,7 @@ def run_safetensors_tool_loop(
             else [],
             schemas = _tool_schemas_by_name(active_tools),
             ends = _CALLS_THAT_WRITE if _calls_freely else (),
+            runs = 1 if disable_parallel_tool_use else _MAX_TOOL_CALLS_PER_TURN,
         ):
             logger.info(
                 "Safetensors: the window cut the reply after %d characters; going on from it",
