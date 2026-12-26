@@ -158,7 +158,7 @@ def _last_line(text: str) -> Optional[str]:
     return lines[-1] if lines else None
 
 
-_NUMBER = _re.compile(r"-?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?")
+_NUMBER = _re.compile(r"-?(?:\d[\d,]*(?:\.(?:\d+|(?=[eE][-+]?\d)))?|\.\d+)(?:[eE][-+]?\d+)?")
 # "-$5" is negative unless it joins two numbers ("$3-$5"); a spaced "- $5" is a bullet or subtraction.
 _MINUS_BEFORE_CURRENCY = _re.compile(r"(?<![\w.,])-[$\u20ac\u00a3\u00a5]\s*$")
 _LATEX_GROUP_COMMA = _re.compile(r"(?<=\d)(?:,\\!|\{,\})(?=\d{3}(?!\d))")
@@ -205,8 +205,12 @@ def _normalize_text(value: str, case_sensitive: bool) -> str:
     return value if case_sensitive else value.casefold()
 
 
-# A fraction is one number: grade it by its value, not by its denominator.
+# A fraction is one number: grade it by its value, not its denominator.
 _INTEGER = r"[+-]?(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)"
+_FRAC_SHORTHAND = _re.compile(
+    rf"(\\[dt]?frac)\s*(?:\{{\s*({_INTEGER})\s*\}}|(\d))"
+    rf"\s*(?:\{{\s*({_INTEGER})\s*\}}|(\d)(?![.,]?\d))"
+)
 _TEX_SPACE = r"(?:\s|~|\\[,:;! ])*"
 # A number may touch these: \approx3 \times 10^8.
 _TEX_RELATION = _re.compile(
@@ -300,8 +304,15 @@ def _power_of_ten_value(match) -> tuple[int, Optional[float]]:
         return start, None
 
 
-def _trailing_power_of_ten(text: str) -> Optional[tuple[int, Optional[float]]]:
+def _plain_math(text: str) -> str:
     text = _LATEX_GROUP_COMMA.sub(",", text.replace("\N{MINUS SIGN}", "-"))
+    return _FRAC_SHORTHAND.sub(
+        lambda frac: f"{frac[1]}{{{frac[2] or frac[3]}}}{{{frac[4] or frac[5]}}}", text
+    )
+
+
+def _trailing_power_of_ten(text: str) -> Optional[tuple[int, Optional[float]]]:
+    text = _plain_math(text)
     text = _TEX_RELATION.sub(lambda relation: "=" * len(relation.group()), text)
     number_end = None
     for last in _NUMBER.finditer(text):
@@ -411,7 +422,7 @@ def parse_number(value: Any) -> Optional[float]:
         return None
     if isinstance(text, (int, float)):
         return float(text) if math.isfinite(float(text)) else None
-    text = _LATEX_GROUP_COMMA.sub(",", text.replace("\N{MINUS SIGN}", "-"))
+    text = _plain_math(text)
     last = None
     for last in _NUMBER.finditer(text):
         pass
@@ -475,6 +486,14 @@ def _exact_match(spec: dict) -> Callable:
     return reward
 
 
+def _uses_scientific_notation(text: str) -> bool:
+    """Only the number being graded counts, not earlier steps in the solution."""
+    last = _last_number_text(text.replace("\N{MINUS SIGN}", "-"))
+    if last and "e" in last.lower():
+        return True
+    return ("^" in text or "**" in text) and _trailing_power_of_ten(text) is not None
+
+
 def _numeric_match(spec: dict) -> Callable:
     mode = spec.get("extract") or "auto"
     tolerance = float(spec.get("tolerance", DEFAULT_TOLERANCE) or 0.0)
@@ -497,7 +516,7 @@ def _numeric_match(spec: dict) -> Callable:
             limit = tolerance
             # Absolute, the default would accept 0 for 1.6 \times 10^{-19}; a wider tolerance stays absolute.
             if 0 < abs(want) <= tolerance <= DEFAULT_TOLERANCE and (
-                _trailing_power_of_ten(reference) or _trailing_power_of_ten(text)
+                _uses_scientific_notation(reference) or _uses_scientific_notation(text)
             ):
                 limit = tolerance * abs(want)
             scores.append(1.0 if abs(got - want) <= limit else 0.0)
@@ -852,7 +871,7 @@ class _Row:
 
 
 def map_rows(dataset, rows_of, features: dict, empty: type, desc: str):
-    """Examples that raise `empty` are left out; the schema is fixed because a batch can come out with no rows."""
+    """Examples that raise `empty` are left out; the schema is fixed because a batch can yield no rows."""
     from datasets import Features
 
     columns = list(dataset.column_names)
@@ -1132,19 +1151,18 @@ def build_prompt_dataset(
 
     def _row(example):
         prompt = example[prompt_col]
-        reading = pair in _READING_PAIRS
-        if pair and not reading:
+        if pair == _ALPACA_PROMPT:
             prefix = _content_text(example[pair[0]]).strip()
-            body = _content_text(prompt).strip()
-            if body or pair == _ALPACA_PROMPT:
-                prompt = f"{prefix}\n\n{body}".strip()
+            prompt = f"{prefix}\n\n{_content_text(prompt).strip()}".strip()
+        elif pair == _CONTEXT_QA:
+            prompt = _content_text(prompt).strip()
         if choice and isinstance(prompt, str) and prompt.strip():
             # The keyword changes the datasets.map cache key, so cached "A. A ) 14" rows are rebuilt.
             prompt = _with_choices(prompt, example[choice[-1]], kind = choice.labels)
-        # An article can mention every option without listing their labels. Check the question alone.
-        if reading and isinstance(prompt, str) and prompt.strip():
+        # The context can mention every option without listing its label.
+        if pair and pair != _ALPACA_PROMPT and isinstance(prompt, str) and prompt.strip():
             prefix = _content_text(example[pair[0]]).strip()
-            if prefix and prefix not in example[prompt_col]:
+            if prefix and (pair == _CONTEXT_QA or prefix not in example[prompt_col]):
                 prompt = f"{prefix}\n\n{prompt.strip()}"
         system = _row_system_prompt(example, system_prompt, (prompt_col, answer_col))
         out = {"prompt": prompt_messages(prompt, system)}
@@ -1342,7 +1360,7 @@ def merged_rl_metrics(logs: Optional[dict]) -> Optional[dict]:
     return out or None
 
 
-# Each evaluation generates num_generations completions for every eval prompt, so the prompts are capped.
+# Each evaluation generates num_generations completions for every eval prompt, so prompts are capped.
 GRPO_EVAL_MAX_PROMPTS = 64
 
 

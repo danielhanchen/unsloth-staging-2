@@ -86,7 +86,7 @@ _recorded_master_lock = threading.Lock()
 
 
 def _studio_root_without_master() -> Path:
-    """Excludes the master root, so the note reader never recurses into studio_root()."""
+    """Excludes the master root so the note reader never recurses into studio_root()."""
     override = (os.environ.get("UNSLOTH_STUDIO_HOME") or "").strip()
     if not override:
         override = (os.environ.get("STUDIO_HOME") or "").strip()
@@ -237,7 +237,6 @@ def llama_slot_cache_root() -> Path:
 
 
 def vulkan_kernel_cache_root() -> Path:
-    """Dir llama-server keeps its translated Vulkan shaders in, for the next start."""
     return cache_root() / "vulkan-kernels"
 
 
@@ -418,7 +417,7 @@ def _mkdir(path: Path) -> Path:
 
 
 class RetiredAccountError(RuntimeError):
-    """Raised for a write to an account whose private roots are retired."""
+    """Raised on writes to an account whose private roots are retired."""
 
 
 root_retirement_lock = threading.RLock()
@@ -509,7 +508,6 @@ def _existing_dirs(candidates: Iterable[str | Path], *, resolve: bool) -> list[P
 
 
 def _lmstudio_downloads_folder() -> str:
-    """LM Studio may write a BOM."""
     settings_path = Path.home() / ".lmstudio" / "settings.json"
     if not settings_path.is_file():
         return ""
@@ -571,7 +569,7 @@ def _hermes_root() -> Path:
 
 
 def hermes_model_dirs() -> list[Path]:
-    """Also scans the native home, since `unsloth start hermes` points HERMES_HOME at a throwaway dir."""
+    """Also scans the native home, as `unsloth start hermes` points HERMES_HOME at a throwaway dir."""
     return _existing_dirs(
         [_hermes_root() / "models", _hermes_native_home() / "models"],
         resolve = False,
@@ -610,7 +608,7 @@ def _omlx_configured_dirs(base: Path) -> list[str]:
 
 
 def omlx_model_dirs() -> list[Path]:
-    """Drops the LM Studio folder to avoid a double scan, but keeps HF cache roots."""
+    """Drops the LM Studio folder to avoid double scans, but keeps HF cache roots."""
     base = _omlx_base_path()
     env_dirs = [d.strip() for d in os.environ.get("OMLX_MODEL_DIR", "").split(",") if d.strip()]
     candidates: list[str | Path] = env_dirs or _omlx_configured_dirs(base) or [base / "models"]
@@ -671,7 +669,7 @@ def _portable_cache_defaults(root: Path) -> dict[str, str]:
 
 
 def _triton_cache_defaults(root: Path) -> dict[str, str]:
-    """Pins these, not TRITON_HOME, which would also move ~/.triton/override and silently drop kernel overrides."""
+    """Pins these, not TRITON_HOME: it would also move ~/.triton/override, silently dropping kernel overrides."""
     if (os.environ.get("TRITON_HOME") or "").strip():
         return {}
     return {
@@ -825,7 +823,7 @@ def _torch_version_fields() -> dict[str, str]:
 
 
 def _torch_accelerator_tag(fields: dict[str, str]) -> str:
-    """Unlike cpp_extension's 'cpu' when version.cuda is unset, tags ROCm/XPU; hip first, as torch main does."""
+    """Tags ROCm/XPU too, unlike cpp_extension; hip first, as torch main does."""
     for field, prefix in (("hip", "rocm"), ("cuda", "cu"), ("xpu", "xpu")):
         value = fields.get(field)
         if not value or value == "None":
@@ -998,7 +996,7 @@ def parseable_cache_fallback(key: str, intended: str) -> str | None:
 
 
 def _use_studio_uv_tools() -> None:
-    """Keyed on installer-made uv/ and python/; default root gets python/ only if uv's Python dir was unwritable (#22156)."""
+    """Keyed on installer-made uv/ and python/; default root has python/ only if uv's Python dir was unwritable (#22156)."""
     root = studio_root()
     uv_dir = root / "uv"
     if (uv_dir / ("uv.exe" if os.name == "nt" else "uv")).is_file():
@@ -1036,9 +1034,8 @@ def _setup_cache_env() -> None:
     for key, value in defaults.items():
         # Blank counts as unset: KEY= would put an empty entry on sys.path.
         inherited = (os.environ.get(key) or "").strip()
-        # Inherited values win unless C++ builders can't parse them; refused at use time, as Windows persists stale ones.
+        # Inherited values win unless C++ builders can't parse them; checked at use, as Windows persists stale ones.
         if inherited and _toolchain_unsafe(key, inherited):
-            # Seeded from the default so healed and clean installs share one directory.
             fallback = parseable_cache_fallback(key, value)
             logger.debug(
                 "refusing inherited %s=%s: the C++ builders cannot paste it into a command line "
@@ -1083,7 +1080,7 @@ def _setup_cache_env() -> None:
                 except FileExistsError:
                     created = False
                 if key == "UNSLOTH_COMPILE_LOCATION" and created:
-                    # The marker licenses cleanup rmtree, so write it only when this call made the dir.
+                    # The marker licenses cleanup rmtree: write it only if this call made the dir.
                     from utils.cache_cleanup import CACHE_MARKER
                     (Path(value) / CACHE_MARKER).touch(exist_ok = True)
             except (OSError, ImportError):
@@ -1230,7 +1227,7 @@ def resolve_under_root(
 
 
 def default_run_dir_name(model_name: str) -> str:
-    # Local paths collapse to their last component so a source cannot escape outputs_root.
+    # Local paths keep only their last component, so none escapes outputs_root.
     raw = str(model_name or "").strip()
     is_path = (
         "\\" in raw
@@ -1260,7 +1257,7 @@ def resolve_export_dir(path_value: str | None = None) -> Path:
 
 
 def resolve_export_write_dir(path_value: str | None = None) -> Path:
-    """An absolute path passes unchanged so a save can target another drive."""
+    """An absolute path passes unchanged, to save to another drive."""
     if not path_value or not str(path_value).strip():
         return exports_root()
     raw = str(path_value).strip()
