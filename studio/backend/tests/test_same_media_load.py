@@ -12,7 +12,8 @@ import pytest
 
 import core.inference.diffusion as diffusion_module
 import core.inference.diffusion_engine_router as engine_router
-from core.inference import media_load_ids, same_media_load
+from core.inference import chat_media_swap, diffusion_memory, media_load_ids, same_media_load
+from core.inference.diffusion_families import detect_family
 from studio.backend.tests.test_diffusion_routes import (  # noqa: F401
     _FakeBackend,
     _post_generate,
@@ -21,6 +22,7 @@ from studio.backend.tests.test_diffusion_routes import (  # noqa: F401
 )
 
 PICK = {"model_path": "unsloth/Z-Image-Turbo-GGUF", "gguf_filename": "z-image-turbo-Q4_K_S.gguf"}
+FAMILY = detect_family("Tongyi-MAI/Z-Image-Turbo")
 
 
 class _Engine(_FakeBackend):
@@ -38,7 +40,10 @@ class _Engine(_FakeBackend):
         self.answer = super().begin_load(model_path, **kwargs)
         self.answer["base_repo"] = self.base
         self._state = types.SimpleNamespace(
-            offload_policy = self.offload, repo_id = model_path, base_repo = self.base
+            offload_policy = self.offload,
+            repo_id = model_path,
+            base_repo = self.base,
+            family = FAMILY,
         )
         return self.answer
 
@@ -157,6 +162,45 @@ def test_what_the_first_load_sets_by_importing_unsloth_is_no_change(client, engi
     _load(client)
     _load(client)
     assert engine._load_token == 1
+
+
+def test_a_changed_vram_budget_loads(client, engine, monkeypatch):  # noqa: F811
+    budget = [0.97]
+    monkeypatch.setattr(diffusion_memory, "_live_vram_budget_fraction", lambda: budget[0])
+    _load(client)
+    _load(client)
+    assert engine._load_token == 1
+    budget[0] = 0.5
+    _load(client)
+    assert engine._load_token == 2
+
+
+def test_a_cache_only_load_is_not_kept_once_it_may_download(client, engine):  # noqa: F811
+    _load(client, local_files_only = True)
+    _load(client, local_files_only = True)
+    assert engine._load_token == 1
+    _load(client)
+    assert engine._load_token == 2
+
+
+def test_a_kept_load_is_the_generator_chat_uses_next(client, engine, monkeypatch):  # noqa: F811
+    _load(client)
+    names = []
+    monkeypatch.setattr(
+        chat_media_swap, "remember_image_model", lambda name, **_kwargs: names.append(name)
+    )
+    _load(client)
+    assert engine._load_token == 1
+    assert len(names) == 1 and names[0].startswith(PICK["model_path"])
+
+
+@pytest.mark.parametrize(
+    "flags, kept", [((), True), (("--backend", "cuda0"), True), (("--offload-to-cpu",), False)]
+)
+def test_sd_cpp_is_kept_only_when_it_does_not_stream(flags, kept):
+    key = same_media_load.LoadKey("r", {}, {}, None, 1000)
+    state = types.SimpleNamespace(offload_flags = flags)
+    assert same_media_load.same_load(key, key, state) is kept
 
 
 def test_a_file_that_changed_on_disk_loads(tmp_path):

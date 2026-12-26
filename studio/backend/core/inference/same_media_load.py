@@ -15,8 +15,7 @@ from loggers import get_logger
 logger = get_logger(__name__)
 
 KEEP_ENV = "UNSLOTH_DIFFUSION_KEEP_SAME_LOAD"
-# Neither the caller's token nor its download permission changes what is loaded.
-_NOT_COMPARED = {"load_token", "hf_token", "local_files_only", "planned_te_bf16_auto"}
+_NOT_COMPARED = {"load_token", "hf_token", "local_files_only"}
 # This much more free memory can give a streamed model a faster placement, so it loads again.
 _ROOM_MIB = 512
 
@@ -29,6 +28,12 @@ class LoadKey:
     files: dict[str, Optional[tuple]]
     ordinal: Optional[int]
     others_mib: Optional[int]
+    # The VRAM Budget setting, which a load pins.
+    budget: Optional[float] = None
+    # Without the network a missing file is replaced by a fallback.
+    cache_only: bool = False
+    # What the asking account may read of the resident; None: everything.
+    readable: Optional[frozenset] = None
 
 
 def _others_mib(ordinal: Optional[int]) -> Optional[int]:
@@ -70,26 +75,46 @@ def _text_encoder_files(request: Any) -> list:
     return (supplied() if supplied else None) or []
 
 
-def _account_may_join(state: Any) -> bool:
-    """The route checked what the request names; the base the load resolved is checked here. In doubt: a real load."""
+def _built_from(state: Any) -> tuple:
+    refs = (getattr(state, "repo_id", None), getattr(state, "base_repo", None))
+    return tuple(ref for ref in refs if ref != "")
+
+
+def _readable(state: Any) -> Optional[frozenset]:
+    """The route checked what the request names; this checks the base the load resolved. It may ask the Hub."""
     from hub.services.models import account_access
 
     if not account_access.managed_account():
-        return True
-    refs = (getattr(state, "repo_id", None), getattr(state, "base_repo", None))
-    try:
-        return all(isinstance(r, str) and account_access.model_visible(r) for r in refs if r != "")
-    except Exception:  # noqa: BLE001
+        return None
+    return frozenset(
+        ref
+        for ref in _built_from(state)
+        if isinstance(ref, str) and account_access.model_visible(ref)
+    )
+
+
+def _sd_cpp_streamed(state: Any) -> bool:
+    flags = getattr(state, "offload_flags", None)
+    if not flags:
         return False
+    from core.inference.sd_cpp_args import without_device_backend_flags
+
+    return bool(without_device_backend_flags(flags))
 
 
-def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
+def load_key(
+    request: Any,
+    ordinal: Optional[int],
+    state: Any = None,
+) -> Optional[LoadKey]:
     """None: never the same load. LoRAs reload: their files change by training, their weights by request."""
     if (os.environ.get(KEEP_ENV) or "").strip().lower() in ("0", "off", "false", "no"):
         return None
     if request.loras:
         return None
     try:
+        from core.inference.diffusion_memory import snapshot_upcoming_load_budget
+
         refs = {request.model_path: request.gguf_filename}
         for ref in (
             request.base_repo,
@@ -104,6 +129,9 @@ def load_key(request: Any, ordinal: Optional[int]) -> Optional[LoadKey]:
             files = {ref: _on_disk(ref, name) for ref, name in refs.items()},
             ordinal = ordinal,
             others_mib = _others_mib(ordinal),
+            budget = snapshot_upcoming_load_budget(),
+            cache_only = bool(getattr(request, "local_files_only", False)),
+            readable = _readable(state),
         )
     except Exception:  # noqa: BLE001 - an unreadable file: the load itself says what is wrong
         return None
@@ -116,11 +144,18 @@ def _difference(then: LoadKey, now: LoadKey, state: Any) -> Optional[str]:
     changed = [name for name, value in then.env.items() if now.env.get(name) != value]
     if changed:
         return ", ".join(changed)
-    if not _account_may_join(state):
+    if then.budget != now.budget:
+        return "the VRAM Budget"
+    if then.cache_only and not now.cache_only:
+        return "it may download now"
+    if now.readable is not None and not now.readable.issuperset(_built_from(state)):
         return "the account"
     for ref, sig in then.files.items():
         if sig is not None and sig != now.files.get(ref):
             return f"the files of {ref}"
+    if _sd_cpp_streamed(state):
+        # Its own server counts as another program, so freed memory does not show.
+        return "sd.cpp streams it"
     if getattr(state, "offload_policy", "none") == "none" or then.others_mib is None:
         return None
     others = _others_mib(then.ordinal)

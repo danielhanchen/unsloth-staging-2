@@ -58247,7 +58247,11 @@ async def load_diffusion_model_gated(
 
         from core.inference.same_media_load import load_key, same_load
 
-        same_key = await asyncio.to_thread(load_key, asked, gpu_ordinal) if user_initiated else None
+        same_key = (
+            await asyncio.to_thread(load_key, asked, gpu_ordinal, getattr(engine, "_state", None))
+            if user_initiated
+            else None
+        )
 
         def _start_engine_load():
             if same_key is not None and media_load_ids.rejoin(
@@ -58257,6 +58261,9 @@ async def load_diffusion_model_gated(
                 lambda key, state: same_load(key, same_key, state),
             ):
                 logger.info("diffusion.load: %s is loaded with these settings", request.model_path)
+                family = getattr(getattr(engine, "_state", None), "family", None)
+                if family is not None:
+                    _remember_loaded_generator(family)
                 return engine.status()
             # Record request-token fetches only past the busy guard, arbiter and retirement check, before the worker starts.
             for _ref in _media_repos_to_record:

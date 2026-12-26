@@ -567,7 +567,11 @@ async def load_video_model_gated(
 
         from core.inference.same_media_load import load_key, same_load
 
-        same_key = await asyncio.to_thread(load_key, asked, gpu_ordinal) if user_initiated else None
+        same_key = (
+            await asyncio.to_thread(load_key, asked, gpu_ordinal, getattr(backend, "_state", None))
+            if user_initiated
+            else None
+        )
 
         def _start_load():
             if same_key is not None and media_load_ids.rejoin(
