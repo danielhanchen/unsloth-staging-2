@@ -528,13 +528,13 @@ def assert_flux2_pick_compatible(
         raise ValueError(reason)
 
 
-_SAFETENSORS_HEADER_CACHE: dict[tuple, tuple[dict, float]] = {}
+_SAFETENSORS_HEADER_CACHE: dict[tuple, tuple[tuple[dict, dict], float]] = {}
 
 
 def _safetensors_header_for_pick(
     repo_id: str, filename: str, hf_token: Optional[str], allow_network: bool
-) -> dict[str, tuple[str, tuple]]:
-    """Tensor name -> (dtype, shape), on disk or by a range request on the Hub; {} on any doubt."""
+) -> tuple[dict[str, tuple[str, tuple]], dict]:
+    """Tensor name -> (dtype, shape) and the metadata, on disk or by a range request on the Hub; empty on any doubt."""
     token = normalize_token(hf_token)
     local = _local_gguf_path(repo_id, filename)
     key = (repo_id, filename, _token_fingerprint(token), _file_identity(local))
@@ -548,19 +548,22 @@ def _safetensors_header_for_pick(
             from .diffusion_comfy_quant import _read_header
 
             header = _read_header(str(local))[0]
-            header.pop("__metadata__", None)
-            found = {
+            metadata = header.pop("__metadata__", None) or {}
+            tensors = {
                 name: (str(v.get("dtype")), tuple(v.get("shape") or ()))
                 for name, v in header.items()
             }
         elif allow_network:
             from huggingface_hub import HfApi
+
             meta = HfApi().parse_safetensors_file_metadata(repo_id, filename, token = token)
-            found = {name: (str(v.dtype), tuple(v.shape)) for name, v in meta.tensors.items()}
+            metadata = getattr(meta, "metadata", None) or {}
+            tensors = {name: (str(v.dtype), tuple(v.shape)) for name, v in meta.tensors.items()}
         else:
-            return {}
+            return {}, {}
     except Exception:  # noqa: BLE001 -- offline, gated or odd: the loader's own check still runs
-        return {}
+        return {}, {}
+    found = (tensors, metadata)
     with _CACHE_LOCK:
         if len(_SAFETENSORS_HEADER_CACHE) >= _HEADER_PREFIX_CACHE_MAX:
             _SAFETENSORS_HEADER_CACHE.clear()
@@ -610,9 +613,9 @@ def single_file_pick_refusal(
         return None
     from .diffusion_comfy_quant import foreign_quant_error
 
-    header = _safetensors_header_for_pick(repo_id, filename, hf_token, allow_network)
+    header, metadata = _safetensors_header_for_pick(repo_id, filename, hf_token, allow_network)
     name = Path(str(filename)).name
-    reason = foreign_quant_error(header, name)
+    reason = foreign_quant_error(header, name, metadata)
     if reason is None and widens_plain_fp8:
         reason = _plain_fp8_ram_refusal(name, header)
     return reason

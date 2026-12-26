@@ -293,10 +293,14 @@ _FOREIGN = {
 }
 
 
-def _header_only(path, tensors):
+def _header_only(
+    path,
+    tensors,
+    metadata = None,
+):
     """A sparse file with a true header: dtype and shape per name, no data written."""
     size = {"I8": 1, "U8": 1, "F8_E4M3": 1, "BF16": 2, "F32": 4, "U32": 4}
-    head, end = {}, 0
+    head, end = {"__metadata__": metadata} if metadata else {}, 0
     for name, (dtype, shape) in tensors.items():
         n = size[dtype] * int(np.prod(shape))
         head[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [end, end + n]}
@@ -326,6 +330,41 @@ def test_a_format_no_single_file_load_reads_is_refused_in_plain_words(
     assert f"quantized in the {fmt} format" in compat.single_file_pick_refusal(folder, name)
     with pytest.raises(ValueError, match = fmt):
         cq.refuse_comfy_quant(str(tmp_path / "x" / name))
+
+
+@pytest.mark.parametrize(
+    ("component", "knob"), [(None, "Precision"), ("text_encoder", "Text encoder precision")]
+)
+def test_our_own_quantized_file_names_the_model_and_the_precision_to_pick(
+    tmp_path, component, knob, _no_header_memo
+):
+    """Qwen-Image-2.1-Turbo-INT8-ConvRot.safetensors from a folder ended in "Cannot copy out of meta tensor"."""
+    stated = {
+        "base_model_id": "Qwen/Qwen-Image-2.1-Turbo",
+        "scheme": "int8",
+        "component": component,
+    }
+    metadata = {
+        "unsloth_format": "unsloth_prequant_transformer_state_dict_v2",
+        "unsloth_metadata": json.dumps(stated),
+    }
+    folder, name = _header_only(
+        tmp_path / "own" / "INT8-ConvRot.safetensors",
+        {k: (v, (4, 4)) for k, v in _FOREIGN["TorchAO"].items()},
+        metadata,
+    )
+    want = f"Pick Qwen/Qwen-Image-2.1-Turbo and set {knob} to INT8"
+    assert want in compat.single_file_pick_refusal(folder, name)
+    fam = detect_family("Qwen/Qwen-Image-2.1-Turbo")
+    with pytest.raises(ValueError, match = want):
+        d.DiffusionBackend().preflight_base_access(
+            folder,
+            fam,
+            gguf_filename = name,
+            model_kind = "single_file",
+            base_repo = folder,
+            allow_network = False,
+        )
 
 
 def test_a_foreign_hub_file_is_refused_from_its_header_before_the_download(
