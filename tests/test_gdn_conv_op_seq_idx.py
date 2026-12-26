@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Packed (seq_idx) GatedDeltaNet causal_conv1d stays on the channel-last Triton custom op inside _block_compile."""
-
 import contextlib
 import importlib
 import inspect
@@ -20,7 +18,7 @@ from unsloth_zoo.temporary_patches import gdn_causal_conv1d as gcc
 
 @pytest.fixture(autouse = True)
 def _own_ops():
-    # test_gdn_conv_op_routing.py loads this module a second time, which registers the ops for its copy.
+    # test_gdn_conv_op_routing.py imports _gdn_op a second time, which registers the ops for its copy.
     importlib.reload(go)
 
 
@@ -132,7 +130,6 @@ def _install_cpu_zoo_launchers(monkeypatch, seen):
     monkeypatch.setattr(go, "_zoo_conv", lambda: fake_zoo)
     monkeypatch.setattr(go, "_ZOO_CONV", [fake_zoo])
     monkeypatch.setitem(go._CONV_OK, (torch.device("cpu"), torch.bfloat16), True)
-    # Bypass `with torch.cuda.device(x.device):` on CPU tensors inside the custom op.
     monkeypatch.setattr(torch.cuda, "device", lambda *_a, **_k: contextlib.nullcontext())
 
 
@@ -150,7 +147,6 @@ def test_custom_op_seq_idx_registered_and_fake_tensor_ready(monkeypatch):
         seq_idx = torch.empty(1, 12, dtype = torch.int32, device = cuda0)
         assert go.conv_op_ready(x_bdt, w, None, "silu", seq_idx)
         assert go.conv_op_ready(x_bdt, w, None, None, seq_idx.to(torch.int64))
-        # Wrong shape, wrong dtype, wrong device, or bias must decline cleanly.
         assert not go.conv_op_ready(
             x_bdt, w, None, "silu", torch.empty(2, 12, dtype = torch.int32, device = cuda0)
         )
@@ -171,7 +167,6 @@ def test_custom_op_seq_idx_registered_and_fake_tensor_ready(monkeypatch):
             seq_idx,
         )
 
-        # FakeTensor forward + backward meta registrations on CPU device (no CUDA context required).
         x_cpu = torch.empty(1, 12, 16, dtype = torch.bfloat16, requires_grad = True)
         w_cpu = torch.empty(16, 4, dtype = torch.bfloat16, requires_grad = True)
         s_cpu = torch.empty(1, 12, dtype = torch.int32)
@@ -196,7 +191,6 @@ def test_packed_seq_idx_routes_to_channel_last_op_with_zero_cross_doc_leakage(mo
     g = torch.Generator().manual_seed(0)
     x_btd = torch.randn(1, T, D, generator = g, dtype = torch.bfloat16, requires_grad = True)
     w = torch.randn(D, 4, generator = g, dtype = torch.bfloat16, requires_grad = True)
-    # Non-int32 integer dtype (int16) must normalize to contiguous int64 for the Triton op.
     seq_idx = _seq_idx_from_lengths(T0, T1, dtype = torch.int16)
 
     def block(x_in, w_in):
@@ -220,7 +214,6 @@ def test_packed_seq_idx_routes_to_channel_last_op_with_zero_cross_doc_leakage(mo
     ), seen
     assert bc.get_gdn_stats()["conv_op"] >= 1 and bc.get_gdn_stats()["conv_torch"] == 0
 
-    # Zero cross-document leakage in forward and backward.
     x_perturbed = x_btd.detach().clone()
     x_perturbed[:, :T0, :] += 50.0
     y_perturbed = compiled(x_perturbed.requires_grad_(True), w)
@@ -232,7 +225,6 @@ def test_packed_seq_idx_routes_to_channel_last_op_with_zero_cross_doc_leakage(mo
     assert float(dx[:, T0:, :].abs().max()) == 0.0
     assert float(dx[:, :T0, :].abs().sum()) > 0.0 and float(dw.abs().sum()) > 0.0
 
-    # Malformed seq_idx must fall through to original() and raise ValueError.
     bad_seq_idx = torch.zeros(2, T, dtype = torch.int32)
     with pytest.raises(ValueError, match = "seq_idx"):
         torch.compile(
@@ -269,7 +261,6 @@ def test_torch_depthwise_fallback_masks_seq_idx_boundaries(monkeypatch, dilation
     got = compiled(x, w, b)
     assert bc.get_gdn_stats()["conv_torch"] >= 1
 
-    # Compare against exact FP32-SiLU per-document reference (zero cross-doc leakage).
     xr = x.detach().float().requires_grad_(True)
     wr = w.detach().float().requires_grad_(True)
     br = b.detach().float().requires_grad_(True)
@@ -448,7 +439,7 @@ def test_real_qwen3_5_hybrid_packing_plus_block_compile_uses_conv_op(monkeypatch
 
     gdn = model.layers[0].linear_attn
     monkeypatch.setattr(go, "conv_op_ready", lambda *a, **k: True)
-    # The compiled copy a card trains has no wrappers around this forward.
+    # The trained compiled copy has no wrappers around this forward.
     monkeypatch.setattr(type(gdn), "forward", inspect.unwrap(type(gdn).forward))
     bc._route_gdn_instance(gdn)
 
