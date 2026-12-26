@@ -196,7 +196,7 @@ except Exception:
 def _bnb_required(*args, **kwargs):
     raise RuntimeError(
         "Unsloth: 4bit QLoRA needs `bitsandbytes`, which is not installed. "
-        "16bit LoRA and full finetuning work without it."
+        "Install it with `pip install bitsandbytes`; 16bit LoRA and full finetuning work without it."
     )
 
 
@@ -746,8 +746,7 @@ def _quant_type(quant_state):
     return getattr(quant_state, "quant_type", "nf4")
 
 
-# Eager scratch buffers, default stream only: other streams, compiling and graph capture get fresh outputs.
-# Allocated outside inference mode so training can write them.
+# Eager default-stream scratch only (not compile/capture); made outside inference mode so training can write
 _SCRATCH = {}
 _DEFAULT_STREAMS = {}
 
@@ -1975,8 +1974,20 @@ def _bnb_gemm_4bit_device_rule(device):
     return rule
 
 
+def _shim_radeon_rows():
+    """The stand-in's own fused 4-bit linear for Radeon (nf4_rows_hip.py), or None."""
+    if not getattr(bnb, "__unsloth_shim__", False) or not _is_rocm_torch(torch):
+        return None
+    from . import nf4_rows_hip
+
+    return nf4_rows_hip
+
+
 def _bnb_picks_fused(X, quant_state, rows):
     """bitsandbytes' fused-or-dequantize choice, cached per device (QuantStates move between GPUs in place)."""
+    own = _shim_radeon_rows()
+    if own is not None:
+        return own.applies(X, quant_state)
     picks = getattr(quant_state, "_unsloth_bnb_picks", None)
     key = (X.device.index, rows, X.dtype)
     take = None if picks is None else picks.get(key)
@@ -2014,7 +2025,9 @@ def _bnb_gemm_4bit_ok(X, W, quant_state):
             _BNB_GEMM_4BIT = (
                 bnb is not None
                 and os.environ.get("UNSLOTH_BNB_GEMM_4BIT") != "0"
-                and hasattr(torch.ops.bitsandbytes, "gemm_4bit")
+                and (
+                    hasattr(torch.ops.bitsandbytes, "gemm_4bit") or _shim_radeon_rows() is not None
+                )
                 # A context-free sm89 card counts: its per-device check decides on the first call there.
                 and any(
                     _bnb_gemm_4bit_arch_ok(i, unknown = True)
@@ -2482,15 +2495,25 @@ except Exception:
     pass
 
 
+_LORA_CAST_EPOCH = 0
+
+
+def invalidate_lora_casts():
+    # PEFT hotswap writes through .data without changing _version or storage.
+    global _LORA_CAST_EPOCH
+    _LORA_CAST_EPOCH += 1
+
+
 def _fast_lora_weights(lora_A, lora_B, dtype):
     if lora_A.dtype == dtype and lora_B.dtype == dtype:
         return lora_A, lora_B
     # Adapters keep training between decodes (GRPO); inference tensors have no version counter.
     if lora_A.is_inference() or lora_B.is_inference():
-        key = (None, None, lora_A.data_ptr(), lora_B.data_ptr(), dtype)
+        key = (_LORA_CAST_EPOCH, lora_A.data_ptr(), lora_B.data_ptr(), dtype)
     else:
         key = (
             _OPTIMIZER_STEPS,
+            _LORA_CAST_EPOCH,
             lora_A._version,
             lora_B._version,
             lora_A.data_ptr(),
@@ -2696,8 +2719,7 @@ def fast_linear_forward(
         if fused is not None:
             return fused
     if W_quant is None and temp_lora is None and _ROCM_SKINNY_LINEAR and not _is_compiling():
-        # Trainable adapters under grad must not come here: the cached cast is detached.
-        # Nor a caller's temp_lora, which must get X @ A.T.
+        # Not for trainable adapters under grad (the cached cast is detached) nor a temp_lora caller (needs X @ A.T)
         A = B = None
         take = _rocm_skinny_supported(X.device)
         if take and lora_A is not None:
@@ -2870,8 +2892,7 @@ def _autocast_available(device_type):
 
 
 def _lora_16bit_autocast_swap(X, W, W_quant):
-    """bf16 X under an fp16 autocast with a bf16 base weight, whose base product can overflow fp16.
-    Not the reverse: fp16 X keeps the bf16 autocast for its range."""
+    """bf16 X and base weight under fp16 autocast (product can overflow); fp16 X keeps bf16 autocast for its range"""
     # Meta and other devices without autocast raise in is_autocast_enabled.
     if (
         X.dtype is not torch.bfloat16
@@ -3055,8 +3076,7 @@ def _lora_fused_ok(
     allow_fp16 = False,
     fp8 = False,
 ):
-    # In fp16 a rank-r term rounded on its own can overflow; allow_fp16 is for DoRA, where PEFT rounds it anyway.
-    # addmm_ is not autocast, so the weight must dequantize to `dtype`.
+    # fp16 can overflow a lone rank-r term; allow_fp16: DoRA (PEFT rounds it anyway). addmm_ needs W in dtype
     if not LORA_FUSED_PASSES or dtype not in (
         (torch.bfloat16, torch.float32, torch.float16)
         if allow_fp16

@@ -340,7 +340,7 @@ from .diffusion_batched import (
     raise_if_host_memory_error,
 )
 from .diffusion_block_graph import compile_pipe_below_offload_hooks
-from .diffusion_load_stop import stops_between_layers
+from .diffusion_load_stop import raise_if_load_stopped, stops_between_layers
 from .diffusion_offload_prefetch import (
     cross_forward_render,
     cross_forward_step,
@@ -676,6 +676,9 @@ def refuse_cpu_dense_video_pick(
 def _resident_video_cpu_release_gb() -> float:
     try:
         state = getattr(_backend, "_state", None) if _backend is not None else None
+        if getattr(state, "device", None) == "vulkan":
+            from .gpu_residency import outgoing_server_host_bytes
+            return outgoing_server_host_bytes() / 1e9
         if state is None or getattr(state, "device", None) != "cpu":
             return 0.0
         from .video_cpu_host import (
@@ -923,6 +926,18 @@ def _video_comfy_key_map(fam: Any) -> Any:
         from .video_hv15_comfy import hv15_comfy_key_map
         return hv15_comfy_key_map
     return None
+
+
+def _local_file_mark(repo_id: str, filename: Optional[str]) -> Optional[tuple[int, int]]:
+    """Size and time of a local checkpoint: one exported again is another model. None for a Hub pick."""
+    try:
+        root = Path(repo_id).expanduser()
+        if not (filename or root.is_file()):
+            return None
+        st = (root if root.is_file() else root / str(filename)).stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return (st.st_size, st.st_mtime_ns)
 
 
 def _h3_pdd_default_steps(fam: Any, pipe: Any, default_steps: int) -> int:
@@ -1721,6 +1736,77 @@ def _h3_preload_host_shortfall(target: Any, **placement: Any) -> Optional[str]:
         return None
 
 
+# Shared-memory GPUs measured faster than their processor; a desktop Ryzen's 2-core graphics may well be slower.
+_H3_VULKAN_SHARED_MEASURED = re.compile(r"gfx1151|80[456]0s|8065s", re.IGNORECASE)
+_h3_vulkan_card_declined = False
+# File name -> free bytes worth a retry, at least 4 GiB over the refused reading: the refusal may concern GPU-mapped memory.
+_h3_vulkan_ram_short: dict[str, int] = {}
+
+
+def _h3_vulkan_render_device(binary: Optional[str]) -> Optional[str]:
+    from .sd_cpp_backend import sd_cpp_vulkan_device_is_uma
+
+    index = 0
+    while (uma := sd_cpp_vulkan_device_is_uma(binary, f"Vulkan{index}", probe = False)) is not None:
+        if not uma:
+            return f"Vulkan{index}" if index else None
+        index += 1
+    return None
+
+
+def _h3_vulkan_card_unproven(binary: Optional[str]) -> bool:
+    from .sd_cpp_backend import sd_cpp_listed_device, sd_cpp_vulkan_device_is_uma
+
+    device = _h3_vulkan_render_device(binary)
+    if sd_cpp_vulkan_device_is_uma(binary, device, probe = False) is not True:
+        return False
+    return not _H3_VULKAN_SHARED_MEASURED.search(
+        sd_cpp_listed_device(binary, device, probe = False)[1] or ""
+    )
+
+
+def h3_gguf_takes_vulkan_card(
+    repo_id: str,
+    gguf_filename: Optional[str],
+    *,
+    new_load: bool = False,
+) -> bool:
+    from .diffusion_engine_router import h3_video_install_accelerator
+    from .sd_cpp_backend import preferred_accelerator
+
+    if _h3_vulkan_card_declined or resolve_diffusion_device_target().backend != "cpu":
+        return False
+    if preferred_accelerator(h3_video_install_accelerator("cpu"), None) != "vulkan":
+        return False
+    try:
+        import psutil
+        from utils import host_memory
+
+        from . import video_minimax_h3 as h3
+        from .gpu_residency import _cached_pick
+
+        short = _h3_vulkan_ram_short.get(gguf_filename or "")
+        if short:
+            ram, swap = h3.h3_native_host_budgets() if new_load else (0, 0)
+            if ram is not None and ram + swap < short:
+                return False
+            _h3_vulkan_ram_short.pop(gguf_filename or "", None)
+        paths = [
+            _cached_pick(repo, name)
+            for repo, name in VideoBackend._h3_native_requests(
+                repo_id, gguf_filename or "", h3.h3_text_encoder_filename(gguf_filename or "")
+            )
+        ]
+        ram_mib = host_memory.host_ram_capacity_mib()
+        if ram_mib is None or not all(paths):
+            return True
+        need = sum(os.path.getsize(path) for path in paths) + h3.H3_NATIVE_HOST_OVERHEAD_BYTES
+        return need <= (ram_mib << 20) + int(psutil.swap_memory().total)
+    except Exception as exc:  # noqa: BLE001 -- an unreadable PC is judged by the load
+        logger.debug("video.h3_vulkan_card: host RAM not read: %s", exc)
+        return True
+
+
 def _sole_radeon_bytes() -> list[int]:
     """Windows and a visibility mask leave only torch to read a Radeon; several visible cards stay unjudged."""
     import torch
@@ -1731,6 +1817,40 @@ def _sole_radeon_bytes() -> list[int]:
 
     # torch's own total can leave out the RAM that a Ryzen chip's GPU may use.
     return [int(d["total_gb"] * 1024**3) for d in _torch_get_device_inventory([0])]
+
+
+_CARD_ENGINES = ("cuda", "rocm", "vulkan")
+
+
+def h3_gguf_engine(
+    repo_id: str,
+    gguf_filename: Optional[str],
+    *,
+    target: Any = None,
+    allow_vulkan_card: bool = True,
+    new_load: bool = False,
+) -> tuple[str, str]:
+    """(device, engine build) for a MiniMax-H3 GGUF, without torch. An installed card engine is never replaced by the CPU one."""
+    from .diffusion_engine_router import _install_accelerator_for
+    from .sd_cpp_backend import _installed_accelerator_of
+    from .sd_cpp_engine import find_sd_cpp_binary
+
+    target = target or resolve_diffusion_device_target()
+    if (
+        target.backend == "cpu"
+        and allow_vulkan_card
+        and h3_gguf_takes_vulkan_card(repo_id, gguf_filename, new_load = new_load)
+    ):
+        return "vulkan", "vulkan"
+    accelerator = _install_accelerator_for(target.backend)
+    if target.backend == "cpu":
+        try:
+            installed = _installed_accelerator_of(find_sd_cpp_binary())
+        except Exception:  # noqa: BLE001
+            installed = None
+        if installed in _CARD_ENGINES:
+            accelerator = installed
+    return target.device, accelerator
 
 
 def h3_gguf_host_shortfall(*args: Any, **kwargs: Any) -> Optional[str]:
@@ -4711,7 +4831,7 @@ def _h3_read_card_memory_bytes(
     ordinal: Optional[int], *, no_context: bool
 ) -> tuple[Optional[int], Optional[int]]:
     try:
-        from utils.hardware import get_visible_gpu_utilization, gpu_query
+        from utils.hardware import device_free_vram_gb, get_visible_gpu_utilization, gpu_query
 
         with gpu_query.fresh_reads():
             devices = get_visible_gpu_utilization(no_context = no_context).get("devices", [])
@@ -4720,11 +4840,11 @@ def _h3_read_card_memory_bytes(
             if entry.get("visible_ordinal") != want:
                 continue
             total = entry.get("vram_total_gb")
-            used = entry.get("vram_used_gb")
-            if total is None or used is None:
+            free = device_free_vram_gb(entry)
+            if total is None or free is None:
                 return None, None
             total_bytes = int(float(total) * 1024**3)
-            free_bytes = int((float(total) - float(used)) * 1024**3)
+            free_bytes = int(free * 1024**3)
             return max(0, free_bytes - _user_reserve_bytes("cuda", total_bytes)), total_bytes
     except Exception:  # noqa: BLE001 -- an unreadable card decides nothing
         return None, None
@@ -4815,7 +4935,7 @@ def _h3_unpinned_multi_card_readings(
     if user_budget_reserve_share() <= 0:
         return None
     try:
-        from utils.hardware import get_visible_gpu_utilization, gpu_query
+        from utils.hardware import device_free_vram_gb, get_visible_gpu_utilization, gpu_query
 
         with gpu_query.fresh_reads():
             devices = get_visible_gpu_utilization(no_context = True).get("devices", [])
@@ -4825,16 +4945,9 @@ def _h3_unpinned_multi_card_readings(
             if total is None:
                 return None
             total_bytes = int(float(total) * 1024**3)
-            used = entry.get("vram_used_gb")
-            free = (
-                None
-                if used is None
-                else max(
-                    0,
-                    int((float(total) - float(used)) * 1024**3)
-                    - _user_reserve_bytes("cuda", total_bytes),
-                )
-            )
+            free = device_free_vram_gb(entry)
+            if free is not None:
+                free = max(0, int(free * 1024**3) - _user_reserve_bytes("cuda", total_bytes))
             out.append((free, total_bytes))
     except Exception:  # noqa: BLE001 -- an unreadable card decides nothing
         return None
@@ -6462,7 +6575,7 @@ def _read_native_quant_from_hosted(
     local_files_only: bool = False,
     compute_dtype: Any = None,
 ) -> dict[str, Any]:
-    """All or nothing. Raises only HostMemoryLoadError, as the dense shards need more memory."""
+    """All or nothing. Raises only a cancel or HostMemoryLoadError, as the dense shards need more memory."""
     if spec is None:
         return {}
     try:
@@ -6511,6 +6624,7 @@ def _read_native_quant_from_hosted(
             out[component] = module
         return out
     except Exception as exc:  # noqa: BLE001 - a hosted problem keeps the dense build
+        raise_if_load_stopped()
         raise_if_host_memory_error(exc, fam, "denoiser")
         logger.warning("video.native_hosted: hosted read skipped (%s)", exc)
         return {}
@@ -7058,10 +7172,12 @@ def _stage_denoiser_for_quant(
                 size = _module_dense_bytes(unit)
                 if size == 0 or moved_bytes + size > budget:
                     continue
+                raise_if_load_stopped()
                 unit.to(device)
                 staged.append(unit)
                 moved_bytes += size
         except Exception:
+            raise_if_load_stopped()
             # Put every moved unit, and a half-moved one, back on the host before the CPU fallback.
             transformer.to("cpu")
             clear_gpu_cache()
@@ -7075,6 +7191,7 @@ def _stage_denoiser_for_quant(
             )
         return staged
     except Exception as exc:  # noqa: BLE001 -- quantising on the host is slower, never wrong
+        raise_if_load_stopped()
         if logger is not None:
             logger.warning("video.transformer_quant: staging on the card failed (%s)", exc)
         return []
@@ -7096,6 +7213,7 @@ def _host_quant_device(target: Any) -> Any:
 
 def _unstage_modules(modules: list) -> None:
     for module in modules:
+        raise_if_load_stopped()
         module.to("cpu")
     clear_gpu_cache()
 
@@ -8002,10 +8120,13 @@ def _memory_levers_key(state: Any) -> dict[str, str]:
         getattr(state, "pipe", None), getattr(state, "offload_policy", None)
     )
     key = {"memory_levers": levers} if levers else {}
-    # Kept beside a GGUF, a LoRA streams with its blocks: a peak covers only loads with the same ones.
-    loras = video_lora.baked_lora_specs(getattr(state, "pipe", None))
+    # Kept beside a GGUF, a LoRA streams with its blocks, switched off too: a peak covers only loads with the same ones.
+    pipe = getattr(state, "pipe", None)
+    loras = video_lora.held_loras(pipe)
     if loras and getattr(state, "kind", None) == "gguf":
-        key["loras"] = "|".join(sorted(str(spec["id"]) for spec in loras))
+        key["loras"] = "|".join(sorted(loras)) + (
+            "" if video_lora.baked_lora_names(pipe) else "|off"
+        )
     return key
 
 
@@ -9369,6 +9490,7 @@ class VideoBackend:
         # Keep the request as asked: auto card and precision can settle differently next to the resident model.
         lora_request = (
             (repo_id, resolve_video_model_kind(gguf_filename, model_kind), family_override),
+            (gguf_filename, base_repo, _local_file_mark(repo_id, gguf_filename)),
             (h3_task, tuple(gpu_ids or ()), memory_mode, speed_mode, bool(allow_oversized_load)),
             (transformer_quant, text_encoder_quant, attention_backend, int8_policy),
             (transformer_cache, transformer_cache_threshold),
@@ -9813,6 +9935,10 @@ class VideoBackend:
                             dict.fromkeys(self._loading.asset_repos + claimed)
                         )
                     self._loading.expected_bytes = expected
+            from utils.torch_warmup import import_beside_download, wait_for_media_imports
+
+            if not local_files_only:
+                import_beside_download(self.load_progress)
             # Outside the lock so an unload can preempt the multi-GB pull.
             checkpoint_local: Optional[Path] = None
             if kwargs.get("gguf_filename") and not Path(kwargs["repo_id"]).expanduser().exists():
@@ -10130,6 +10256,7 @@ class VideoBackend:
                 local_files_only = local_files_only,
                 ltx25_dev = ltx25_dev,
             )
+            wait_for_media_imports("video load", logger)
             # The 2.3 assembly pulls per component from the hub id (its snapshot lacks the base VAEs).
             kwargs["_base_local_dir"] = None if ltx23 else base_local
             # Reuse the exact-name check's repo: re-deciding without file names could pick a partial upstream.
@@ -10330,6 +10457,7 @@ class VideoBackend:
         speed_mode: Optional[str] = None,
         # Named, not swallowed by **_, or an offline load would fetch the bundle and sd-cli.
         local_files_only: bool = False,
+        allow_vulkan_card: bool = True,
         **_: Any,
     ) -> None:
         from huggingface_hub import HfApi
@@ -10344,7 +10472,6 @@ class VideoBackend:
             vulkan_pageable_offload,
             with_h3_vae_tile_overlap,
         )
-        from .diffusion_engine_router import _install_accelerator_for
         from .sd_cpp_backend import (
             _accelerator_fingerprint,
             _install_allowed,
@@ -10371,6 +10498,7 @@ class VideoBackend:
             sage_cuda_card_ok,
             sd_cpp_supports_sage_attn,
             sd_cpp_vulkan_device_is_uma,
+            sd_cpp_vulkan_lacks_matrix_cores,
         )
         from .sd_cpp_engine import SdCppEngine
         from .video_minimax_h3 import (
@@ -10401,7 +10529,30 @@ class VideoBackend:
         allow_install = _install_allowed() and not local_files_only
         # Failures are read back per card, as recorded, so one card's failure does not divert another.
         selected_card = selected_card_identity(gpu_ordinal)
-        torch_accelerator = _install_accelerator_for(target.backend)
+
+        def on_processor(why: str) -> None:
+            logger.warning("video.h3_vulkan_card: rendering on the processor: %s", why)
+            self._run_load_h3_native(
+                repo_id = repo_id,
+                token = token,
+                cancel_event = cancel_event,
+                fam = fam,
+                display_repo_id = display_repo_id,
+                gguf_filename = gguf_filename,
+                hf_token = hf_token,
+                memory_mode = memory_mode,
+                family_override = family_override,
+                gpu_ordinal = gpu_ordinal,
+                transformer_cache = transformer_cache,
+                speed_mode = speed_mode,
+                local_files_only = local_files_only,
+                allow_vulkan_card = False,
+            )
+
+        native_device, torch_accelerator = h3_gguf_engine(
+            repo_id, filename, target = target, allow_vulkan_card = allow_vulkan_card
+        )
+        vulkan_card = native_device == "vulkan"
         requested_accelerator = h3_install_accelerator(torch_accelerator, selected_card)
         # Rung back to the replaced ROCm build, skipped when the Windows ROCm skip policy or a recorded
         # ROCm failure on this card says so.
@@ -10430,13 +10581,12 @@ class VideoBackend:
             accelerator,
             selected_card,
         )
-        native_device = target.device
         # sd.cpp runs a paravirtual Mac GPU on the CPU backend.
         if sd_cpp_args_mod.forces_cpu_backend(native_device):
             native_device = "cpu"
         listed_accelerator: Optional[bool] = None
         decided_accelerator: Any = _UNREAD_ACCELERATOR
-        if target.backend not in ("cpu", "mps"):
+        if vulkan_card or target.backend not in ("cpu", "mps"):
             # Probe under the claim: it spawns sd-cli, and an install could overwrite the running binary.
             from .sd_cpp_backend import _tree_reader as _claim_tree
 
@@ -10446,6 +10596,10 @@ class VideoBackend:
                 decided_accelerator = _installed_accelerator_of(binary)
                 # An ensure can keep another class's build; its answer is not evidence about this one.
                 accelerator_probe_ran = bool(binary) and decided_accelerator == accelerator
+            if vulkan_card and accelerator_verdict and _h3_vulkan_card_unproven(binary):
+                global _h3_vulkan_card_declined
+                _h3_vulkan_card_declined = True
+                return on_processor("this graphics unit shares the RAM and has no measured clip")
             listed_accelerator = accelerator_verdict_keeps_gpu(accelerator_verdict)
             if not accelerator_verdict:
                 fallback = (
@@ -10502,14 +10656,20 @@ class VideoBackend:
                             fallback_verdict
                         )
                         accelerator = fallback
-        if target.backend not in ("cpu", "mps") and not listed_accelerator:
+        if (vulkan_card or target.backend not in ("cpu", "mps")) and not listed_accelerator:
             # No upstream Linux CUDA archive: fall back to CPU. Test what the binary offers, not truthiness,
             # since later loads find the CPU binary already installed.
-            binary = usable_or_recorded_failure(
-                ensure_h3_sd_cpp_binary(allow_install = allow_install, accelerator = "cpu"),
-                "cpu",
-                selected_card,
-            )
+            if not (
+                vulkan_card
+                and binary
+                and accelerator_verdict is False
+                and decided_accelerator == "vulkan"
+            ):
+                binary = usable_or_recorded_failure(
+                    ensure_h3_sd_cpp_binary(allow_install = allow_install, accelerator = "cpu"),
+                    "cpu",
+                    selected_card,
+                )
             native_device = "cpu"
             decided_accelerator = _installed_accelerator_of(binary)
             # Baseline is the decision, not a fresh probe: an install could swap in a GPU build meanwhile.
@@ -10642,6 +10802,8 @@ class VideoBackend:
                 native_device_name = sd_cpp_device_named(
                     binary, selected_name, position = selected_position
                 )
+            if native_device == "vulkan" and native_device_name is None:
+                native_device_name = _h3_vulkan_render_device(binary)
             from .sd_cpp_backend import sd_cpp_cuda_compute_capability
 
             native_cuda_cc = (
@@ -10681,7 +10843,8 @@ class VideoBackend:
         requested_mode = normalize_memory_mode(memory_mode) or "auto"
         policy = {
             "auto": "none" if native_device == "cpu" else "group",
-            "fast": "none",
+            # No reading of this card's free memory, so its weights stay in RAM.
+            "fast": "group" if native_device == "vulkan" else "none",
             "balanced": "group",
             "low_vram": "model",
         }[requested_mode]
@@ -10689,6 +10852,15 @@ class VideoBackend:
         native_offload = with_h3_vae_tile_overlap(
             offload_flags(policy, vae_tiling = False, diffusion_fa = True, vae_on_cpu = False)
         )
+        # Without cooperative matrix flash attention can be several times slower than the plain path (RX 6950 XT, Windows).
+        timed_attn = (
+            native_device != "cpu"
+            and native_class == "vulkan"
+            and sd_cpp_vulkan_lacks_matrix_cores(binary, native_device_name)
+        )
+        if timed_attn:
+            native_offload = sd_cpp_args_mod.with_timed_flash_attn(native_offload, binary)
+            timed_attn = "--flash-attn" in native_offload
         # H3's DiT and encoder run out of memory in auto and fast unless --max-vram segments them.
         if "--max-vram" in graph_cut_options:
             native_offload += GRAPH_CUT_VRAM_FLAGS
@@ -10771,9 +10943,12 @@ class VideoBackend:
         native_fit_inputs: Any = None
         if native_device != "cpu":
             from .video_minimax_h3 import (
+                H3_NATIVE_HOST_OVERHEAD_BYTES,
+                H3_NATIVE_PLAIN_ATTN_BYTES,
                 H3_NATIVE_RENDER_RUNNING_HINT,
                 H3NativeFitInputs,
                 h3_native_compute_bytes,
+                h3_native_host_budgets,
                 h3_native_live_fit,
                 h3_native_render_flags,
                 h3_native_resident_bytes,
@@ -10815,6 +10990,7 @@ class VideoBackend:
                 if fit_accelerator == "metal"
                 else (fit_accelerator == "cuda" or (pageable_offload and shares_ram is False))
                 and sd_cpp_args_mod.gpu_offload_maps_weights(binary, native_offload),
+                plain_attn_bytes = H3_NATIVE_PLAIN_ATTN_BYTES if timed_attn else 0,
                 split = h3_split,
             )
             # The smallest clip's estimate: a load is refused only when even that is not expected to fit.
@@ -10842,6 +11018,13 @@ class VideoBackend:
             outgoing_in_process = (
                 outgoing is not None and getattr(outgoing, "engine", None) != "sd_cpp"
             )
+            if fit.refusal and native_device == "vulkan" and not outgoing_in_process:
+                ram, swap = h3_native_host_budgets()
+                _h3_vulkan_ram_short[filename] = max(
+                    sum(_size(p) for p in resolved[:4]) + H3_NATIVE_HOST_OVERHEAD_BYTES,
+                    (ram or 0) + swap + (4 << 30),
+                )
+                return on_processor(fit.refusal)
             if fit.refusal and outgoing_in_process:
                 logger.warning(
                     "video.h3_native_memory_fit: deferred to the first render, after the outgoing in-process "
@@ -10849,8 +11032,11 @@ class VideoBackend:
                     fit.refusal,
                 )
             if requested_mode == "auto" and (fit.refusal or fit.note):
-                resident_need = h3_native_resident_bytes(
-                    sum(_size(p) for p in resolved[:4]), small_w, small_h, small_frames
+                resident_need = (
+                    h3_native_resident_bytes(
+                        sum(_size(p) for p in resolved[:4]), small_w, small_h, small_frames
+                    )
+                    + native_fit_inputs.plain_attn_bytes
                 )
                 _flags, could_be_resident = h3_native_render_flags(
                     native_offload,
@@ -10875,6 +11061,9 @@ class VideoBackend:
             native_offload += tuple(h3_split.flags(native_offload))
             if native_fit_flags is not None:
                 native_fit_flags += tuple(h3_split.flags(native_fit_flags))
+        elif native_device == "cpu" and decided_accelerator in _CARD_ENGINES:
+            # A card engine renders on the card unless told otherwise.
+            native_offload += sd_cpp_args_mod.CPU_BACKEND_FLAGS
         else:
             # After the policy, so the pin sees modules left on the CPU.
             native_offload += tuple(device_backend_flags(native_device_name, list(native_offload)))
@@ -10977,7 +11166,7 @@ class VideoBackend:
                         offload_policy = policy,
                         vae_tiling = False,
                         memory_mode = requested_mode,
-                        attention_backend = "sage" if h3_sage else "flash",
+                        attention_backend = "sage" if h3_sage else "auto" if timed_attn else "flash",
                         speed_mode = SPEED_MAX if h3_sage else SPEED_OFF,
                         resolved = build_resolved_record(
                             {
@@ -11003,9 +11192,11 @@ class VideoBackend:
                                 ),
                                 "attention_backend": (
                                     None,
-                                    "sage" if h3_sage else "flash",
+                                    "sage" if h3_sage else "auto" if timed_attn else "flash",
                                     "sd.cpp SageAttention (speed_mode=max)"
                                     if h3_sage
+                                    else "sd.cpp times flash attention on this card when it starts"
+                                    if timed_attn
                                     else "sd.cpp diffusion flash attention"
                                     + (f"; {H3_SAGE_UNAVAILABLE}" if h3_max_declined else ""),
                                 ),
@@ -16571,6 +16762,11 @@ class VideoBackend:
                     logger = logger,
                 ),
             )
+            if baked_loras and kind == "gguf":
+                # After the placement and the replica above: both decide whether a strength can change in place.
+                video_lora.record_packed_source(
+                    pipe, _lora_request, lora_specs, [e[1] for e in baked_loras], target = target
+                )
             # Opt-in via UNSLOTH_DIFFUSION_BG_COMPILE=1; off by default so rendering the same seed twice repeats.
             from . import diffusion_bg_compile as bg_compile
 
@@ -16873,7 +17069,7 @@ class VideoBackend:
         token: Optional[int],
         cancel_event: Any = None,
     ) -> bool:
-        """Apply a load that only changes or drops LoRAs to the resident H3 build; False: load as usual."""
+        """Apply a load that only changes LoRA strengths or drops LoRAs to the resident build; False: load as usual."""
         state = self._state
         loras = asked.get("loras")
         if state is None or not video_lora.names_side_branch(state.pipe, loras):
@@ -22092,7 +22288,9 @@ class VideoBackend:
                     for p in (files.diffusion_model, files.llm, files.vae, files.audio_vae)
                     if p
                 )
-                need = h3_native_resident_bytes(file_bytes, width, height, frames)
+                need = h3_native_resident_bytes(file_bytes, width, height, frames) + getattr(
+                    getattr(runtime, "fit_inputs", None), "plain_attn_bytes", 0
+                )
             except Exception:  # noqa: BLE001 -- unknown size keeps the committed offload
                 need = None
             free = None
