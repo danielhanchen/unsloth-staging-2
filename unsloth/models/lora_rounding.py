@@ -200,8 +200,12 @@ def keep_int4_scales(merged, delta_rows, scale):
         if start == 0 and old.isnan().float().mean() > 0.1:
             return None
         lowest, highest = merged[part].float().reshape(*old.shape, -1).aminmax(dim = 2)
-        fits = (old > 0) & ((lowest / old).round() >= low) & ((highest / old).round() <= high)
-        out[part] = torch.where(fits, old, scale[part])
+        needed = torch.maximum(lowest / low, highest / high)
+        # A fractional step past an endpoint always clips, even under stochastic rounding.
+        fits = (lowest / old).round() >= low
+        fits &= (highest / old).round() <= high
+        adjusted = torch.where(needed > old.float() * (1 + 0.51 / 128), needed, old)
+        out[part] = torch.where((old > 0) & fits, adjusted, scale[part])
     return out
 
 
