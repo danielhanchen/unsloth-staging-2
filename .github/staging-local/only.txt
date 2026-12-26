@@ -1,0 +1,1 @@
+studio/backend/tests/test_diffusion_single_file_registry.py::test_a_packed_norm_weight_comes_out_as_real_values[Q8_0]
