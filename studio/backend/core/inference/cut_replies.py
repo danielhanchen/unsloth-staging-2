@@ -22,7 +22,7 @@ from core.inference.cut_calls import (
     ended_where_it_began_again,
 )
 from core.inference.cut_thought import CutThought, ReplyRoom, half_the_room, thought_tail
-from core.inference.repetition_guard import is_repetition_dominated
+from core.inference.repetition_guard import ends_in_cycle, is_repetition_dominated
 from core.inference.tool_call_parser import TOOL_XML_SIGNALS, continue_after_length_message
 
 _OPEN, _CLOSE = "<think>", "</think>"
@@ -157,6 +157,8 @@ class CutReplies:
         self.was_cut = False
         self.stopped = 0
         self.closed: Optional[str] = None
+        # The last call of the reply is half written and must not run.
+        self.drops_last = False
         self._per_token = 0.0
         self._refused = False
         self._schemas: dict = {}
@@ -241,6 +243,7 @@ class CutReplies:
     ) -> bool:
         """True if the next request resumes text (with thought: only after notes); tools in ends may run ended at a restart;
         runs is how many calls of one reply run."""
+        self.drops_last = False
         if self._refused:
             stats["finish_reason"], self._refused, self._per_token = "length", False, 0.0
             return self._ended(0)
@@ -297,11 +300,14 @@ class CutReplies:
                     stats.update(truncated = False, finish_reason = "tool_calls")
                     self.was_cut, self.stopped = True, 0
                     return self._ended(spent)
-        # What the last call goes on with cannot run: the calls before it are all a reply may run.
-        if has_room and runs and len({json.dumps(call["function"]) for call in calls[:-1]}) >= runs:
-            stats.update(truncated = False, finish_reason = "tool_calls")
-            self.was_cut, self.stopped = True, 0
-            return self._ended(spent)
+        # A list whose rest cannot run (the calls ahead are all a reply may run) or only repeats calls ends here.
+        if has_room and runs and len(calls) > runs:
+            different = len({json.dumps(call["function"]) for call in calls[:-1]})
+            again = len(calls) - 1 - different >= runs and ends_in_cycle(said, len(said) // 2)
+            if different >= runs or again:
+                stats.update(truncated = False, finish_reason = "tool_calls")
+                self.was_cut, self.stopped, self.drops_last = True, 0, True
+                return self._ended(spent)
         if not has_room:
             self._per_token = 0.0
         elif written.strip() or not unfinished:

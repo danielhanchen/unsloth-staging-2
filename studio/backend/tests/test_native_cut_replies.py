@@ -889,6 +889,27 @@ def test_the_last_call_that_runs_is_written_to_its_end(monkeypatch, style, befor
     assert [call["content"] for call in ran] == [*(f"page {n}" for n in range(before)), story]
 
 
+@pytest.mark.parametrize("window", [4096, 8192])
+@pytest.mark.parametrize("style", ["llama", "json", "xml"])
+@pytest.mark.parametrize("pages", [1, 2])
+def test_a_list_that_only_repeats_its_calls_is_not_written_on(monkeypatch, style, window, pages):
+    calls = "; ".join(_call(style, f"page {n % pages} " + "word " * 12) for n in range(2000))
+    writer = _Writer([calls, "The page is read."], window)
+    whole = writer.reply
+
+    def reply(**kwargs):
+        if kwargs["messages"][-1]["role"] in ("user", "tool") and len(writer.prompts) == 1:
+            writer.replies.pop(0)
+        return whole(**kwargs)
+
+    ran, shown = writer.run(monkeypatch, reply = reply)
+    assert len(writer.prompts) == 2
+    assert [call["content"].strip() for call in ran] == [
+        (f"page {n} " + "word " * 12).strip() for n in range(pages)
+    ]
+    assert shown[-1] == "The page is read."
+
+
 def test_the_same_call_again_leaves_room_for_another(monkeypatch):
     story = _story(700)
     same = "; ".join([_call("json", "page 0")] * 9)

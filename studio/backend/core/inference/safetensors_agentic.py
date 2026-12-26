@@ -1592,6 +1592,8 @@ def run_safetensors_tool_loop(
             yield {"type": "status", "text": ""}
             return
 
+        if cut_replies.drops_last:
+            tool_calls = tool_calls[:-1]
         over_cap: list = []
         if tool_calls:
             seen_keys: set = set()
