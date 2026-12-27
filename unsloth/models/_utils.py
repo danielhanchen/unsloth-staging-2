@@ -287,24 +287,30 @@ from unsloth_zoo.training_utils import (
 )
 
 
+def _copy_generation_config(kwargs):
+    # TRL reuses the same config across rollouts.
+    config = kwargs.get("generation_config")
+    if config is not None:
+        kwargs["generation_config"] = copy.copy(config)
+
+
 def _set_generate_param(
     kwargs,
     name,
     value,
-    overwrite = True,
-    force = False,
+    keep_config_value = False,
+    override_caller = False,
 ):
-    # transformers 5 warns when a GenerationConfig field is passed beside generation_config, so set it on a copy.
+    # Model defaults can replace None or False on a config.
     config = kwargs.get("generation_config")
     if config is None:
         kwargs[name] = value
         return
     if name in kwargs:
-        if not force:
+        if not override_caller:
             return
         kwargs.pop(name)
-    config = kwargs["generation_config"] = copy.copy(config)
-    if overwrite or getattr(config, name, None) is None:
+    if not keep_config_value or getattr(config, name, None) is None:
         setattr(config, name, value)
 
 
