@@ -20,6 +20,7 @@ from core.inference.chat_template_helpers import (
 )
 from core.inference.tool_call_parser import (
     _ATTR_FUNC_OPEN_RE,
+    _GEMMA_JSON_NUMBER_RE,
     _MINIMAX_INVOKE_CLOSE,
     _MINIMAX_INVOKE_OPEN_RE,
     TOOL_XML_SIGNALS,
@@ -30,6 +31,7 @@ from core.inference.tool_call_parser import (
     _parse_minimax_tool_calls,
 )
 from core.inference.tool_loop_controller import (
+    _read_schema,
     coerce_arguments_by_schema,
     coerce_tool_arguments,
 )
@@ -38,6 +40,8 @@ from core.tool_healing import (
     _MISTRAL_BRACKET_RE,
     _THINK_OPEN_RE,
     _THINK_TAG_RE,
+    _code_spans,
+    _in_code,
     parse_tool_calls_from_text as _parse_text,
 )
 
@@ -324,6 +328,105 @@ def _parse_minimax_block(
     return calls
 
 
+_M3_NS = "]<]minimax[>["
+_M3_TAG = re.compile(re.escape(_M3_NS) + r'<([^\s<>/"]+)>')
+_M3_INVOKE = re.compile(re.escape(_M3_NS) + r'<invoke name="([^"<>]+)">')
+
+
+def _m3_value(text: str, pos: int, name: str, depth: int, schema) -> Optional[tuple]:
+    if depth > 32:
+        return None
+    spec, kind, _ = _read_schema({} if schema is None or schema is True else schema)
+    if spec is None:
+        return None
+    props = spec.get("properties")
+    closer = f"{_M3_NS}</{name}>"
+    start = pos
+    fields = []
+    while tag := _M3_TAG.match(text, _WS_RE.match(text, pos).end()):
+        if depth and kind not in ("array", "object"):
+            return None
+        key = tag.group(1)
+        if kind == "array":
+            if key != "item":
+                return None
+            items = spec.get("items")
+            prefix = items if isinstance(items, list) else spec.get("prefixItems")
+            if isinstance(prefix, list) and len(fields) < len(prefix):
+                child_schema = prefix[len(fields)]
+            else:
+                child_schema = spec.get("additionalItems") if isinstance(items, list) else items
+        else:
+            child_schema = (props if isinstance(props, dict) else {}).get(
+                key, spec.get("additionalProperties")
+            )
+        child = _m3_value(text, tag.end(), key, depth + 1, child_schema)
+        if child is None:
+            return None
+        value, pos = child
+        fields.append((key, value))
+    if depth and not fields:
+        end = text.find(closer, start)
+        if (
+            end < 0
+            or text.find(_M3_NS + "</", start, end) >= 0
+            or _M3_INVOKE.search(text, start, end)
+        ):
+            return None
+        if end == start and kind in ("array", "object"):
+            return ([] if kind == "array" else {}), end + len(closer)
+        raw = text[start:end]
+        # M3 renders empty containers like "" and numbers and booleans like their strings.
+        if kind is None and (raw in ("", "true", "false") or _GEMMA_JSON_NUMBER_RE.fullmatch(raw)):
+            return None
+        return raw, end + len(closer)
+    end = _WS_RE.match(text, pos).end()
+    if not text.startswith(closer, end):
+        return None
+    if depth and kind == "array":
+        return [value for _, value in fields], end + len(closer)
+    args = dict(fields)
+    if len(args) != len(fields):
+        return None
+    return args, end + len(closer)
+
+
+def _parse_minimax_m3_block(block: str, tool_schemas: Optional[dict]) -> list:
+    out = []
+    pos = len(_M3_FORMAT.open)
+    while invoke := _M3_INVOKE.match(block, _WS_RE.match(block, pos).end()):
+        name = invoke.group(1)
+        result = _m3_value(block, invoke.end(), "invoke", 0, (tool_schemas or {}).get(name))
+        if result is None:
+            return []
+        args, pos = result
+        out.append(
+            {
+                "id": f"call_{len(out)}",
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            }
+        )
+    return out if block[_WS_RE.match(block, pos).end() :] == _M3_FORMAT.close else []
+
+
+_M3_FORMAT = NativeToolFormat(
+    _M3_NS + "<tool_call>",
+    _M3_NS + "</tool_call>",
+    re.compile(re.escape(_M3_NS) + r"<invoke\s"),
+    _parse_minimax_m3_block,
+)
+
+
+def llama_server_native_format(llama_backend: Any) -> Optional[NativeToolFormat]:
+    template = getattr(llama_backend, "_passthrough_chat_template", None)
+    if template is None:
+        template = getattr(llama_backend, "chat_template_override", None) or getattr(
+            llama_backend, "chat_template", None
+        )
+    return _M3_FORMAT if isinstance(template, str) and _M3_NS in template else None
+
+
 def _parse_glm_block(
     block: str,
     *,
@@ -417,13 +520,19 @@ def native_tool_format(*templates: Any) -> Optional[NativeToolFormat]:
 
 
 def _native_block_calls(
-    fmt: NativeToolFormat, block: str, allow_incomplete: bool
+    fmt: NativeToolFormat,
+    block: str,
+    allow_incomplete: bool,
+    tool_schemas = None,
 ) -> Optional[list]:
     """The block's calls when each of its call markers parsed to exactly one call."""
     if fmt.shape is not None and not fmt.shape.match(block):
         return None
     try:
-        calls = fmt.parse(block, id_offset = 0, allow_incomplete = allow_incomplete)
+        if fmt is _M3_FORMAT:
+            calls = fmt.parse(block, tool_schemas)
+        else:
+            calls = fmt.parse(block, id_offset = 0, allow_incomplete = allow_incomplete)
         leaves = [leaf for call in calls for leaf in _string_leaves(_loaded_arguments(call))]
     except RecursionError:
         return None
@@ -432,13 +541,17 @@ def _native_block_calls(
     def bare(count: Callable[[str], int]) -> int:
         return count(block) - sum(map(count, leaves))
 
+    # M3's wrapper embeds the generic <tool_call> foreign signal, so strip it before scanning.
+    unwrapped = block[len(fmt.open) : -len(fmt.close)] if fmt is _M3_FORMAT else block
     if (
         not calls
         or bare(lambda s: len(fmt.call.findall(s))) != len(calls)
         or bare(lambda s: s.count(fmt.close)) != block.endswith(fmt.close)
         # Other formats' markup is refused even in arguments: decoded text does not locate it.
         or _ATTR_FUNC_OPEN_RE.search(block)
-        or any(m in block for m in _FOREIGN_SIGNALS if m != fmt.open and not fmt.call.fullmatch(m))
+        or any(
+            m in unwrapped for m in _FOREIGN_SIGNALS if m != fmt.open and not fmt.call.fullmatch(m)
+        )
     ):
         return None
     return calls
@@ -461,8 +574,16 @@ def native_tool_format_for_parser(parser: Any) -> Optional[NativeToolFormat]:
 
 
 def _native_block(
-    text: str, begin: int, fmt: NativeToolFormat, allow_incomplete: bool
+    text: str,
+    begin: int,
+    fmt: NativeToolFormat,
+    allow_incomplete: bool,
+    tool_schemas = None,
 ) -> Optional[tuple]:
+    if fmt is _M3_FORMAT:
+        end = len(text.rstrip())
+        calls = _native_block_calls(fmt, text[begin:end], False, tool_schemas)
+        return (begin, end, calls) if calls else None
     close = text.find(fmt.close, begin + len(fmt.open))
     if close < 0:
         calls = _native_block_calls(fmt, text[begin:], True) if allow_incomplete else None
@@ -498,13 +619,23 @@ def _heal_native_text(
         )
     except (ValueError, RecursionError):
         lead = 0
+    if fmt is _M3_FORMAT:
+        if not text.rstrip().endswith(fmt.close):
+            return None
+        if text.lstrip().startswith("<mm:think>"):
+            end = text.find("</mm:think>")
+            if end < 0:
+                return None
+            lead = end + len("</mm:think>")
     pos = lead
     while (begin := text.find(fmt.open, pos)) >= 0:
         think = _THINK_OPEN_RE.search(text, pos, begin)
         if think is not None:
             pos = _THINK_TAG_RE.match(text, think.start()).end()
             continue
-        block = _native_block(text, begin, fmt, allow_incomplete)
+        if fmt is _M3_FORMAT and _in_code(_code_spans(text, lead), begin):
+            return None
+        block = _native_block(text, begin, fmt, allow_incomplete, tool_schemas)
         if block is None:
             return None
         blocks.append(block)
@@ -1152,7 +1283,12 @@ def _heal_would_promote(
     text: str,
     allowed_tools: set,
     tools: Optional[list] = None,
+    native: Optional[NativeToolFormat] = None,
 ) -> bool:
+    if native is not None:
+        return bool(
+            heal_openai_message_events({"content": text}, allowed_tools, tools, native = native)
+        )
     parsed = parse_tool_calls_from_text(text, allow_incomplete = True)
     tool_schemas = _tool_schemas_by_name(tools) if tools is not None else None
     return bool(_promote(parsed, allowed_tools, tool_schemas = tool_schemas))
@@ -1162,6 +1298,8 @@ def response_has_promotable_calls(
     data: Any,
     allowed_tools: set,
     tools: Optional[list] = None,
+    *,
+    native: Optional[NativeToolFormat] = None,
 ) -> bool:
     """Used to judge a nudge retry: an undeclared hallucinated call is not an improvement."""
     message = _first_choice_message(data)
@@ -1187,7 +1325,7 @@ def response_has_promotable_calls(
     text = message.get("content")
     if not isinstance(text, str):
         return False
-    return _heal_would_promote(text, allowed_tools, tools)
+    return _heal_would_promote(text, allowed_tools, tools, native)
 
 
 _REPEAT_HINT = "The last two identical tool calls returned the same result. Use that result or try a different approach. Repeat only if new information is expected."
@@ -1246,6 +1384,7 @@ def nudge_should_retry(
     tools: Optional[list] = None,
     *,
     messages = None,
+    native: Optional[NativeToolFormat] = None,
 ) -> bool:
     if not allowed_tools:
         return False
@@ -1264,7 +1403,7 @@ def nudge_should_retry(
         ):
             return False
     if _has_heal_signal(text):
-        return not _heal_would_promote(text, allowed_tools, tools)
+        return not _heal_would_promote(text, allowed_tools, tools, native)
     if not messages or messages[-1].get("role") != "user":
         return False
     request = messages[-1].get("content")
