@@ -1836,10 +1836,39 @@ def _normalized_optional_string(value: Any) -> Optional[str]:
     return value or None
 
 
+def _restore_multi_process_layout(request: TrainingStartRequest, stored: dict) -> None:
+    """config_json keeps the plan, not the request fields; without them a DDP run resumes as one process."""
+    plan = stored.get("parallel")
+    if not isinstance(plan, dict) or plan.get("launcher") != "multi_process":
+        return
+    if request.parallel_mode is not None or request.parallel_spec:
+        return
+    from core.training.parallel_launch import ROW_SHARDED_EMBEDDING_ENV
+
+    request.parallel_mode = plan.get("mode")
+    request.parallel_spec = plan.get("spec") if request.parallel_mode == "custom" else None
+    request.fsdp2_row_sharded_embedding = (plan.get("env") or {}).get(
+        ROW_SHARDED_EMBEDDING_ENV
+    ) == "1"
+
+
+def _stored_local_gguf_variant(model_name: str, gguf_file: Any) -> Optional[str]:
+    """The run's GGUF as a path inside its picked folder, or None when it is no longer there."""
+    if not isinstance(gguf_file, str) or not is_local_path(model_name):
+        return None
+    try:
+        folder = Path(normalize_path(model_name)).expanduser().resolve(strict = True)
+        path = Path(gguf_file)
+        if folder.is_dir() and path.is_file():
+            return path.relative_to(folder).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def _prepare_resume_resource_provenance(
     request: TrainingStartRequest, resume_run: dict
 ) -> tuple[Optional[str], bool, bool, bool, Optional[str], dict[str, Any]]:
-    stored = training_run_config(resume_run)
     from core.training.provenance import (
         ExactResumeResourcesUnavailable,
         RESOURCE_PROVENANCE_KEY,
@@ -1847,7 +1876,10 @@ def _prepare_resume_resource_provenance(
         local_model_resume_expectation,
         resource_provenance_is_complete,
         streamed_dataset_revision,
+        with_gguf_run_attestation,
     )
+
+    stored = with_gguf_run_attestation(training_run_config(resume_run))
 
     try:
         requires_exact_model, requires_exact_dataset = exact_resume_resource_requirements(stored)
@@ -1910,6 +1942,10 @@ def _prepare_resume_resource_provenance(
         )
 
     request.model_name = stored_model
+    _restore_multi_process_layout(request, stored)
+    local_gguf_variant = _stored_local_gguf_variant(stored_model, stored.get("gguf_file"))
+    if local_gguf_variant is not None:
+        request.gguf_variant = local_gguf_variant
     for field, default in _RESUME_DATASET_DEFAULTS.items():
         value = stored.get(field, default)
         setattr(request, field, list(value) if isinstance(value, list) else value)
@@ -1953,6 +1989,13 @@ def _prepare_resume_resource_provenance(
         if requires_exact_model and isinstance(marker, dict)
         else None
     )
+    if model_load_mode == "gguf_packed":
+        # The GGUF the checkpoint trained on, not whichever quant the folder now defaults to.
+        from utils.models.gguf_training import hf_cache_origin
+
+        overrides["gguf_file"] = stored["gguf_file"]
+        origin = hf_cache_origin(stored["gguf_file"])
+        request.gguf_variant = origin["filename"] if origin else None
     return (
         _normalized_optional_string(stored.get("actual_model_repo_id")),
         requires_exact_model,
