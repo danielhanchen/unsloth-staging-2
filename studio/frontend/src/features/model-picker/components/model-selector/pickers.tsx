@@ -9169,7 +9169,7 @@ function FineTunedRows({
                           exportType: "gguf",
                           ggufVariant: quant,
                         });
-                        await repinExportedGgufAfterDelete(adapter.id);
+                        await repinExportedGgufAfterDelete(adapter.id, quant);
                         onModelsChange?.({
                           id: adapter.id,
                           ggufVariant: quant,
