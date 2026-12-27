@@ -196,6 +196,10 @@ def _fake_rocminfo(devices: "list[str]") -> str:
 
 
 def _index_url(env: str, stubs: str) -> str:
+    return _index_url_run(env, stubs).stdout
+
+
+def _index_url_run(env: str, stubs: str) -> "subprocess.CompletedProcess[str]":
     script = "\n".join(
         [
             # Pin Linux x86_64: other `uname -m` values return the cpu index outright.
@@ -215,7 +219,7 @@ def _index_url(env: str, stubs: str) -> str:
         capture_output = True,
         text = True,
         env = _clean_env(),
-    ).stdout
+    )
 
 
 _MIXED_HOST = "\n".join(
@@ -770,6 +774,8 @@ def _mixed_host(stack, monkeypatch, **over):
         "_probe_torch_runtime",
         lambda *a, **k: (True, True, o["torch"], "rocm" in o["torch"], ""),
     )
+    monkeypatch.setattr(stack, "_installed_torch_version_label", lambda: o["torch"])
+    monkeypatch.setattr(stack, "_torch_hip_version_on_disk", lambda: "")
     # Pin readers are deliberately not stubbed: env is cleared and pin cases need the real reader.
     return o
 
@@ -1986,7 +1992,7 @@ def test_an_unreadable_version_is_judged_as_the_installer_judges_it(stack, monke
     assert stack._forced_rocm_route_is_viable() is False
 
 
-@pytest.mark.parametrize("gfx", ["gfx1151", "gfx1103", "gfx1200", "gfx1201"])
+@pytest.mark.parametrize("gfx", ["gfx1151", "gfx1032", "gfx1200", "gfx1201"])
 def test_an_unreadable_version_still_serves_the_arches_that_do_install(stack, monkeypatch, gfx):
     _unreadable_version_host(stack, monkeypatch, gfx)
     assert stack._forced_rocm_route_is_viable() is True
@@ -2272,3 +2278,83 @@ def test_the_shell_probe_hides_the_amd_card_until_it_is_asked(request_set, sees_
         ]
     )
     assert _bash(script, env = _clean_env()) == ("yes" if sees_amd else "no")
+
+
+def _igpu_host(archs: "list[str]", *, nvidia: bool = True) -> str:
+    listed = " ".join(archs)
+    return "\n".join(
+        [
+            _MIXED_HOST,
+            '_run_bounded() { "$@"; }',
+            '_cap_cuda_family_for_pre_turing() { echo "$1"; }',
+            f"_has_usable_nvidia_gpu() {{ return {0 if nvidia else 1}; }}",
+            f"_probe_amd_gfx_arch() {{ printf '%s\\n' {listed}; }}",
+            _shell_function("_amd_arch_index_family_for_gfx"),
+            f"_kfd_gfx_targets() {{ printf '%s\\n' {listed}; }}",
+            "_infer_linux_amd_gfx_arch() { :; }",
+            "_amd_sole_index_arch() { :; }",
+            "_amd_agreed_index_family() { :; }",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "archs, env, torch, nvidia, refused",
+    [
+        (["gfx1036"], {}, "2.13.0+cu130", True, True),
+        (["gfx1103"], {}, "", True, True),
+        (["gfx1036", "gfx1201"], {"CUDA_VISIBLE_DEVICES": "0"}, "2.13.0+cu130", True, True),
+        (["gfx1036", "gfx1201"], {}, "2.13.0+cu130", True, False),
+        (["gfx1036", "gfx1201"], {"CUDA_VISIBLE_DEVICES": "1"}, "2.13.0+cu130", True, False),
+        (["gfx1036"], {"HIP_VISIBLE_DEVICES": "0"}, "2.13.0+cu130", True, False),
+        (["gfx1036"], {"ROCR_VISIBLE_DEVICES": "0"}, "2.13.0+cu130", True, False),
+        (["gfx1036"], {"UNSLOTH_ROCM_GFX_ARCH": "gfx1036"}, "2.13.0+cu130", True, False),
+        (["gfx1036"], {}, "2.11.0+rocm7.1", True, False),
+        (["gfx1036"], {}, "2.13.0+cpu", False, False),
+    ],
+    ids = [
+        "lone-igpu",
+        "fresh-install",
+        "cuda-mask-on-igpu",
+        "igpu-beside-dgpu",
+        "cuda-mask-on-dgpu",
+        "hip-mask",
+        "rocr-mask",
+        "declared-arch",
+        "already-rocm",
+        "apu-only",
+    ],
+)
+def test_a_forced_swap_is_refused_only_for_an_unnamed_igpu(
+    stack, monkeypatch, capsys, archs, env, torch, nvidia, refused
+):
+    exports = " ".join(f"{k}={v}" for k, v in {"UNSLOTH_FORCE_ROCM_TORCH": "1", **env}.items())
+    stubs = _igpu_host(archs, nvidia = nvidia)
+    setup = f"export {exports}; _PREV_TORCH_VER='{torch}';"
+    shell = _index_url_run(setup, stubs)
+    assert shell.returncode == 0, shell.stderr
+    assert "command not found" not in shell.stderr
+    assert shell.stdout.strip().endswith("/cu130" if refused else "/rocm7.0"), shell.stdout
+    assert shell.stderr.count(f"integrated GPU {archs[0]}") == int(refused), shell.stderr
+    assert _nvidia_wins(setup, stubs) is refused
+
+    monkeypatch.setattr(stack, "_FORCE_IGPU_NOTED", False, raising = False)
+    declared = env.get("UNSLOTH_ROCM_GFX_ARCH")
+    masks = {k: v for k, v in env.items() if k != "UNSLOTH_ROCM_GFX_ARCH"}
+    _mixed_host(
+        stack, monkeypatch, archs = archs, masks = masks, declared = declared, torch = torch, nvidia = nvidia
+    )
+    assert stack._forced_rocm_route_is_viable() is not refused
+    assert (f"integrated GPU {archs[0]}" in capsys.readouterr().out) is refused
+
+
+def test_update_does_not_start_the_unnamed_igpu_swap(stack, monkeypatch):
+    _mixed_host(stack, monkeypatch, archs = ["gfx1036"])
+    assert not _reaches_the_version_probe(stack, monkeypatch)
+    assert not stack._amd_torch_needs_dependency_pass()
+
+
+def test_an_update_repairs_a_rocm_torch_that_cannot_import(stack, monkeypatch):
+    _mixed_host(stack, monkeypatch, archs = ["gfx1036"], torch = "2.11.0+rocm7.1")
+    monkeypatch.setattr(stack, "_probe_torch_runtime", lambda: (True, False, None, "", ""))
+    assert stack._forced_rocm_route_is_viable() is True
