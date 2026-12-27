@@ -242,6 +242,7 @@ from ._utils import (
     switch_training_mode,
     _is_seq2seq_lm_config,
     _set_generate_param,
+    _copy_generation_config,
 )
 from ._utils import *
 from ._utils import _ignore_block_swap_params_for_ddp
@@ -2995,7 +2996,6 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
         model_eos_token_id = model_eos_token_id[0]
 
     # Encoder-decoders keep their own pad (T5: pad 0, EOS 1), used to infer the encoder mask.
-    default_pad_token_id = model_eos_token_id
     config_pad_token_id = getattr(self.config, "pad_token_id", None)
     is_dia = getattr(self.config, "model_type", None) == "dia"
     if is_dia:
@@ -3005,10 +3005,15 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
         )
         if decoder_pad_token_id is not None:
             config_pad_token_id = decoder_pad_token_id
-    if (is_dia or _is_text_seq2seq_config(self.config)) and config_pad_token_id is not None:
-        default_pad_token_id = config_pad_token_id
+    use_model_pad = config_pad_token_id is not None and (
+        is_dia or _is_text_seq2seq_config(self.config)
+    )
+    _copy_generation_config(kwargs)
     _set_generate_param(
-        kwargs, "pad_token_id", kwargs.get("pad_token_id", default_pad_token_id), overwrite = False
+        kwargs,
+        "pad_token_id",
+        kwargs.get("pad_token_id", config_pad_token_id if use_model_pad else model_eos_token_id),
+        keep_config_value = not use_model_pad,
     )
 
     try:
@@ -3055,7 +3060,7 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
                 return unsloth_base_fast_generate(self, *args, **kwargs)
         # Pin the literal "dynamic": None is merged back to the model default.
         if _caller_cache is None and not rejects_cache_fields:
-            _set_generate_param(kwargs, "cache_implementation", "dynamic", force = True)
+            _set_generate_param(kwargs, "cache_implementation", "dynamic", override_caller = True)
         prompt_pass = _prompt_compile.PromptPass(self, input_ids, kwargs)
         try:
             with (
@@ -3166,7 +3171,7 @@ def unsloth_base_fast_generate(self, *args, **kwargs):
         kwargs,
         "cache_implementation",
         dynamic_implementation if force_dynamic_cache else cache_implementation,
-        force = force_dynamic_cache,
+        override_caller = force_dynamic_cache,
     )
     if cache_implementation is not None:
         _set_generate_param(kwargs, "compile_config", compile_config)
