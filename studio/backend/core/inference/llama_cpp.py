@@ -74800,6 +74800,7 @@ class LlamaCppBackend:
                         _read = _started_read,
                         _analyses = python_analyses,
                     ):
+                        tool_controller.before_tool(_decision)
                         kwargs = dict(
                             cancel_event = cancel_event,
                             timeout = _effective_timeout,
@@ -75240,6 +75241,10 @@ class LlamaCppBackend:
                     _tool_message = completion.tool_message()
                     _rebuilt_turn = False
                     _result_ceiling = _rescue_ceiling[0]
+                    if _result_ceiling is not None or _room_beside_call[0] is not None:
+                        # The count below needs the chat model, which a picture may have sent away.
+                        while not tool_controller.end_batch():
+                            yield {"type": "heartbeat"}
                     # The rescue priced this result against room only compaction frees: free what it took.
                     if _result_ceiling is not None:
 
@@ -75322,6 +75327,8 @@ class LlamaCppBackend:
                     if _forced_tool_call_pending:
                         _forced_tool_call_pending = False
 
+                while not tool_controller.end_batch():
+                    yield {"type": "heartbeat"}
                 # Loop-ending turn offers no tools, so this notice must not ask for a retry; it rides the result.
                 _over_cap_final = bool(_over_cap) and (
                     tool_controller.force_final_answer
