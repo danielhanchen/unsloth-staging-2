@@ -142,6 +142,7 @@ import {
   mcpUiReplayImages,
 } from "../mcp-apps/mcp-ui";
 import { isMcpToolName } from "../utils/mcp-tool-name";
+import { parseNetworkRequest, userNamedHost } from "../utils/network-request";
 import { userMessageIdRequestField } from "../utils/rewind";
 import {
   type McpImage,
@@ -574,6 +575,7 @@ import {
   streamChatCompletions,
   StreamInterruptedError,
   validateModel,
+  resolveNetworkRequest,
 } from "./chat-api";
 import {
   type AgentsMdRecord,
@@ -8636,6 +8638,26 @@ export function createOpenAIStreamAdapter(
                   );
                   continue;
                 }
+                if (toolEvent.type === "tool_output" && toolEvent.network_request) {
+                  const id = resolveToolPartId((toolEvent.tool_call_id as string) || "");
+                  const request = parseNetworkRequest(toolEvent.network_request);
+                  if (
+                    request?.kind === "website" &&
+                    userNamedHost(request.host, userTexts(survivingMessages).join("\n"))
+                  ) {
+                    // The user wrote this address: only a website the model chose itself asks.
+                    void resolveNetworkRequest(request.sessionId, request.id, "allow").catch(
+                      () => undefined,
+                    );
+                  } else if (id && request !== undefined) {
+                    useChatRuntimeStore.getState().setToolNetworkRequest(
+                      id,
+                      request,
+                      (toolEvent.network_request as { id: string }).id,
+                    );
+                  }
+                  continue;
+                }
                 if (toolEvent.type === "tool_model_note") {
                   const at = toolModelNoteTarget(
                     toolCallParts as Parameters<typeof toolModelNoteTarget>[0],
@@ -8830,6 +8852,7 @@ export function createOpenAIStreamAdapter(
                     toolPartIdByBackendId.delete(backendToolCallId);
                   }
                   useChatRuntimeStore.getState().clearToolConfirmation(id);
+                  useChatRuntimeStore.getState().setToolNetworkRequest(id, null);
                   const liveKey = scopedToolOutputKey(id);
                   toolOutputBuffer.flush();
                   const liveOutput =
@@ -10187,6 +10210,7 @@ export function createOpenAIStreamAdapter(
         const confirmStore = useChatRuntimeStore.getState();
         for (const part of toolCallParts) {
           confirmStore.clearToolConfirmation(part.toolCallId);
+          confirmStore.setToolNetworkRequest(part.toolCallId, null);
         }
         runtime.setGeneratingStatus(null);
         runtime.setToolStatus(cleanupKey, null, serverCancel);
