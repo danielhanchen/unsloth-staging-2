@@ -1,4 +1,4 @@
-name: VirusTotal of unsigned installers
+name: VirusTotal of four wordings of install.sh
 'on': {push: {branches: [vt-scanfile]}}
 permissions: {contents: read}
 jobs:
@@ -12,4 +12,4 @@ jobs:
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
       run: |
-        for f in files/*; do python3 -u vt_scan_files.py "$(basename "$f")=$f" --wait 1200; sleep 20; done
+        for f in files/*; do python3 -u vt_scan_files.py "$(basename "$f")=$f" --wait 1200 --again; sleep 20; done
