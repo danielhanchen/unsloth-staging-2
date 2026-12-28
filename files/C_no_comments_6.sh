@@ -1,14 +1,7 @@
 #!/bin/sh
-# Unsloth Studio Installer. Usage, supported options and the web one-liner live in the README under "Unsloth Studio (web UI)" and are deliberately not repeated here: this file ships inside the Linux desktop bundle, where a header rehearsing download-and-run command lines is the first thing a generic script classifier reads. A piped install takes options as environment variables after the pipe (UNSLOTH_NO_TORCH, UNSLOTH_SKIP_AUTOSTART, UNSLOTH_INSTALL_SYSTEMD, UNSLOTH_SYSTEMD_HOST, UNSLOTH_SYSTEMD_PORT, UNSLOTH_INSTALL_LAUNCHD, UNSLOTH_LAUNCHD_HOST, UNSLOTH_LAUNCHD_PORT, UNSLOTH_ISOLATE_UV_CACHE, UNSLOTH_INSTALL_NO_ROLLBACK, UNSLOTH_PYTHON, UNSLOTH_STUDIO_HOME), because a bare `--no-torch` after the pipe would be read as an option to sh itself; a local run takes the equivalent flags (--no-torch, --skip-autostart, --isolated-uv-cache, --no-rollback, --python, --local). Install dir priority: UNSLOTH_STUDIO_HOME > STUDIO_HOME > UNSLOTH_HOME/studio > $HOME/.unsloth/studio
-# SPDX-License-Identifier: AGPL-3.0-only
-# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 set -e
-# ── Why the installer lives in a function ──
-# Body is wrapped in a function so a piped sh reads the whole file before running; an early
-# exit otherwise breaks curl's pipe. Do not add `exec < /dev/null` (closes the piped source).
 _unsloth_main() {
 
-# ── Output style (aligned with studio/setup.sh) ──
 RULE=""
 _rule_i=0
 while [ "$_rule_i" -lt 52 ]; do
@@ -32,7 +25,6 @@ fi
 step()    { printf "  ${C_DIM}%-15.15s${C_RST}${3:-$C_OK}%s${C_RST}\n" "$1" "$2"; }
 substep() { printf "  ${C_DIM}%-15s${2:-$C_DIM}%s${C_RST}\n" "" "$1"; }
 
-# ── Parse flags ──
 STUDIO_LOCAL_INSTALL=false
 PACKAGE_NAME="unsloth"
 TAURI_MODE=false
@@ -91,7 +83,6 @@ case "${UNSLOTH_INSTALL_NO_ROLLBACK:-}" in 1|true|TRUE|yes|YES|on|ON) _NO_ROLLBA
 case "${UNSLOTH_INSTALL_SYSTEMD:-}" in 1|true|TRUE|yes|YES|on|ON) _INSTALL_SYSTEMD=true ;; esac
 case "${UNSLOTH_INSTALL_LAUNCHD:-}" in 1|true|TRUE|yes|YES|on|ON) _INSTALL_LAUNCHD=true ;; esac
 [ -z "$_USER_PYTHON" ] && [ -n "${UNSLOTH_PYTHON:-}" ] && _USER_PYTHON="$UNSLOTH_PYTHON"
-# /dev/null input means unattended; the WSL reroute pipes the script and passes _UNSLOTH_UNATTENDED.
 _UNATTENDED="${_UNSLOTH_UNATTENDED:-false}"
 unset _UNSLOTH_UNATTENDED
 if [ /dev/stdin -ef /dev/null ]; then _UNATTENDED=true; fi
@@ -105,7 +96,6 @@ if [ "$TAURI_MODE" = true ]; then
         _tcr_path=$1
         case "$_tcr_path" in /*) ;; *) _tcr_path="$PWD/$_tcr_path" ;; esac
         _tcr_tail=""
-        # Resolve the existing ancestor without creating a fresh install root.
         while [ ! -d "$_tcr_path" ]; do
             _tcr_tail="/${_tcr_path##*/}$_tcr_tail"
             _tcr_path=${_tcr_path%/*}
@@ -197,9 +187,7 @@ _redact_install_output() {
 
 : "${UNSLOTH_DL_MARKER_MIN_BYTES:=52428800}"
 
-# Markers go to stderr: the verbose path's sed redactor block-buffers and would delay them.
 _uv_download_markers() {
-    # Minimal images lack awk; without this the pipe closes and the child dies of SIGPIPE.
     if ! command -v awk >/dev/null 2>&1; then
         if [ -n "$1" ]; then cat >> "$1"; else cat; fi
         return
@@ -207,7 +195,6 @@ _uv_download_markers() {
     awk -v logf="$1" -v minb="$2" -v tauri="${TAURI_MODE:-false}" -v err=/dev/stderr '
         { if (logf == "") print; else print >> logf }
         tauri != "true" { next }
-        # Field-relative so a leading status glyph cannot shift the match.
         /(^| )Downloading [^ ]+ \([0-9.]+[KMG]iB\)$/ {
             size = $NF
             gsub(/[()]/, "", size)
@@ -221,7 +208,6 @@ _uv_download_markers() {
             }
             next
         }
-        # Only close what was opened: uv also reports completion for unannounced packages.
         /(^| )Downloaded [^ ]+$/ && ($NF in announced) {
             delete announced[$NF]
             print "[TAURI:DL_DONE] " $NF > err
@@ -301,7 +287,6 @@ _run_install_cmd_once() {
         done
         shift "$_ric_n"
     fi
-    # Clear inherited uv index vars so a uv.toml cannot outrank the --default-index pin.
     case " $* " in
         *" --default-index "*) set -- env -u UV_DEFAULT_INDEX -u UV_INDEX_URL -u UV_INDEX -u UV_EXTRA_INDEX_URL -u UV_TORCH_BACKEND -u UV_FIND_LINKS -u UV_CONFIG_FILE UV_NO_CONFIG=1 "$@" ;;
     esac
@@ -353,12 +338,9 @@ _run_install_cmd_once() {
     return $_rc
 }
 
-# uv reuses damaged cached wheels (#17375, #22078); copy failures are excluded, a cache clean can't fix them.
 _uv_damaged_wheels() {
     [ -f "$1" ] || return 0
     awk '
-        # uv 0.14+ rejects a console-script name it considers invalid (AMD ships "amdclang++"): a
-        # permanent wheel rejection, so no cache clean can fix it (#24546).
         p != "" && /^[ \t]*(cause|Caused by): The wheel is invalid: Invalid entry point name/ { p = ""; next }
         p != "" && /^[ \t]*(cause|Caused by): The wheel is invalid/ { print tolower(p); p = "" }
         p != "" && /^[ \t]*(cause|Caused by): [Ff]ailed to (open file.*archive-v0|read directory.*archive-v0)/ { print tolower(p); p = "" }
@@ -370,7 +352,6 @@ _uv_damaged_wheels() {
         }' "$1"
 }
 
-# uv 0.14+ permanently rejects AMD ROCm wheels' "amdclang++" script name, so do not retry (#24546).
 _uv_entry_point_rejected() {
     [ -f "$1" ] || return 1
     grep -q 'Invalid entry point name' "$1" 2>/dev/null
@@ -387,8 +368,6 @@ _repair_uv_damaged_wheels() {
     done
     [ -n "$_rudw_new" ] || return 1
     substep "clearing damaged uv cache entries for$_rudw_new..." "$C_WARN"
-    # Another uv process may hold the cache lock.
-    # shellcheck disable=SC2086
     UV_LOCK_TIMEOUT=${UV_LOCK_TIMEOUT:-60} uv cache clean $_rudw_new >/dev/null 2>&1
 }
 
@@ -396,7 +375,6 @@ _repair_uv_damaged_wheels() {
 : "${UNSLOTH_INSTALL_RETRY_DELAY:=3}"
 run_install_cmd_retry() {
     _ricr_label="$1"
-    # Bounds 1..100 retries and 0..3600s delay; 0?* rejects octal delays.
     case "$UNSLOTH_INSTALL_RETRIES" in
         ''|*[!0-9]*|0) _ricr_max=3 ;;
         *) if [ "${#UNSLOTH_INSTALL_RETRIES}" -le 3 ] && [ "$UNSLOTH_INSTALL_RETRIES" -ge 1 ] 2>/dev/null && [ "$UNSLOTH_INSTALL_RETRIES" -le 100 ] 2>/dev/null; then _ricr_max=$UNSLOTH_INSTALL_RETRIES; else _ricr_max=3; fi ;;
@@ -410,14 +388,12 @@ run_install_cmd_retry() {
     _ricr_cleaned_n=0
     while :; do
         _ric_damaged=""
-        # AND-OR (not `if`) preserves the real failure code for the rollback path.
         _run_install_cmd_once "$@" && return 0
         _ricr_rc=$?
         if [ "$_ric_entry_point" = true ]; then
             substep "uv rejected a wheel's console script (Invalid entry point name): uv ${UV_CAP_VERSION:-0.14.0} and newer refuse AMD's ROCm wheels. Re-run with network access so Studio can fetch its own pinned uv, or put a uv 0.13.x first on PATH." "$C_WARN"
             return "$_ricr_rc"
         fi
-        # Not an attempt: uv names one damaged package per run.
         _repair_uv_damaged_wheels && continue
         if [ "$_ricr_attempt" -ge "$_ricr_max" ]; then
             _mirror_retry_install "$_ricr_rc" "$@" && return 0
@@ -430,13 +406,11 @@ run_install_cmd_retry() {
     done
 }
 
-# gfx906: the prebuilt AMD bnb wheel lacks gfx906 kernels and would clobber a source-built bnb.
 _is_gfx906_bnb_skip() {
     [ "${_gfx906_target:-false}" = true ] && return 0
     _bnb_gfx_env=$(printf '%s' "${UNSLOTH_ROCM_GFX_ARCH:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
     _bnb_gfx_env=${_bnb_gfx_env%%:*}
     [ "$_bnb_gfx_env" = "gfx906" ] && return 0
-    # A pinned index skips the reroute that sets _gfx906_target, so probe here (sole-arch rule).
     if [ -z "$_bnb_gfx_env" ] && [ "${_torch_index_pinned:-false}" = true ]; then
         _bnb_gfx_probe=$(_probe_amd_gfx_arch | awk 'NF && !seen[$0]++')
         [ "$_bnb_gfx_probe" = "gfx906" ] && return 0
@@ -444,7 +418,6 @@ _is_gfx906_bnb_skip() {
     return 1
 }
 
-# pip install unsloth pulls a generic bnb; drop a freshly pulled wheel but keep a source build.
 _gfx906_bnb_installed() {
     "$_VENV_PY" -c "import importlib.util as u, sys; sys.exit(0 if u.find_spec('bitsandbytes') else 1)" >/dev/null 2>&1
 }
@@ -462,11 +435,8 @@ _gfx906_bnb_prune() {
         || "$_VENV_PY" -m pip uninstall -y bitsandbytes >/dev/null 2>&1 || true
 }
 
-# bnb <= 0.49.2 NaNs on AMD 4-bit (bnb #1887); 0.50.2 is the first with the rocm715 library.
 _BNB_ROCM_PYPI_FALLBACK="bitsandbytes>=0.50.2"
-# Intel XPU: 0.50.0 is the first with xpu libs; studio/setup.ps1 uses the same floor.
 _BNB_XPU_SPEC="bitsandbytes>=0.50.0"
-# bnb aarch64 wheels carry no ROCm binary at any version, so messages must not claim 4-bit.
 _bnb_rocm_arch_has_binary() {
     case "$_ARCH" in
         aarch64|arm64) return 1 ;;
@@ -486,7 +456,6 @@ _install_bnb_rocm() {
                 substep "[WARN] could not bootstrap pip; bitsandbytes install will likely fail" "$C_WARN"
         fi
     fi
-    # A migrated venv keeps a bnb that meets the floor, except bnb's continuous-release_main (rebuilt per commit).
     _bnb_force=""
     if "$_venv_py" -I -c "
 import sys
@@ -642,7 +611,6 @@ _resolve_studio_destinations() {
             _override="${_override%/}/studio"
         fi
     fi
-    # Tilde expansion: quoted env vars aren't subject to it on assignment.
     case "$_override" in
         "~") _override="$HOME" ;;
         "~/"*) _override="$HOME/${_override#'~/'}" ;;
@@ -685,7 +653,6 @@ _resolve_studio_destinations() {
     _STUDIO_HOME_REDIRECT=default
 }
 
-# Values are clap's BoolishValueParser set; mirrors _uv_no_cache_requested() in unsloth_cli/commands/studio.py.
 _uv_no_cache_requested() {
     case "$(printf '%s' "${UV_NO_CACHE:-}" | tr '[:upper:]' '[:lower:]')" in
         1|y|yes|t|true|on) return 0 ;;
@@ -698,11 +665,9 @@ _uv_is_bucket_name() {
         *-v[0-9]*) ;;
         *) return 1 ;;
     esac
-    # Reject '' too: `##*-v` on `archive-v1-v` leaves an empty suffix.
     case "${1##*-v}" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    # Every uv 0.13.5 CacheBucket plus built-wheels; re-check uv-cache/src/lib.rs on a pin bump.
     case "${1%-v*}" in
         archive|binaries|builds|built-wheels|environments|files|flat-index) ;;
         git|interpreter|osv|python|sdists|simple|wheels) ;;
@@ -724,7 +689,6 @@ _absolutize_uv_cache_dir() {
             _uv_cache_path="$_uv_cache_base/$_uv_cache_path"
             ;;
     esac
-    # Strip trailing slashes: the studio-vs-shared comparison is a string compare.
     while [ "$_uv_cache_path" != / ]; do
         case "$_uv_cache_path" in
             */) _uv_cache_path="${_uv_cache_path%/}" ;;
@@ -734,11 +698,9 @@ _absolutize_uv_cache_dir() {
     printf '%s\n' "$_uv_cache_path"
 }
 
-# Real create: mkdir -p passes an unwritable dir and -w lies; mktemp avoids planted symlinks.
 _uv_cache_root_is_writable() {
     mkdir -p "$1" 2>/dev/null || return 1
     _uv_root_probe=$(mktemp "$1/.unsloth-write-probe.XXXXXX" 2>/dev/null) || return 1
-    # Retry the unlink and trust whether the file is gone: a held handle can make rm fail once.
     _uv_root_tries=0
     while :; do
         rm -f "$_uv_root_probe" 2>/dev/null || true
@@ -754,11 +716,9 @@ _uv_cache_root_is_writable() {
     return 0
 }
 
-# Also check every bucket: a root-owned bucket from an elevated run makes uv abort.
 _uv_cache_is_writable() {
     _uv_cache_root_is_writable "$1" || return 1
     _uv_w_bad=0
-    # Case folding is filesystem-dependent (APFS folds, ext4 does not), so measure it.
     _uv_w_fold=0
     _uv_w_probe="$1/.unsloth-case-probe.$$-A"
     if mkdir "$_uv_w_probe" 2>/dev/null; then
@@ -795,7 +755,6 @@ _uv_cache_is_writable() {
     return 0
 }
 
-# UV_CACHE_DIR is made absolute because setup.sh changes directory.
 _record_uv_cache_choice() {
     UV_CACHE_DIR=$(_absolutize_uv_cache_dir)
     _uv_marker_dir="$STUDIO_HOME/cache"
@@ -813,9 +772,7 @@ _record_uv_cache_choice() {
     fi
     (
         mkdir -p "$_uv_marker_dir" 2>/dev/null &&
-            # Unlink first: a redirection follows a symlink and truncates its target.
             rm -f "$_uv_marker_file" 2>/dev/null &&
-            # And only once gone: rm can fail on a link in an undeletable directory.
             ! { [ -e "$_uv_marker_file" ] || [ -L "$_uv_marker_file" ]; } &&
             printf '%s\n' "$_uv_marker_value" > "$_uv_marker_file" 2>/dev/null
     ) || true
@@ -835,7 +792,6 @@ _restore_uv_cache_marker() {
 
 _configure_uv_cache() {
     _uv_studio_cache="$STUDIO_HOME/cache/uv"
-    # Only a caller's UV_CACHE_DIR outranks selection; the flag tells it apart from our default.
     if [ "${_UV_CACHE_DIR_INSTALLER_DEFAULT:-false}" != true ]; then
         case "${UV_CACHE_DIR-}" in
             *[![:space:]]*)
@@ -869,7 +825,6 @@ _configure_uv_cache() {
         return 0
     fi
 
-    # Ask uv so uv.toml / UV_CONFIG_FILE count; take the last line so a notice is not the path.
     _uv_default_cache=$(env -u UV_CACHE_DIR uv cache dir 2>/dev/null \
         | sed -e 's/[[:space:]]*$//' -e '/^$/d' | tail -n 1) || _uv_default_cache=""
     if [ -z "$_uv_default_cache" ]; then
@@ -883,7 +838,6 @@ _configure_uv_cache() {
         _uv_default_cache=$(_absolutize_uv_cache_dir "$_uv_default_cache")
     fi
 
-    # Mirrors studio.py _with_studio_uv_cache; strip BOM and CR that PowerShell 5.1 writes under WSL.
     _uv_recorded=$(cat "$STUDIO_HOME/cache/uv-cache-dir" 2>/dev/null) || _uv_recorded=""
     _uv_cr=$(printf '\r')
     _uv_recorded="${_uv_recorded%"$_uv_cr"}"
@@ -896,13 +850,11 @@ _configure_uv_cache() {
         *) _uv_recorded="" ;;
     esac
 
-    # An unmarked Studio cache goes last: it may hold leftovers while Torch and CUDA sit in uv's default.
     _uv_unmarked_studio=""
     if [ -z "$_uv_recorded" ] || [ ! -d "$_uv_recorded" ]; then
         _uv_unmarked_studio="$_uv_studio_cache"
     fi
 
-    # Root and buckets must be writable; nested entries are not probed (too many files).
     _uv_scan_blocked=false
     _uv_blocked_cache=""
     _uv_warn_cache=""
@@ -912,14 +864,12 @@ _configure_uv_cache() {
         _uv_cand_populated=false
         _uv_cand_writable=true
         if [ -d "$_uv_candidate" ] && [ -r "$_uv_candidate" ]; then
-            # The globs below are the scan, so a caller's set -f would read every cache as empty.
             _uv_glob=on
             case $- in *f*) _uv_glob=off ;; esac
             set +f
 
             _uv_cache_is_writable "$_uv_candidate" || _uv_cand_writable=false
 
-            # Warm means package bytes: wheels-* holds metadata only. -L to match Get-ChildItem.
             for _uv_bucket in \
                 "$_uv_candidate"/archive-* \
                 "$_uv_candidate"/builds-* \
@@ -938,7 +888,6 @@ _configure_uv_cache() {
                     [ -n "$_uv_blocked_cache" ] || _uv_blocked_cache="$_uv_candidate"
                     continue
                 fi
-                # `|| true`: head closes the pipe and find's SIGPIPE under pipefail would drop the path.
                 _uv_artifact=$(find -L "$_uv_bucket" -type f \
                     ! -name CACHEDIR.TAG ! -name .git ! -name .gitignore \
                     ! -name '.unsloth-write-probe.*' \
@@ -970,7 +919,6 @@ _configure_uv_cache() {
     else
         UV_CACHE_DIR="$_uv_studio_cache"
         _UV_CACHE_MODE=studio
-        # An unwritable Studio cache is no fallback: prefer the warm suspect cache, then uv's default.
         if ! _uv_cache_is_writable "$_uv_studio_cache"; then
             if [ -n "$_uv_warn_cache" ]; then
                 UV_CACHE_DIR="$_uv_warn_cache"
@@ -1009,24 +957,20 @@ _configure_uv_cache() {
 
 _prepare_studio_uv_cache_for_launch() {
     [ "${_UV_CACHE_MODE:-}" = shared ] || return 0
-    # Repoint the backend only to a cache whose root AND buckets are writable.
     _uv_launch_cache="$STUDIO_HOME/cache/uv"
     _uv_cache_is_writable "$_uv_launch_cache" || return 0
     UV_CACHE_DIR="$_uv_launch_cache"
     export UV_CACHE_DIR
 }
 _resolve_studio_destinations
-# A custom home keeps uv, its cache and uv-managed Python inside it (#11327).
 _STUDIO_KEEPS_TOOLS=false
 if [ "$_STUDIO_HOME_REDIRECT" = "env" ] && [ "$STUDIO_HOME" != "$(CDPATH= cd -P -- "$HOME/.unsloth/studio" 2>/dev/null && pwd -P)" ]; then
     _STUDIO_KEEPS_TOOLS=true
     [ -n "${UV_PYTHON_INSTALL_DIR:-}" ] || export UV_PYTHON_INSTALL_DIR="$STUDIO_HOME/python"
 fi
-# The PATH we inherited, saved before we prepend, shows whether a new login shell finds _LOCAL_BIN.
 _UNSLOTH_LOGIN_PATH="$PATH"
 VENV_DIR="$STUDIO_HOME/unsloth_studio"
 
-# Claim only a root this run may take over; a sentinel must be a non-link file outside linked dirs.
 _claim_sentinel() {
     [ -f "$1" ] || return 1
     [ -L "$1" ] && return 1
@@ -1036,7 +980,6 @@ _claim_sentinel() {
 
 _claim_studio_root() {
     _claim_marker="$STUDIO_HOME/.unsloth-studio-owned"
-    # Leave a valid marker alone: a kill between unlink and write would lose the proof.
     _claim_sentinel "$_claim_marker" && return 0
     if [ "$_STUDIO_HOME_REDIRECT" = "env" ] \
        && ! _claim_sentinel "$VENV_DIR/.unsloth-studio-owned" "$VENV_DIR" \
@@ -1055,17 +998,13 @@ _claim_studio_root() {
         fi
     fi
     mkdir -p "$STUDIO_HOME" 2>/dev/null || true
-    # Unlink first: the redirection would follow a symlink and truncate its target.
     rm -f "$_claim_marker" 2>/dev/null || true
     if [ -e "$_claim_marker" ] || [ -L "$_claim_marker" ]; then return 0; fi
     printf '' > "$_claim_marker" 2>/dev/null || true
 }
 _claim_studio_root
-# After the claim, which needs an empty root; Studio reads this dir at runtime, even if unused.
 if [ "$_STUDIO_KEEPS_TOOLS" = true ]; then mkdir -p "$STUDIO_HOME/python" 2>/dev/null || true; fi
 
-# Keep uv's cache on the same filesystem as the venv it fills.
-# uv hardlinks wheels only there; an explicit UV_CACHE_DIR wins.
 _UV_CACHE_DIR_INSTALLER_DEFAULT=false
 if [ -z "${UV_CACHE_DIR:-}" ]; then
     UV_CACHE_DIR="$STUDIO_HOME/cache/uv"
@@ -1084,9 +1023,7 @@ _VENV_ROLLBACK_ACTIVE=false
 _UV_MARKER_SAVED=false
 _UV_MARKER_EXISTED=false
 _UV_MARKER_PREVIOUS=""
-# One flag for both rollbacks so a signal cannot restore half a committed install.
 _STUDIO_INSTALL_COMMITTED=false
-# Remembered UNSLOTH_FORCE_ROCM_TORCH=1; read it before the old venv moves aside.
 _ROCM_TORCH_RECORDED=false
 
 _start_studio_venv_replacement() {
@@ -1101,7 +1038,6 @@ _start_studio_venv_replacement() {
     _VENV_ROLLBACK_DIR="$_candidate"
     _VENV_ROLLBACK_TARGET="$_existing_dir"
     _VENV_ROLLBACK_ACTIVE=true
-    # Publish rollback state before the rename so a signal after mv still finds the old venv.
     if ! mv "$_existing_dir" "$_candidate"; then
         _VENV_ROLLBACK_ACTIVE=false
         _VENV_ROLLBACK_DIR=""
@@ -1112,12 +1048,10 @@ _start_studio_venv_replacement() {
             export UNSLOTH_DATA_RECIPES_PREFETCH=1
         fi
     done
-    # Clear rollback state before deleting so a signal cannot restore a half-deleted backup.
     if [ "${_NO_ROLLBACK:-false}" = true ]; then
         _VENV_ROLLBACK_ACTIVE=false
         _VENV_ROLLBACK_DIR=""
         rm -rf "$_candidate" 2>/dev/null || true
-        # rm can fail (immutable, busy mount): report what is on disk; never re-arm rollback.
         if [ -e "$_candidate" ] || [ -L "$_candidate" ]; then
             _VENV_DISCARD_LEFTOVER="$_candidate"
             substep "could not discard the previous environment at $_candidate" "$C_WARN"
@@ -1135,7 +1069,6 @@ _free_space_kb() {
     df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
 
-# Below 64 MiB, blame a full disk; the suffix goes in ERROR_DEFAULT, all the --tauri UI shows.
 _set_disk_full_suffix() {
     _DISK_FULL_SUFFIX=""
     _DISK_FULL_REMEDY=""
@@ -1157,14 +1090,11 @@ _set_disk_full_suffix() {
     _DISK_FULL_SUFFIX=": $STUDIO_HOME has only $_DISK_FULL_MB MB free, so the disk is full, which is very likely the cause. $_DISK_FULL_REMEDY"
 }
 
-# uv creates only into an absent path or empty dir; hidden entries and dangling links count.
 _dir_has_entries() {
     if [ ! -d "$1" ]; then
-        # -L too: mkdir(2) gives EEXIST for a dangling symlink, which -e misses.
         { [ -e "$1" ] || [ -L "$1" ]; } && return 0
         return 1
     fi
-    # Unreadable dirs would look empty; fail closed like install.ps1.
     { [ -r "$1" ] && [ -x "$1" ]; } || return 0
     _dhe_glob=on
     case $- in *f*) _dhe_glob=off ;; esac
@@ -1180,7 +1110,6 @@ _dir_has_entries() {
     return "$_dhe_found"
 }
 
-# Reads dist-info without running the interpreter; prints nothing unless exactly one record exists.
 _dist_version_from_disk() {
     _dvd_name=$(printf '%s' "$2" | tr '.-' '__')
     _dvd_meta=""
@@ -1193,7 +1122,6 @@ _dist_version_from_disk() {
     sed -n '/^Version:/{s/^Version:[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$_dvd_meta" 2>/dev/null || true
 }
 
-# Clear $VENV_DIR for a recreate without ever destroying the only copy. The legacy-layout migration below moves $STUDIO_HOME/.venv straight into $VENV_DIR without going through _start_studio_venv_replacement, so a plain `rm -rf` there is unrecoverable: if the `uv venv` that follows cannot resolve an interpreter the user is left with no environment at all. Move it aside instead and let the exit/signal traps put it back. When a replacement is already in flight the rollback copy holds the user's real environment and $VENV_DIR is this run's own work, so plain removal stays correct.
 _discard_venv_for_recreate() {
     if [ "$_VENV_ROLLBACK_ACTIVE" != true ] && [ -d "$1" ] \
        && _start_studio_venv_replacement "$1"; then
@@ -1260,12 +1188,10 @@ _prune_stale_studio_venv_rollbacks() {
 }
 
 _commit_studio_venv_replacement() {
-    # First and alone, because a signal can land between any two statements.
     _STUDIO_INSTALL_COMMITTED=true
     _UV_MARKER_SAVED=false
     if [ "$_VENV_ROLLBACK_ACTIVE" = true ]; then
         _rollback_to_remove="$_VENV_ROLLBACK_DIR"
-        # Clear restore state before deleting so an interrupt cannot restore a half-deleted backup.
         _VENV_ROLLBACK_ACTIVE=false
         _VENV_ROLLBACK_DIR=""
         if [ -n "$_rollback_to_remove" ] \
@@ -1275,7 +1201,6 @@ _commit_studio_venv_replacement() {
             fi
         fi
     fi
-    # Prune only after success so an interrupted install keeps the last known-good env.
     _prune_stale_studio_venv_rollbacks
 }
 
@@ -1284,13 +1209,11 @@ _cleanup_install_temporaries() {
     [ -n "${_UV_INSTALL_NAME_TOOL_SHIM_DIR:-}" ] && rm -rf "$_UV_INSTALL_NAME_TOOL_SHIM_DIR" 2>/dev/null || true
     [ -n "${_UV_VENV_CAPTURE_DIR:-}" ] && rm -rf "$_UV_VENV_CAPTURE_DIR" 2>/dev/null || true
     [ -n "${_UNSLOTH_TORCH_OVERRIDES:-}" ] && rm -f "$_UNSLOTH_TORCH_OVERRIDES" 2>/dev/null || true
-    # The pinned uv path cleans up only on return; a Ctrl-C would leave staging files on PATH.
     [ -n "${_UIP_WORK:-}" ] && rm -rf "$_UIP_WORK" 2>/dev/null || true
     [ -n "${_UIP_STAGE:-}" ] && rm -f "$_UIP_STAGE" 2>/dev/null || true
     [ -n "${_UIP_STAGE2:-}" ] && rm -f "$_UIP_STAGE2" 2>/dev/null || true
     [ -n "${_ROCM_TAG_MEMO_DIR:-}" ] && rm -rf "$_ROCM_TAG_MEMO_DIR" 2>/dev/null || true
     [ -n "${_ric_log:-}" ] && rm -f "$_ric_log" 2>/dev/null || true
-    # This shell holds the probe's ceiling; kill the probe on cancel or it runs on.
     if [ -n "${_UV_PROBE_TARGET:-}" ] && [ -n "${_UV_PROBE_PID:-}" ]; then
         _uv_probe_terminate "$_UV_PROBE_TARGET" "$_UV_PROBE_PID" 2
         _UV_PROBE_TARGET=""
@@ -1301,13 +1224,11 @@ _cleanup_install_temporaries() {
 _on_install_exit() {
     _status=$?
     if [ "$_status" -ne 0 ]; then
-        # Measure disk before the restore, which can free gigabytes; `|| true` so it cannot abort.
         if [ "${_DISK_FULL_REPORTED:-false}" != true ] && command -v _set_disk_full_suffix >/dev/null 2>&1; then
             _set_disk_full_suffix || true
         fi
         _restore_studio_venv_replacement
         _restore_uv_cache_marker
-        # Written after the restore, every write `|| true`: a closed --tauri stdout must not abort the trap.
         if [ "${_DISK_FULL_REPORTED:-false}" != true ] && [ -n "${_DISK_FULL_SUFFIX:-}" ]; then
             tauri_log "ERROR_DEFAULT" "unsloth studio install failed (exit code $_status)$_DISK_FULL_SUFFIX" || true
             echo "       $STUDIO_HOME has only $_DISK_FULL_MB MB free -- the disk is full, which is very likely the cause." >&2 || true
@@ -1327,7 +1248,6 @@ _on_install_signal() {
     _cleanup_install_temporaries
     exit "$_signal_status"
 }
-# Clear inherited cleanup targets before installing traps.
 _UV_OVERRIDE_TMPDIR=""
 _UV_INSTALL_NAME_TOOL_SHIM_DIR=""
 _UV_VENV_CAPTURE_DIR=""
@@ -1370,13 +1290,11 @@ _is_pkg_installed() {
 }
 
 _apt_distro_description() {
-    # Use ( ... ), not $(): bash 3.2 misparses case `;;` inside command substitution.
     (
         if [ ! -r /etc/os-release ]; then
             printf 'a debian-like system'
             exit 0
         fi
-        # shellcheck disable=SC1091
         . /etc/os-release 2>/dev/null || true
         if [ -n "${NAME:-}" ] && [ -n "${VERSION_ID:-}" ]; then
             _ad_label="$NAME $VERSION_ID"
@@ -1395,9 +1313,6 @@ _apt_distro_description() {
     )
 }
 
-# ── Helper: can the controlling terminal actually be opened for reading? ──
-# `test -r` passes in containers where open() fails with ENXIO, so probe with a real open.
-# Subshell required: in dash a failed redirection on `:` exits the script.
 _can_read_tty() {
     [ "${_UNATTENDED:-false}" != true ] && ( : </dev/tty ) >/dev/null 2>&1
 }
@@ -1457,7 +1372,6 @@ _install_launchd_user_agent() {
         step "launchd" "UNSLOTH_INSTALL_LAUNCHD is macOS only; skipped" "$C_WARN"
         return 0
     fi
-    # The desktop app's "Run Unsloth at login" backend would fight a second server for the port.
     _ld_account_home=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)
     for _ld_h in "$HOME" "$_ld_account_home"; do
         if [ -n "$_ld_h" ] && [ -f "$_ld_h/Library/LaunchAgents/Unsloth.plist" ]; then
@@ -1507,13 +1421,11 @@ _smart_apt_install() {
         return 0
     fi
 
-    # Optional installs never elevate: no prompt or Tauri NEED_SUDO over unused build tools.
     if [ "${_SMART_APT_OPTIONAL:-false}" = true ]; then
         return 2
     fi
 
     if [ "$TAURI_MODE" = true ]; then
-        # Rust handles elevation.
         tauri_log "NEED_SUDO" "$_STILL_MISSING"
         exit 2
     fi
@@ -1552,7 +1464,6 @@ _smart_apt_install() {
                 exit 1
             fi
         else
-            # -n -k: only a real NOPASSWD rule passes, without prompting into a closed stdin.
             echo "    No terminal to confirm on; trying passwordless sudo."
             if sudo -n -k apt-get update -y </dev/null &&
                 sudo -n -k apt-get install -y $_STILL_MISSING </dev/null; then
@@ -1578,7 +1489,6 @@ _smart_apt_install() {
     fi
 }
 
-# Baked into a single-quoted launcher assignment, so only 64 lowercase hex is accepted.
 _css_install_id_is_valid() (
     LC_ALL=C
     export LC_ALL
@@ -1593,11 +1503,9 @@ _css_read_valid_install_id() (
     export LC_ALL
     [ -f "$1" ] || return 0
     [ -s "$1" ] || return 0
-    # Shell variables drop NULs, so detect them separately or an id with NUL reads as valid.
     if [ -n "$({ tr -dc '\000' < "$1" | tr '\000' 'N'; } 2>/dev/null)" ]; then
         return 0
     fi
-    # Group the redirect to silence the shell's error; a failed read must not license a rewrite.
     _cvi_id=$({ cat "$1"; } 2>/dev/null) || return 1
     _cvi_id=${_cvi_id#"${_cvi_id%%[![:space:]]*}"}
     _cvi_id=${_cvi_id%"${_cvi_id##*[![:space:]]}"}
@@ -1606,7 +1514,6 @@ _css_read_valid_install_id() (
     fi
 )
 
-# ── Helper: create desktop shortcuts and launcher script ──
 create_studio_shortcuts() {
     _css_exe="$1"
     _css_os="$2"
@@ -1629,7 +1536,6 @@ create_studio_shortcuts() {
     _css_id_dir="$STUDIO_HOME/share"
     mkdir -p "$_css_id_dir"
     _css_id_file="$_css_id_dir/studio_install_id"
-    # Reuse a valid id; unreadable is not malformed (another user's backend may report it).
     if ! _css_studio_root_id=$(_css_read_valid_install_id "$_css_id_file"); then
         echo "[WARN] Cannot create launcher: cannot read $_css_id_file" >&2
         return 1
@@ -1645,11 +1551,9 @@ create_studio_shortcuts() {
             echo "[WARN] Cannot create launcher: no entropy source for studio_install_id" >&2
             return 1
         fi
-        # Publish no-clobber via ln, as the desktop app mints this id too; $$ repeats in subshells.
         _css_id_tmp="$_css_id_file.$$.$(printf '%.8s' "$_css_new_id").tmp"
         if printf '%s' "$_css_new_id" > "$_css_id_tmp"; then
             if ! ln "$_css_id_tmp" "$_css_id_file" 2>/dev/null; then
-                # Replace an invalid incumbent with one rename. -d: renaming onto a directory moves inside it.
                 if _css_incumbent=$(_css_read_valid_install_id "$_css_id_file") \
                     && [ -z "$_css_incumbent" ] && [ ! -d "$_css_id_file" ]; then
                     mv "$_css_id_tmp" "$_css_id_file" 2>/dev/null || true
@@ -1672,16 +1576,12 @@ create_studio_shortcuts() {
 
     cat > "$_css_launcher" << 'LAUNCHER_EOF'
 #!/usr/bin/env bash
-# Unsloth Studio Launcher
-# Auto-generated by install.sh -- do not edit manually.
 set -euo pipefail
 
 DATA_DIR='@@DATA_DIR@@'
 _EXPECTED_STUDIO_ROOT_ID='@@STUDIO_ROOT_ID@@'
 _INSTALLED_IS_ENV_MODE='@@INSTALLED_IS_ENV_MODE@@'
 
-# Read exe path from config written at install time.
-# Sourcing is safe: the config file is written by install.sh, not user input.
 if [ -f "$DATA_DIR/studio.conf" ]; then
     . "$DATA_DIR/studio.conf"
 fi
@@ -1690,7 +1590,6 @@ if [ -z "${UNSLOTH_EXE:-}" ] || [ ! -x "${UNSLOTH_EXE:-}" ]; then
     exit 1
 fi
 
-# A missing or malformed id makes /api/health report "", which the baked id never matches: restore ours no-clobber (the desktop app mints it too), leaving a different valid id or an unreadable file alone.
 _repair_studio_install_id() (
     LC_ALL=C
     export LC_ALL
@@ -1726,14 +1625,8 @@ MAX_PORT_OFFSET=20
 TIMEOUT_SEC=60
 POLL_INTERVAL_SEC=0.25
 LOG_FILE="$DATA_DIR/studio.log"
-# why: in env-override mode multiple installs share an OS user; namespace the
-# lock and remember our own healthy port so we never attach to an unrelated
-# Unsloth listening on the global 8888..8908 range.
 LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}/unsloth-studio-launcher-$(id -u).lock"
 PORT_FILE=""
-# why: gate on the install-time mode (baked above) instead of the runtime env
-# var; sourcing a custom-root studio.conf in shell must not flip a default-mode
-# launcher into env-mode behavior with stale state.
 if [ "$_INSTALLED_IS_ENV_MODE" = "true" ]; then
     if command -v cksum >/dev/null 2>&1; then
         _LOCK_KEY=$(printf '%s' "$DATA_DIR" | cksum | awk '{print $1}')
@@ -1744,7 +1637,6 @@ if [ "$_INSTALLED_IS_ENV_MODE" = "true" ]; then
     PORT_FILE="$DATA_DIR/studio.port"
 fi
 
-# ── HTTP GET helper (supports curl and wget) ──
 _http_get() {
     _url="$1"
     if command -v curl >/dev/null 2>&1; then
@@ -1756,7 +1648,6 @@ _http_get() {
     fi
 }
 
-# ── Health check ──
 _check_health() {
     _port=$1
     _resp=$(_http_get "http://127.0.0.1:$_port/api/health") || return 1
@@ -1765,9 +1656,6 @@ _check_health() {
         *'"service"'*'"Unsloth UI Backend"'*'"status"'*'"healthy"'*) ;;
         *) return 1 ;;
     esac
-    # why: verify the backend belongs to THIS install. Baked hex digest avoids
-    # JSON-escape mismatches on paths with `\`/`"` and avoids leaking the raw
-    # install path to unauthenticated callers.
     if [ -n "$_EXPECTED_STUDIO_ROOT_ID" ]; then
         case "$_resp" in
             *"\"studio_root_id\":\"$_EXPECTED_STUDIO_ROOT_ID\""*|*"\"studio_root_id\": \"$_EXPECTED_STUDIO_ROOT_ID\""*) return 0 ;;
@@ -1777,7 +1665,6 @@ _check_health() {
     return 0
 }
 
-# ── Port scanning ──
 _candidate_ports() {
     echo "$BASE_PORT"
     _max_port=$((BASE_PORT + MAX_PORT_OFFSET))
@@ -1798,8 +1685,6 @@ _candidate_ports() {
 
 _find_healthy_port() {
     if [ -n "$PORT_FILE" ] && [ -f "$PORT_FILE" ]; then
-        # why: env-mode installs only attach to a port we previously launched
-        # ourselves; never to a sibling Unsloth that happens to be healthy.
         _p=$(cat "$PORT_FILE" 2>/dev/null || true)
         case "$_p" in
             ''|*[!0-9]*) ;;
@@ -1825,7 +1710,6 @@ _find_healthy_port() {
     return 1
 }
 
-# ── Check if a port is busy ──
 _is_port_busy() {
     _port=$1
     if command -v ss >/dev/null 2>&1; then
@@ -1837,7 +1721,6 @@ _is_port_busy() {
     fi
 }
 
-# ── Find a free port in range ──
 _find_launch_port() {
     _offset=0
     while [ "$_offset" -le "$MAX_PORT_OFFSET" ]; do
@@ -1851,13 +1734,11 @@ _find_launch_port() {
     return 1
 }
 
-# ── Open browser ──
 _open_browser() {
     _url="$1"
     if [ "$(uname)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
         open "$_url"
     elif grep -qi microsoft /proc/version 2>/dev/null; then
-        # WSL: xdg-open is unreliable; use Windows browser via PowerShell or cmd
         if command -v powershell.exe >/dev/null 2>&1; then
             powershell.exe -NoProfile -Command "Start-Process '$_url'" >/dev/null 2>&1 &
         elif command -v cmd.exe >/dev/null 2>&1; then
@@ -1874,17 +1755,10 @@ _open_browser() {
     fi
 }
 
-# ── Spawn terminal with studio command ──
 _spawn_terminal() {
     _cmd="$1"
     _os=$(uname)
     if [ "$_os" = "Darwin" ]; then
-        # AppleEvents are TCC-denied from unsigned .app bundles; spawn
-        # Terminal via a .command file + Launch Services instead. Server
-        # is nohup'd so warm relaunches hit the fast-path; watcher + trap
-        # in the .command couple Terminal close <-> server shutdown.
-        # `exec` keeps the recorded PID equal to the studio process so
-        # signals reach studio directly rather than a wrapper shell.
         nohup sh -c "exec $_cmd" >> "$LOG_FILE" 2>&1 &
         _server_pid=$!
         _pid_file="$DATA_DIR/studio-$_launch_port.pid"
@@ -1898,7 +1772,6 @@ _spawn_terminal() {
                 printf '#!/bin/bash\n'
                 printf "SERVER_PID=%s\n" "$_server_pid"
                 printf "PID_FILE='%s'\n" "$_pidfile_q"
-                # Wait up to 12s for graceful shutdown before SIGKILL.
                 printf 'shutdown_studio() {\n'
                 printf '  kill -TERM "$SERVER_PID" 2>/dev/null\n'
                 printf '  _i=0\n'
@@ -1911,7 +1784,6 @@ _spawn_terminal() {
                 printf '}\n'
                 printf "tail -n 100 -F '%s' &\n" "$_logfile_q"
                 printf 'TAIL_PID=$!\n'
-                # Server gone -> kill tail so bash exits cleanly.
                 printf '(\n'
                 printf '  while kill -0 "$SERVER_PID" 2>/dev/null; do sleep 1; done\n'
                 printf '  kill "$TAIL_PID" 2>/dev/null\n'
@@ -1924,11 +1796,9 @@ _spawn_terminal() {
                 && chmod +x "$_cmd_file" 2>/dev/null \
                 && open -a Terminal "$_cmd_file" 2>/dev/null
         }; then
-            # Foreground Terminal (Launch Services spawns us backgrounded).
             osascript -e 'tell application "Terminal" to activate' >/dev/null 2>&1 || true
             return 0
         fi
-        # .command/open failed: kill orphan, fall through to generic fallback.
         kill -TERM "$_server_pid" 2>/dev/null || true
         _i=0
         while kill -0 "$_server_pid" 2>/dev/null && [ "$_i" -lt 6 ]; do
@@ -1950,23 +1820,19 @@ _spawn_terminal() {
             fi
         done
     fi
-    # Fallback: background with log
     echo "No terminal emulator found; running in background. Logs: $LOG_FILE" >&2
     nohup sh -c "$_cmd" >> "$LOG_FILE" 2>&1 &
     return 0
 }
 
-# ── Atomic directory-based single-instance guard ──
 _acquire_lock() {
     if mkdir "$LOCK_DIR" 2>/dev/null; then
         echo "$$" > "$LOCK_DIR/pid"
         return 0
     fi
 
-    # Lock dir exists -- check if owner is still alive
     _old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
     if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
-        # Another launcher is running; wait for it to bring Unsloth up
         _deadline=$(($(date +%s) + TIMEOUT_SEC))
         while [ "$(date +%s)" -lt "$_deadline" ]; do
             _port=$(_find_healthy_port) && {
@@ -1979,7 +1845,6 @@ _acquire_lock() {
         exit 0
     fi
 
-    # Stale lock -- reclaim
     rm -rf "$LOCK_DIR"
     mkdir "$LOCK_DIR" 2>/dev/null || return 1
     echo "$$" > "$LOCK_DIR/pid"
@@ -1991,8 +1856,6 @@ _release_lock() {
     rm -rf "$LOCK_DIR"
 }
 
-# ── Main ──
-# Fast path: already healthy
 _port=$(_find_healthy_port) && {
     _open_browser "http://localhost:$_port"
     exit 0
@@ -2001,23 +1864,17 @@ _port=$(_find_healthy_port) && {
 _acquire_lock
 trap '_release_lock' EXIT INT TERM
 
-# Post-lock re-check (handles race with another launcher)
 _port=$(_find_healthy_port) && {
     _open_browser "http://localhost:$_port"
     exit 0
 }
 
-# Find a free port in range
 _launch_port=$(_find_launch_port) || {
     echo "No free port found in range ${BASE_PORT}-$((BASE_PORT + MAX_PORT_OFFSET))" >&2
     exit 1
 }
 
 if [ -t 1 ]; then
-    # ── Foreground mode (TTY available) ──
-    # Background subshell: wait for studio to become healthy, release the
-    # single-instance lock, then open the browser. The lock stays held until
-    # health is confirmed so a second launcher cannot race during startup.
     (
         _obwr_deadline=$(($(date +%s) + TIMEOUT_SEC))
         while [ "$(date +%s)" -lt "$_obwr_deadline" ]; do
@@ -2029,20 +1886,15 @@ if [ -t 1 ]; then
             fi
             sleep "$POLL_INTERVAL_SEC"
         done
-        # Timed out -- release the lock anyway so future launches are not blocked
         _release_lock
     ) &
-    # Clear traps so exec does not trigger _release_lock (the subshell owns it)
     trap - EXIT INT TERM
     exec "$UNSLOTH_EXE" studio -p "$_launch_port"
 else
-    # ── Background mode (no TTY) ──
-    # Used by macOS .app and headless invocations.
     _launch_cmd=$(printf '%q ' "$UNSLOTH_EXE" studio -p "$_launch_port")
     _launch_cmd=${_launch_cmd% }
     _spawn_terminal "$_launch_cmd"
 
-    # Poll for health on the specific port we launched on
     _deadline=$(($(date +%s) + TIMEOUT_SEC))
     while [ "$(date +%s)" -lt "$_deadline" ]; do
         if _check_health "$_launch_port"; then
@@ -2059,7 +1911,6 @@ else
 fi
 LAUNCHER_EOF
 
-    # Bake fixed placeholders FIRST so a literal @@STUDIO_ROOT_ID@@ in $DATA_DIR survives.
     sed -e "s|@@STUDIO_ROOT_ID@@|$_css_studio_root_id|g" \
         -e "s|@@INSTALLED_IS_ENV_MODE@@|$_css_is_env_mode|g" \
         "$_css_launcher" > "$_css_launcher.tmp" \
@@ -2120,7 +1971,6 @@ LAUNCHER_EOF
 
     _css_found_icon=""
     _css_venv_dir=$(dirname "$(dirname "$_css_exe")")
-    # `studio` is a top-level package in the wheel, and only frontend/dist ships.
     for _sp in "$_css_venv_dir"/lib/python*/site-packages/studio/frontend/dist; do
         if [ -f "$_sp/rounded-512.png" ]; then
             _css_found_icon="$_sp/rounded-512.png"
@@ -2170,7 +2020,6 @@ LAUNCHER_EOF
         _css_tauri_png="$_css_script_dir/studio/src-tauri/icons/icon.png"
     fi
 
-    # Env mode is workspace-scoped: skip shortcuts that may point at a deleted workspace.
     if [ "$_STUDIO_HOME_REDIRECT" = "env" ]; then
         substep "wrote launcher at $_css_launcher (persistent shortcuts skipped in env-override mode)"
         return 0
@@ -2184,7 +2033,6 @@ LAUNCHER_EOF
 
         _css_desktop="$_css_app_dir/unsloth-studio.desktop"
         _css_exec_escaped=$(printf '%s' "$_css_launcher" | sed 's/\\/\\\\/g; s/"/\\"/g')
-        # Prefer the higher-resolution Tauri icon.png, copied to the data dir so it survives repo moves.
         _css_desktop_icon="$_css_icon_png"
         if [ -f "$_css_tauri_png" ]; then
             _css_desktop_icon_tmp="${_css_icon_png}.tmp"
@@ -2236,7 +2084,6 @@ DESKTOP_EOF
             echo "[ERROR] $_css_app exists but is not a directory; remove manually and re-run install" >&2
             return 1
         fi
-        # Old `ln -sf` shortcuts planted a self-referential link inside the bundle.
         if [ -L "$_css_app/Unsloth Studio.app" ]; then
             rm -f "$_css_app/Unsloth Studio.app" 2>/dev/null || true
         fi
@@ -2278,7 +2125,6 @@ PLIST_EOF
 
         _css_sq_dir=$(printf '%s' "$_css_data_dir" | sed "s/'/'\\\\''/g")
         _css_sed_dir=$(printf '%s' "$_css_sq_dir" | sed 's/[\\&|]/\\&/g')
-        # Force arm64: under Rosetta (#9467) a universal2 venv python's x86_64 slice gets arm64 wheels.
         cat > "$_css_macos_dir/launch-studio" << 'STUB_EOF'
 #!/bin/sh
 if [ "$(/usr/sbin/sysctl -in hw.optional.arm64 2>/dev/null)" = "1" ] && [ -x /usr/bin/arch ]; then
@@ -2291,7 +2137,6 @@ STUB_EOF
             && mv "$_css_macos_dir/launch-studio.tmp" "$_css_macos_dir/launch-studio"
         chmod +x "$_css_macos_dir/launch-studio"
 
-        # ── AppIcon ──
         if [ -f "$_css_tauri_icns" ] \
             && cp "$_css_tauri_icns" "$_css_res_dir/AppIcon.icns" 2>/dev/null; then
             :
@@ -2316,13 +2161,10 @@ STUB_EOF
             cp "$_css_icon_png" "$_css_res_dir/AppIcon.icns" 2>/dev/null || true
         fi
 
-        # Touch so Finder indexes it
         touch "$_css_app"
-        # Re-register: after the bundle id change, touch alone left macOS 26 resolving the desktop app's id here.
         _css_lsr="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
         [ -x "$_css_lsr" ] && "$_css_lsr" -f "$_css_app" >/dev/null 2>&1 || true
 
-        # -n is required: without it a re-run creates the link inside the bundle.
         if [ -d "$HOME/Desktop" ]; then
             ln -sfn "$_css_app" "$HOME/Desktop/Unsloth Studio" 2>/dev/null || true
         fi
@@ -2367,13 +2209,10 @@ STUB_EOF
         done
         _css_wsl_ico_win_ps=$(printf '%s' "$_css_wsl_ico_win" | sed "s/'/''/g")
 
-        # Create shortcuts via a temp PowerShell script in Windows %TEMP%: RemoteSigned refuses UNC paths.
         _css_win_temp=""
         if command -v wslpath >/dev/null 2>&1 && command -v cmd.exe >/dev/null 2>&1; then
-            # cmd /d skips AutoRun; quote as cmd expands %TEMP% before parsing &; a network %TEMP% falls to a local dir.
             _css_win_temp_list=$(cmd.exe /d /c 'echo "%TEMP%"&echo "%LOCALAPPDATA%\Temp"&echo "%SystemRoot%\Temp"' 2>/dev/null \
                 | tr -d '\r') || _css_win_temp_list=""
-            # Mapped network drives are the remote zone too, so exclude them like UNC paths.
             _css_net_drives=$(cmd.exe /d /c 'net use' 2>/dev/null | tr -d '\r' \
                 | awk '/\\\\/ { for (i = 1; i <= NF; i++) if ($i ~ /^[A-Za-z]:$/) print substr($i, 1, 1) }' \
                 | tr 'a-z' 'A-Z') || _css_net_drives=""
@@ -2387,7 +2226,6 @@ STUB_EOF
                 _css_cand=${_css_cand%\"}
                 _css_cand=$(printf '%s' "$_css_cand" | sed 's/[[:space:]]*$//')
                 case "$_css_cand" in
-                    # Unexpanded variable, or a UNC path, which is the remote zone.
                     ""|'%'*'%'*|'\\'*) continue ;;
                 esac
                 _css_cand_letter=$(printf '%s' "$_css_cand" | cut -c1 | tr 'a-z' 'A-Z')
@@ -2406,7 +2244,6 @@ STUB_EOF
                 _css_win_temp=""
             fi
         fi
-        # No fallback to WSL /tmp: it is a UNC path again, and this branch is best-effort.
         _css_ps1_tmp=""
         if [ -n "$_css_win_temp" ]; then
             _css_ps1_tmp=$(mktemp "$_css_win_temp/unsloth-shortcut-XXXXXX.ps1" 2>/dev/null) || _css_ps1_tmp=""
@@ -2416,8 +2253,6 @@ STUB_EOF
 \$WshShell = New-Object -ComObject WScript.Shell
 \$targetExe = (Get-Command '$_css_sc_target' -ErrorAction SilentlyContinue).Source
 if (-not \$targetExe) { exit 1 }
-# Best-effort: fetch the Unsloth icon to a stable Windows path (shared with a
-# native install if one exists) so the WSL shortcut shows the proper icon.
 \$iconDir = Join-Path \$env:LOCALAPPDATA 'Unsloth Studio'
 \$iconPath = Join-Path \$iconDir 'unsloth.ico'
 \$preIconHash = \$null
@@ -2472,16 +2307,11 @@ if (\$hasIcon) {
 } elseif (\$preIconHash) {
     \$iconChanged = \$true
 }
-# Per-item SHCNE_UPDATEITEM so a rewritten same-name .lnk re-reads its icon; the global broadcast
-# alone does not. Called through a Windows Python's ctypes, as install.ps1 does, so this script
-# defines no native types. Without one the shortcut still works, and the heavier refresh below
-# still runs on a first install or an icon change.
 if (\$created.Count -gt 0) {
     \$isAdmin = \$true
     try {
         \$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     } catch {}
-    # Never launch a user-writable interpreter from an elevated shell.
     \$pyCandidates = @()
     if (-not \$isAdmin) {
         \$pyCandidates += Join-Path \$env:USERPROFILE '.unsloth\studio\unsloth_studio\Scripts\python.exe'
@@ -2493,19 +2323,15 @@ if (\$created.Count -gt 0) {
             } catch {}
         }
     }
-    # SHCNF_FLUSH (0x1000): the child exits at once and a queued notification would be lost.
     \$refreshCode = "import ctypes,os;from ctypes import wintypes as w;f=ctypes.WinDLL('shell32').SHChangeNotify;f.restype=None;f.argtypes=[w.LONG,w.UINT,w.LPCWSTR,w.LPCWSTR];[f(0x2000,0x1005,p,None) for p in os.environ['UNSLOTH_SHORTCUT_PATHS'].split('|') if p];f(0x8000000,0x1000,None,None);print('ok')"
     foreach (\$py in \$pyCandidates) {
-        # The WindowsApps alias opens the Store instead of running anything.
         if (-not \$py -or \$py -like '*\Microsoft\WindowsApps\*') { continue }
         if (-not (Test-Path -LiteralPath \$py -PathType Leaf)) { continue }
         \$proc = \$null
         try {
             \$psi = New-Object System.Diagnostics.ProcessStartInfo
             \$psi.FileName = \$py
-            # -I -S: no user site, no PYTHON* variables, no sitecustomize. -B: write no .pyc.
             \$psi.Arguments = '-I -S -B -c "' + \$refreshCode + '"'
-            # '|' cannot appear in a Windows path, so it separates them safely.
             \$psi.EnvironmentVariables['UNSLOTH_SHORTCUT_PATHS'] = (\$created -join '|')
             \$psi.WorkingDirectory = Split-Path -Parent \$py
             \$psi.UseShellExecute = \$false
@@ -2526,10 +2352,6 @@ if (\$created.Count -gt 0) {
         }
     }
 }
-# Heavier on-disk icon-cache clear + StartMenuExperienceHost tile rebuild
-# (preserve start2.bin) only on first install or a real icon change, so a no-op
-# WSL reinstall does not purge caches and kill a shell process for nothing.
-# See tests/studio/test_installer_av_shapes.py (AV_SHAPES_RECORD)
 if (\$created.Count -gt 0 -and (\$firstShortcut -or \$iconChanged)) {
     try { & "\$env:SystemRoot\System32\ie4uinit.exe" -ClearIconCache } catch {}
     try { & "\$env:SystemRoot\System32\ie4uinit.exe" -show } catch {}
@@ -2553,7 +2375,6 @@ WSLPS1_EOF
                 fi
                 rm -f "$_css_ps1_tmp"
             else
-                # Stdin scripts skip execution policy; use our own pipe, as a piped install's stdin is the script (#7548).
                 printf '%s\n' "$_css_ps1_body" | powershell.exe -NoProfile -Command - >/dev/null 2>&1 && _css_created=1
             fi
         fi
@@ -2597,7 +2418,6 @@ fi
 
 _ARCH=$(uname -m)
 MAC_INTEL=false
-# Rosetta is tracked apart from MAC_INTEL: hardware checks must still see Apple Silicon.
 _MAC_ROSETTA=false
 if [ "$OS" = "macos" ] && [ "$_ARCH" = "x86_64" ]; then
     if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
@@ -2636,12 +2456,10 @@ if [ "$_NO_TORCH_FLAG" = true ] || [ "$MAC_INTEL" = true ]; then
 fi
 
 _OVERRIDES_FILE=""
-# A checkout's pins don't describe the released wheel, so use them only when installing the checkout.
 if [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ] \
    && { [ "$STUDIO_LOCAL_INSTALL" = true ] || [ -n "${UNSLOTH_CI_SOURCE_OVERLAY:-}" ]; }; then
     _OVERRIDES_FILE="$(cd "$(dirname "$0" 2>/dev/null || echo ".")" && pwd)/studio/backend/requirements/single-env/overrides-darwin-arm64.txt"
     if [ -f "$_OVERRIDES_FILE" ]; then
-        # uv splits UV_OVERRIDE on whitespace; hand uv a copy in a whitespace-free temp dir.
         case "$_OVERRIDES_FILE" in
             *[[:space:]]*)
                 _UV_OVERRIDE_TMP_ROOT=${TMPDIR:-/tmp}
@@ -2673,7 +2491,6 @@ elif [ "$OS" = "macos" ]; then
 fi
 tauri_diag_marker "$_TAURI_INITIAL_GPU_BRANCH" "none"
 
-# Discrete AMD cards are not in /proc/cpuinfo, so ask the Windows host via WMI.
 _WSL_AMD_GPU_NAME_CACHE=""
 _wsl_amd_gpu_name() {
     if [ -n "$_WSL_AMD_GPU_NAME_CACHE" ]; then
@@ -2707,7 +2524,6 @@ _cvd_hides_nvidia() {
     [ -z "$_cvd_trim" ] || [ "$_cvd_trim" = "-1" ]
 }
 
-# Inline because studio/nvidia_probe.py is not on disk yet; memoised so all callers agree.
 _NVIDIA_LIBRARY_INVENTORY_STATE=""
 _NVIDIA_LIBRARY_INVENTORY_VALUE=""
 _nvidia_library_inventory() {
@@ -2759,8 +2575,6 @@ def nvml():
         lib.nvmlShutdown()
 
 def cuda():
-    # The driver API honours CUDA_VISIBLE_DEVICES; the inventory must be the physical one, so a
-    # hidden pre-Turing card still caps the family (studio/nvidia_probe.py does the same).
     os.environ.pop("CUDA_VISIBLE_DEVICES", None)
     lib = load("libcuda.so.1", "libcuda.so")
     if lib is None or lib.cuInit(0) != 0:
@@ -2773,7 +2587,6 @@ def cuda():
     caps = []
     for i in range(count.value):
         dev, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
-        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76.
         if lib.cuDeviceGet(ctypes.byref(dev), i) != 0 or \
            lib.cuDeviceGetAttribute(ctypes.byref(major), 75, dev) != 0 or \
            lib.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev) != 0:
@@ -2781,7 +2594,6 @@ def cuda():
         caps.append(f"{major.value}.{minor.value}")
     return version.value, caps
 
-# argv[1] runs one reader ("nvml" / "cuda") so each gets its own deadline; none runs both.
 only = {"nvml": (nvml,), "cuda": (cuda,)}.get(sys.argv[1] if len(sys.argv) > 1 else "")
 found = None
 for reader in only or (nvml, cuda):  # a reader that raises (a missing symbol) yields to the next
@@ -2853,7 +2665,6 @@ _has_usable_nvidia_gpu() {
         _nvsmi="/usr/bin/nvidia-smi"
     fi
     if [ -n "$_nvsmi" ]; then
-        # Captured, not piped, so timeout's 124 stays visible and a hung nvidia-smi is not queried again.
         _nv_l_rc=0
         _nv_l_out=$(_run_bounded "$_nvsmi" -L 2>/dev/null) || _nv_l_rc=$?
         if [ "$_nv_l_rc" = "124" ]; then
@@ -2872,29 +2683,20 @@ _has_usable_nvidia_gpu() {
     return 1
 }
 
-# Prints the row index for a UUID prefix; NVIDIA allows abbreviating a UUID to a unique leading portion.
 _nv_idx_from_uuid() {
-    # A prefix matching two cards selects no device, so count hits rather than stopping at the first.
     _run_bounded "$_nvsmi" --query-gpu=uuid --format=csv,noheader 2>/dev/null \
         | awk -v want="$1" '
             NF { gsub(/^[[:space:]]+|[[:space:]]+$/,""); if (index($0, want) == 1) { hits++; idx = NR-1 } }
             END { if (hits == 1) print idx }' || true
 }
 
-# Uses the resolved $_nvsmi, since detection may have succeeded without nvidia-smi on PATH.
 _nv_banner_fields() {
     _nv_name=""; _nv_sm=""; _nv_driver=""; _nv_row=""; _nv_cc=""; _nv_ambiguous=""
     [ -n "${_nvsmi:-}" ] || return 0
-    # Detection already timed out on this binary; asking again would only double the stall.
     [ -z "${_nv_smi_wedged:-}" ] || return 0
-    # nvidia-smi ignores CUDA_VISIBLE_DEVICES, so resolve the mask against its physical rows by hand.
     _nv_idx=0
     _nv_by_ordinal=1
     _nv_vis="${CUDA_VISIBLE_DEVICES:-}"
-    # Only the FIRST entry selects the device, and only IT decides the form of the mask.
-    # CUDA truncates enumeration at the first invalid index, so the documented `2,-1`
-    # means "device 2, then stop"; classifying the whole string would see the `-1`, call
-    # it non-numeric, and send a plain ordinal down the UUID path.
     _nv_tok="${_nv_vis%%,*}"
     case "$_nv_tok" in
         '') ;;
@@ -2902,30 +2704,25 @@ _nv_banner_fields() {
             _nv_by_ordinal=""
             case "$_nv_tok" in
                 MIG-GPU-*)
-                    # Pre-R470 MIG names (MIG-<GPU-UUID>/<gi>/<ci>) embed the parent GPU UUID.
                     _nv_tok="${_nv_tok#MIG-}"; _nv_tok="${_nv_tok%%/*}"
                     _nv_idx=$(_nv_idx_from_uuid "$_nv_tok") ;;
                 MIG-*)
-                    # R470+ MIG UUIDs are opaque; nvidia-smi -L nests them under their GPU.
                     _nv_idx=$(_run_bounded "$_nvsmi" -L 2>/dev/null | awk -v want="$_nv_tok" '
                         /^GPU[[:space:]]+[0-9]+:/ { cur = $2 + 0 }
                         index($0, want) > 0 { print cur; exit }' || true) ;;
                 *)
                     _nv_idx=$(_nv_idx_from_uuid "$_nv_tok") ;;
             esac
-            # An unresolved UUID mask means CUDA selected no device, so row 0 would name a different card.
             case "$_nv_idx" in ''|*[!0-9]*) _nv_idx=0; _nv_ambiguous=1 ;; esac
             ;;
         *) _nv_idx="$_nv_tok" ;;
     esac
-    # Clamp huge ordinals so `[` cannot error; 9999 stays out of range.
     _nv_idx=$(printf '%s' "$_nv_idx" \
         | awk '{ n = $0 + 0; if (n < 0) n = 0; if (n > 9999) n = 9999; printf "%d", n }')
     _nv_all=$(_run_bounded "$_nvsmi" --query-gpu=name,compute_cap,driver_version --format=csv,noheader 2>/dev/null || true)
     _nv_row=$(printf '%s\n' "$_nv_all" \
         | awk -v idx="$_nv_idx" 'NF { a[n++]=$0 } END { if(idx>=n) idx=0; if(n>0) print a[idx+0] }')
     [ -n "$_nv_row" ] || return 0
-    # CUDA's default FASTEST_FIRST order differs from nvidia-smi's PCI order, so ordinals can name the wrong row.
     _nv_rowcount=$(printf '%s\n' "$_nv_all" | awk 'NF { n++ } END { print n+0 }')
     if [ -n "$_nv_by_ordinal" ] && [ "$_nv_idx" -ge "$_nv_rowcount" ]; then
         _nv_ambiguous=1
@@ -2938,12 +2735,10 @@ _nv_banner_fields() {
             _nv_ambiguous=1
         fi
     fi
-    # Split from the right: nvidia-smi does not quote commas in device names.
     _nv_driver=$(printf '%s' "$_nv_row" | awk -F, 'NF>=3 { gsub(/^[[:space:]]+|[[:space:]]+$/,"",$NF); print $NF }')
     _nv_cc=$(printf '%s' "$_nv_row" | awk -F, 'NF>=3 { gsub(/^[[:space:]]+|[[:space:]]+$/,"",$(NF-1)); print $(NF-1) }')
     _nv_name=$(printf '%s' "$_nv_row" | awk -F, 'NF>=3 { out=$1; for(i=2;i<=NF-2;i++) out=out","$i; gsub(/^[[:space:]]+|[[:space:]]+$/,"",out); print out }')
     [ -n "$_nv_name" ] || _nv_name=$(printf '%s' "$_nv_row" | awk -F, '{ gsub(/^[[:space:]]+|[[:space:]]+$/,"",$1); print $1 }')
-    # Old nvidia-smi prints placeholders for unknown fields.
     case "$_nv_name"   in '[N/A]'|'[Not Supported]'|'[Unknown Error]') _nv_name="" ;; esac
     case "$_nv_driver" in '[N/A]'|'[Not Supported]'|'[Unknown Error]') _nv_driver="" ;; esac
     if [ -n "$_nv_ambiguous" ]; then _nv_name=""; _nv_cc=""; fi
@@ -2953,7 +2748,6 @@ _nv_banner_fields() {
     return 0
 }
 
-# Strix Halo ROCm-on-WSL needs Ubuntu 24.04: re-run in one, else CPU. Never create a distro.
 _maybe_reroute_strixhalo_to_2404() {
     [ "${OS:-}" = "wsl" ] || return 0
     _rr_pin=$(printf '%s' "${UNSLOTH_TORCH_INDEX_URL:-}${UNSLOTH_TORCH_INDEX_FAMILY:-}" | tr -d '[:space:]')
@@ -2996,7 +2790,6 @@ _maybe_reroute_strixhalo_to_2404() {
     _rr_q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
     _rr_exports="set -o pipefail; export UNSLOTH_WSL_REROUTED=1"
 
-    # Forward only a user's UV_CACHE_DIR; our own default would pin the child to `custom`.
     _rr_uv_cache=""
     if [ "${_UV_CACHE_DIR_INSTALLER_DEFAULT:-false}" != true ]; then
         case "${UV_CACHE_DIR-}" in
@@ -3034,7 +2827,6 @@ _maybe_reroute_strixhalo_to_2404() {
     else
         _rr_cmd="curl -fsSL https://unsloth.ai/install.sh | sh"
     fi
-    # pipefail so a failed download is not masked by sh exiting 0 on empty input.
     _rr_rc=0
     wsl.exe -d "$_rr_target" -- bash -lc "$_rr_exports; $_rr_cmd" || _rr_rc=$?
     if [ "$_rr_rc" -eq 0 ]; then
@@ -3053,10 +2845,8 @@ _maybe_reroute_strixhalo_to_2404 || true
 
 tauri_log "STEP" "Checking system dependencies"
 
-# Without the Xcode CLT /usr/bin/git is a stub, so `command -v git` is not enough.
 _has_working_git() {
     command -v git >/dev/null 2>&1 || return 1
-    # Running the CLT git shim on Apple Silicon pops a GUI dialog; _CLT_GIT_SHIM is a test hook.
     if [ "${OS:-}" = "macos" ] &&
        { [ "${MAC_INTEL:-false}" != true ] || [ "${_MAC_ROSETTA:-false}" = true ]; } &&
        [ "$(command -v git)" = "${_CLT_GIT_SHIM:-/usr/bin/git}" ] &&
@@ -3066,7 +2856,6 @@ _has_working_git() {
     git --version >/dev/null 2>&1
 }
 
-# A function so tests/sh can sed-extract it. Consumer installs need no toolchain; only --local needs git.
 _check_macos_deps() {
     _clt_missing=false
     xcode-select -p >/dev/null 2>&1 || _clt_missing=true
@@ -3096,14 +2885,12 @@ _check_macos_deps() {
     return 0
 }
 
-# Only a download transport is required: llama.cpp ships prebuilts, so build tools are optional.
 _check_linux_deps() {
     _transport_missing=false
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         _transport_missing=true
     fi
 
-    # Optional tools: warn, never stop.
     _optional_missing=""
     command -v cmake       >/dev/null 2>&1 || _optional_missing="$_optional_missing cmake"
     _has_working_git                       || _optional_missing="$_optional_missing git"
@@ -3151,7 +2938,6 @@ _check_linux_deps() {
     fi
 
     if [ -n "$_optional_missing" ]; then
-        # Without apt-get the Debian package names mean nothing (#4986), so name the probed commands.
         _shown_missing="$_optional_missing"
         if ! command -v apt-get >/dev/null 2>&1; then
             _shown_missing=""
@@ -3175,10 +2961,8 @@ _check_linux_deps() {
     return 0
 }
 
-# Keep in step with os_sandbox._BWRAP_APPARMOR_FIX.
 _BWRAP_APPARMOR_FIX="sudo apt-get install -y apparmor-profiles && sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
 
-# Arch's image ships no package databases; with any present, -Sy would be a partial upgrade.
 _pacman_lists_missing() {
     _pac_root="${_BW_PACMAN_ROOT:-/var/lib/pacman}"
     [ -d "$_pac_root" ] || return 1
@@ -3187,7 +2971,6 @@ _pacman_lists_missing() {
     done
 }
 
-# Keep in step with os_sandbox._BWRAP_INSTALL_COMMANDS.
 _bwrap_install_command() {
     if command -v apt-get >/dev/null 2>&1; then echo "sudo apt-get update; sudo apt-get install -y bubblewrap"
     elif command -v dnf >/dev/null 2>&1; then echo "sudo dnf install -y bubblewrap"
@@ -3209,11 +2992,9 @@ _bwrap_install_as_root() {
     fi </dev/null >/dev/null 2>&1
 }
 
-# Optional: without bubblewrap, tool calls run with software safeguards. Never elevates.
 _check_linux_tool_sandbox() {
     _bw_restrict=""
     _bw_sysctl="${_BW_USERNS_SYSCTL:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
-    # read is a builtin (no coreutils needed); -r first, as a failed < open reports despite 2>/dev/null.
     if [ -r "$_bw_sysctl" ]; then read -r _bw_restrict <"$_bw_sysctl" 2>/dev/null || true; fi
     if ! command -v bwrap >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
         ( _SMART_APT_OPTIONAL=true; _smart_apt_install bubblewrap ) || true
@@ -3223,7 +3004,6 @@ _check_linux_tool_sandbox() {
     if ! command -v bwrap >/dev/null 2>&1; then
         step "sandbox" "bubblewrap not installed: tool calls run with software safeguards" "$C_WARN"
         _bw_cmd="$(_bwrap_install_command)"
-        # Ubuntu 23.10+ blocks bwrap via AppArmor even when installed.
         case "$_bw_restrict:$_bw_cmd" in
             1:*apt-get*) _bw_cmd="$_bw_cmd && $_BWRAP_APPARMOR_FIX" ;;
         esac
@@ -3238,7 +3018,6 @@ _check_linux_tool_sandbox() {
         step "sandbox" "bubblewrap works: tool calls run in an OS sandbox"
         return 0
     fi
-    # Without apt-get this may be a container on an Ubuntu host, where the profile cannot be loaded.
     if [ "$_bw_restrict" = 1 ] && command -v apt-get >/dev/null 2>&1; then
         step "sandbox" "AppArmor blocks bubblewrap: tool calls run with software safeguards" "$C_WARN"
         substep "To enable it, load Ubuntu's own bwrap profile:"
@@ -3260,12 +3039,9 @@ case "$OS" in
         ;;
 esac
 
-# ── BEGIN mirror fallback (kept identical in install.sh and studio/setup.sh) ──
-# Only in mainland China (or UNSLOTH_MIRROR_FALLBACK=1): swaps a default host below 1 MiB/s or unreachable for its mirror when faster; user-set sources untouched; UNSLOTH_MIRROR_FALLBACK=0 disables.
 _MIRROR_CERNET="https://tuna.mirrors.cernet.edu.cn"
 _MIRROR_PYPI="$_MIRROR_CERNET/pypi/web/simple"
 _MIRROR_NPM="https://registry.npmmirror.com"
-# GitHub-release mirrors keep only the newest Python builds, while a pinned uv asks for the builds it shipped with; npmmirror keeps every release.
 _MIRROR_PYTHON="$_MIRROR_NPM/-/binary/python-build-standalone"
 _MIRROR_MIN_BPS=1048576
 
@@ -3393,7 +3169,6 @@ _mirror_vars() {
             [ "$_mf_uv" = false ] || echo "UV_DEFAULT_INDEX=$_MIRROR_PYPI"
             [ "$_mf_pip" = false ] || echo "PIP_INDEX_URL=$_MIRROR_PYPI" ;;
         unsynced)
-            # Only for one rerun: uv's unsafe-first-match fetches every package from every index, and fails outright when one is unreachable.
             [ "$_mf_uv" = false ] || echo "UV_DEFAULT_INDEX=https://pypi.org/simple UV_INDEX=$_MIRROR_PYPI UV_INDEX_STRATEGY=${UV_INDEX_STRATEGY:-unsafe-first-match}"
             [ "$_mf_pip" = false ] || echo "PIP_EXTRA_INDEX_URL=https://pypi.org/simple PIP_INDEX_URL=$_MIRROR_PYPI" ;;
         torch) echo "UNSLOTH_PYTORCH_MIRROR=$_MIRROR_CERNET/pytorch/whl" ;;
@@ -3463,7 +3238,6 @@ _mirror_failed_host() {
     fi
 }
 
-# No network call: a mainland China time zone, or a resolver from a mainland public DNS or cloud (the addresses below).
 _mirror_in_china() {
     _mcn_tz=${TZ:-}
     [ -n "$_mcn_tz" ] || _mcn_tz=$(cat /etc/timezone 2>/dev/null) || true
@@ -3474,7 +3248,6 @@ _mirror_in_china() {
     grep -Eqs '^[[:space:]]*nameserver[[:space:]]+(223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|114\.114\.11[45]\.11[0459]|182\.254\.116\.116|119\.28\.28\.28|180\.76\.76\.76|1\.2\.4\.8|210\.2\.4\.8|100\.100\.2\.13[68]|183\.60\.8[23]\.(19|98))[[:space:]]*$' /etc/resolv.conf /run/systemd/resolve/resolv.conf
 }
 
-# Decided once per process; when off, a retry state inherited from a parent is dropped so nothing downstream acts on it.
 _mirror_enabled() {
     if [ -z "${_mirror_on:-}" ]; then
         case "${UNSLOTH_MIRROR_FALLBACK:-}" in
@@ -3508,7 +3281,6 @@ _mirror_fallback() {
     _mirror_configured python || _mf_hosts="$_mf_hosts python"
     [ -n "${UNSLOTH_UV_WHEEL_MIRROR:-}${UV_DOWNLOAD_URL:-}${INSTALLER_DOWNLOAD_URL:-}${UV_INSTALLER_GHE_BASE_URL:-}${UV_INSTALLER_GITHUB_BASE_URL:-}" ] || _mf_hosts="$_mf_hosts uvbin"
     [ -n "$_mf_hosts" ] || return 0
-    # UV_OFFLINE (uv's spellings) asked for no network: arm the retries, probe nothing.
     _mf_uvo=${UV_OFFLINE:-}
     _mf_uvo=${_mf_uvo#"${_mf_uvo%%[![:space:]]*}"}
     _mf_uvo=${_mf_uvo%"${_mf_uvo##*[![:space:]]}"}
@@ -3574,13 +3346,9 @@ _mirror_spare_export() {
     fi
     export _UNSLOTH_MIRROR_SPARE="${_mf_spare# }"
 }
-# ── END mirror fallback ──
 
-# ── Install uv ──
 tauri_log "STEP" "Installing uv package manager"
-# uv 0.13.4 drops the compromised emSign CAs; older uv can be served forged PyPI wheels.
 UV_MIN_VERSION="0.13.4"
-# Offline hosts may keep a uv at or above this older floor; below it, needed uv flags are missing.
 UV_OFFLINE_MIN_VERSION="0.8.16"
 
 : "${UV_COMPILE_BYTECODE_TIMEOUT:=180}"
@@ -3599,15 +3367,12 @@ fi
 [ -n "${UV_SYSTEM_CERTS:-}" ] && export UV_SYSTEM_CERTS
 [ -n "${UV_NATIVE_TLS:-}" ] && export UV_NATIVE_TLS
 
-# Read before the fallback can set UV_DEFAULT_INDEX: a mirror it picks, or an earlier installer run picked, is not
-# an index the user chose.
 _uv_index_by_user=no
 ! (
     [ "${_UNSLOTH_MIRROR_PROBED:-} ${UV_DEFAULT_INDEX:-}" != "1 $_MIRROR_PYPI" ] || unset UV_DEFAULT_INDEX
     _mirror_configured uv
 ) || _uv_index_by_user=yes
 _mirror_fallback
-# A Studio started from here must not take the user's index for a picked mirror (windows_repair.py).
 [ "$_uv_index_by_user" = no ] || [ -z "${_UNSLOTH_MIRROR_PROBED:-}" ] || export _UNSLOTH_MIRROR_PROBED=user
 
 version_ge() {
@@ -3635,10 +3400,8 @@ version_ge() {
     return 0
 }
 
-# 3.13.8: python/cpython#139783 breaks inspect.getsourcelines, so `import torch` fails.
 PYTHON_SKIP="3.13.8"
 
-# Skips exist only because torch cannot import; --no-torch installs ignore them.
 _python_skip_applies() {
     [ "$SKIP_TORCH" != true ]
 }
@@ -3651,7 +3414,6 @@ _python_is_skipped() {
     return 1
 }
 
-# Exclude skipped patches with a PEP 440 "!=" range so an offline host can still use a cached 3.13.7.
 _python_request() {
     _python_skip_applies || { echo "$1"; return 0; }
     case "$1" in
@@ -3682,7 +3444,6 @@ _uv_version_ok() {
         ''|*[!0-9.]*) return 1 ;;
     esac
     version_ge "$_ver" "$_floor" || return 1
-    # A prerelease of the exact minimum is below the stable minimum.
     [ "$_ver" = "$_floor" ] && [ "$_raw" != "$_ver" ] && return 1
     return 0
 }
@@ -3696,15 +3457,10 @@ _uv_below_cap() {
     ! version_ge "$_ubc_ver" "$UV_CAP_VERSION"
 }
 
-# ── uv from a pinned release ──
-# On a version bump update every hash, every _uv_pinned_wheel entry and install.ps1.
 UV_PINNED_VERSION="0.13.5"
-# uv 0.14.0+ rejects AMD's "amdclang++" script (astral-sh/uv#23558, #24546), breaking ROCm torch.
 UV_CAP_VERSION="0.14.0"
-# sha256 of astral's versioned install.sh for UV_PINNED_VERSION (the release's uv-installer.sh).
 UV_INSTALLER_SH_SHA256="1c6e7f025499664633ac2dce43a210800510e9ef0625c52e034a8afdf8bf177a"
 
-# An unconfirmed glibc host must fall back to astral's musl build.
 _uv_glibc_minor() {
     _ugm_line=$( (ldd --version 2>/dev/null || true) | head -1 )
     case "$_ugm_line" in *[Mm]usl*) return 1 ;; esac
@@ -3739,7 +3495,6 @@ _uv_pinned_asset() {
             esac
             ;;
         Darwin)
-            # Under Rosetta, astral ships the native arm64 build; match it.
             if [ "$_upa_arch" = "x86_64" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
                 _upa_arch=arm64
             fi
@@ -3788,14 +3543,12 @@ _uv_sha256() {
 }
 
 _uv_signal_target() {
-    # bash reads a bare negative pid as a signal spec and dash refuses `--`; the sign picks the form.
     case "$2" in
         -*) kill "-$1" -- "$2" 2>/dev/null || : ;;
         *)  kill "-$1" "$2" 2>/dev/null || : ;;
     esac
 }
 
-# TERM, then KILL, as `timeout -k` does. $1 target, $2 pid to watch, $3 grace seconds.
 _uv_probe_terminate() {
     _upt_grace=0
     _uv_signal_target TERM "$1"
@@ -3813,7 +3566,6 @@ _uv_probe_exec() {
         timeout -k 5 "$_upe_secs" "$1" "${2:---version}" >"${3:-/dev/null}" 2>/dev/null </dev/null
         return $?
     fi
-    # Monitor mode gives the probe its own process group so signals reach its children.
     _upe_monitor=off
     case "$-" in *m*) _upe_monitor=on ;; esac
     [ "$_upe_monitor" = on ] || set -m 2>/dev/null || :
@@ -3831,7 +3583,6 @@ _uv_probe_exec() {
             *) [ "$_upe_pgid" = "$_upe_self" ] || _upe_target="-$_upe_pgid" ;;
         esac
     fi
-    # Published so the HUP/INT/TERM handlers kill the probe instead of orphaning it.
     _UV_PROBE_TARGET="$_upe_target"
     _UV_PROBE_PID="$_upe_pid"
     _upe_waited=0
@@ -3855,7 +3606,6 @@ _uv_probe_exec() {
     return $_upe_rc
 }
 
-# Check --help, as other "uv"s answer --version (#21474); read via a file to avoid hangs. Mirrored in setup.sh.
 _uv_is_astral() {
     _UV_ASTRAL_UNCHECKED=false
     if ! _uia_file=$(mktemp 2>/dev/null); then
@@ -3863,7 +3613,6 @@ _uv_is_astral() {
         return 1
     fi
     _uia_rc=1
-    # Match only the venv line: COLUMNS wraps descriptions and CLICOLOR_FORCE colours the name.
     _uia_esc=$(printf '\033')
     if _uv_probe_exec "$1" --help "$_uia_file" \
        && grep -Eq "^[[:space:]]*(${_uia_esc}\[[0-9;]*m)*venv(${_uia_esc}\[[0-9;]*m)*([[:space:]]|\$)" \
@@ -3897,7 +3646,6 @@ _uv_install_pinned() {
     _uip_work=$(mktemp -d 2>/dev/null) || return 1
     _UIP_WORK="$_uip_work"
     _uip_rc=1
-    # A configured mirror is exclusive, as for astral; download() has no timeout.
     if [ -n "${UV_DOWNLOAD_URL:-}" ]; then
         _uip_bases="${UV_DOWNLOAD_URL%/}"
     elif [ -n "${INSTALLER_DOWNLOAD_URL:-}" ]; then
@@ -3924,7 +3672,6 @@ https://github.com/astral-sh/uv/releases/download/$UV_PINNED_VERSION"
         _UIP_UNFETCHED=false
         _uip_got=$(_uv_sha256 "$_uip_work/$_uip_asset")
         if [ "$_uip_got" != "$_uip_want" ]; then
-            # Not tauri_log: the app shows unknown [TAURI:*] markers verbatim in its progress UI.
             if _is_verbose; then
                 echo "uv archive digest mismatch from $_uip_base, trying the next source" >&2
             fi
@@ -3936,19 +3683,15 @@ https://github.com/astral-sh/uv/releases/download/$UV_PINNED_VERSION"
         esac
         mkdir -p "$_uip_dest" 2>/dev/null || break
         _uip_placed=0
-        # uv and uvx ship as a set: stage both, then publish both, or touch nothing.
         _uip_ready=1
         for _uip_exe in uv uvx; do
             if [ -d "$_uip_dest/$_uip_exe" ]; then _uip_ready=0; break; fi
             _uip_src=$(find "$_uip_work" -type f -name "$_uip_exe" 2>/dev/null | head -1)
             if [ -z "$_uip_src" ] || [ ! -f "$_uip_src" ]; then _uip_ready=0; break; fi
-            # Rename, not cp: cp writes through a symlinked destination. mktemp avoids racing installers.
             _uip_stage=$(mktemp "$_uip_dest/.$_uip_exe.XXXXXX" 2>/dev/null) || { _uip_ready=0; break; }
             if [ "$_uip_exe" = "uv" ]; then _UIP_STAGE="$_uip_stage"; else _UIP_STAGE2="$_uip_stage"; fi
             if ! cp -f "$_uip_src" "$_uip_stage" 2>/dev/null; then _uip_ready=0; break; fi
-            # 0755, not +x: under umask 077, +x leaves uv unusable for other accounts.
             chmod 0755 "$_uip_stage" 2>/dev/null || true
-            # Validate before publishing: the rename destroys the existing uv.
             if [ "$_uip_exe" = "uv" ] && ! _uv_probe_exec "$_uip_stage"; then _uip_ready=0; break; fi
         done
         if [ "$_uip_ready" = "1" ] &&
@@ -3970,19 +3713,15 @@ https://github.com/astral-sh/uv/releases/download/$UV_PINNED_VERSION"
     _UIP_WORK=""
     _UIP_STAGE=""
     _UIP_STAGE2=""
-    # Do not unwind on failure: deleting could remove a working uv the host already had.
     return "$_uip_rc"
 }
 
-# Studio's own uv dir is never written to a shell profile.
 _STUDIO_UV_DIR=""
 _STUDIO_UV_STALE=false
-# A non-astral uv (#21474) is the user's: the pinned uv goes to Studio's own dir, and stays fresh.
 _UV_PATH_FOREIGN=""
 if command -v uv >/dev/null 2>&1 && ! _uv_is_astral uv; then
     _UV_PATH_FOREIGN=$(command -v uv)
 fi
-# An astral uv at or above UV_CAP_VERSION (#24546) is the user's: never replace or downgrade it.
 _UV_PATH_TOO_NEW=""
 if [ -z "$_UV_PATH_FOREIGN" ] && command -v uv >/dev/null 2>&1 && _uv_version_ok uv && ! _uv_below_cap uv; then
     _UV_PATH_TOO_NEW=$(command -v uv)
@@ -3992,7 +3731,6 @@ if [ -n "$_UV_PATH_TOO_NEW" ] \
         && [ -z "${UV_INSTALL_DIR:-}${UV_UNMANAGED_INSTALL:-}${XDG_BIN_HOME:-}" ]; }; then
     _STUDIO_UV_DIR="$STUDIO_HOME/uv"
     if [ -x "$_STUDIO_UV_DIR/uv" ]; then
-        # Studio puts this uv first at runtime, so replace a stale copy even if PATH has a good one.
         if _uv_version_ok "$_STUDIO_UV_DIR/uv" && _uv_below_cap "$_STUDIO_UV_DIR/uv"; then
             export PATH="$_STUDIO_UV_DIR:$PATH"
         else
@@ -4003,10 +3741,8 @@ fi
 if ! command -v uv >/dev/null 2>&1 || ! _uv_version_ok uv || [ "$_STUDIO_UV_STALE" = true ] || ! _uv_below_cap uv; then
     [ -z "$_UV_PATH_TOO_NEW" ] || [ "$(command -v uv)" != "$_UV_PATH_TOO_NEW" ] \
         || substep "uv $("$_UV_PATH_TOO_NEW" --version 2>/dev/null | awk '{print $2}') rejects AMD ROCm wheels (#24546); Studio uses its own uv $UV_PINNED_VERSION and leaves $_UV_PATH_TOO_NEW alone"
-    # Raising the floor pulled every 0.8.16-0.13.3 host into this block, and those installs used to succeed without touching the network, so a download failure must not be fatal for them. An unreadable version counts as present: that is a minimal image without awk, not an old uv.
     _uv_present_before=false
     if command -v uv >/dev/null 2>&1; then
-        # `|| _uv_prev_ver=`: without awk the pipeline exits 127 and set -e would kill the install.
         _uv_prev_ver=$(uv --version 2>/dev/null | awk '{print $2}' 2>/dev/null) \
             || _uv_prev_ver=""
         if [ -z "$_uv_prev_ver" ] || _uv_version_ok uv "$UV_OFFLINE_MIN_VERSION"; then
@@ -4016,14 +3752,11 @@ if ! command -v uv >/dev/null 2>&1 || ! _uv_version_ok uv || [ "$_STUDIO_UV_STAL
     substep "installing uv package manager..."
     _uv_refreshed=true
     if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
-        # Prefer a digest-checked data file to running a remote script (AV_SHAPES_RECORD).
         if _uv_install_pinned || { [ "$_UIP_UNFETCHED" = true ] && _mirror_switch uvbin && _uv_install_pinned; }; then
             :
         else
-            # Unpinned hosts use astral's versioned installer: a wrong triple would break the install.
             _uv_tmp=$(mktemp)
             if download "https://astral.sh/uv/$UV_PINNED_VERSION/install.sh" "$_uv_tmp"; then
-                # A hasher that fails counts as none (script runs unchecked); else the sha256 must match.
                 _uv_inst_sum=$(_uv_sha256 "$_uv_tmp" 2>/dev/null) || _uv_inst_sum=""
                 if [ -n "$_uv_inst_sum" ] && [ "$_uv_inst_sum" != "$UV_INSTALLER_SH_SHA256" ]; then
                     substep "uv installer script failed its sha256 check; not running it"
@@ -4045,7 +3778,6 @@ if ! command -v uv >/dev/null 2>&1 || ! _uv_version_ok uv || [ "$_STUDIO_UV_STAL
     else
         _uv_refreshed=false
     fi
-    # Offline, a stale Studio-private uv is kept too, under the same offline floor.
     if [ "$_uv_refreshed" = false ] && [ "$_STUDIO_UV_STALE" = true ] \
        && _uv_version_ok "$_STUDIO_UV_DIR/uv" "$UV_OFFLINE_MIN_VERSION"; then
         export PATH="$_STUDIO_UV_DIR:$PATH"
@@ -4064,7 +3796,6 @@ if ! command -v uv >/dev/null 2>&1 || ! _uv_version_ok uv || [ "$_STUDIO_UV_STAL
         fi
         exit 1
     fi
-    # A kept old uv trusts the emSign CA, so use any OS store (uv <0.11 reads only UV_NATIVE_TLS; 0 opts out).
     if [ "$_uv_refreshed" = false ] && [ "${UV_SYSTEM_CERTS:-1}" != 0 ] \
        && { [ "$(uname -s)" = Darwin ] || [ -r /etc/ssl/certs/ca-certificates.crt ] || [ -r /etc/pki/tls/certs/ca-bundle.crt ]; }; then
         export UV_SYSTEM_CERTS="${UV_SYSTEM_CERTS:-1}" UV_NATIVE_TLS="${UV_NATIVE_TLS:-1}"
@@ -4073,12 +3804,10 @@ if ! command -v uv >/dev/null 2>&1 || ! _uv_version_ok uv || [ "$_STUDIO_UV_STAL
         . "$HOME/.local/bin/env"
     fi
     export PATH="$HOME/.local/bin:$PATH"
-    # Re-prepend the pinned dir: ~/.local/bin, also added by astral's env file, could shadow it.
     if [ -n "${_UNSLOTH_UV_BIN_DIR:-}" ] && [ "$_UNSLOTH_UV_BIN_DIR" != "$HOME/.local/bin" ]; then
         export PATH="$_UNSLOTH_UV_BIN_DIR:$PATH"
     fi
 fi
-# The uv run next must be astral's (#21474); astral's installer may put it in a dir off PATH.
 if [ -n "$_UV_PATH_FOREIGN" ] && ! _uv_is_astral uv; then
     for _uv_final_dir in "${_UNSLOTH_UV_BIN_DIR:-}" "${_STUDIO_UV_DIR:-}" "${UV_INSTALL_DIR:-}" \
         "${UV_UNMANAGED_INSTALL:-}" "${XDG_BIN_HOME:-}"; do
@@ -4100,7 +3829,6 @@ fi
 
 _configure_uv_cache
 
-# ── Create venv (migrate old layout if possible, otherwise fresh) ──
 tauri_log "STEP" "Creating virtual environment"
 mkdir -p "$STUDIO_HOME"
 
@@ -4110,7 +3838,6 @@ _EXISTING_INSTALL=false
 _PREV_PACKAGE_VERSION=""
 
 if [ -x "$VENV_DIR/bin/python" ] || _dir_has_entries "$VENV_DIR"; then
-    # why: matching guard to the .venv branch below: never nuke a user-chosen dir lacking Unsloth sentinels.
     if [ "$_STUDIO_HOME_REDIRECT" = "env" ] \
        && ! _claim_sentinel "$STUDIO_HOME/.unsloth-studio-owned" \
        && [ ! -f "$VENV_DIR/.unsloth-studio-owned" ] \
@@ -4121,17 +3848,14 @@ if [ -x "$VENV_DIR/bin/python" ] || _dir_has_entries "$VENV_DIR"; then
         exit 1
     fi
     _EXISTING_INSTALL=true
-    # Read version.py first: `import torch` can hang on a wedged Intel driver.
     _PREV_TORCH_VER=""
     for _prev_tv in "$VENV_DIR"/lib/python*/site-packages/torch/version.py; do
         [ -f "$_prev_tv" ] || continue
         _PREV_TORCH_VER=$(sed -n "s/^__version__ = '\([^']*\)'.*/\1/p" "$_prev_tv" | head -n 1)
         break
     done
-    # Bounded, since `import torch` can wedge.
     [ -n "$_PREV_TORCH_VER" ] || _PREV_TORCH_VER=$(_run_bounded "$VENV_DIR/bin/python" -I -c \
         "import torch; print(torch.__version__)" 2>/dev/null | tail -n 1 || true)
-    # Mirrors install_manifest.ROCM_TORCH_MARKER.
     if [ -f "$VENV_DIR/.unsloth-rocm-torch-requested" ]; then _ROCM_TORCH_RECORDED=true; fi
     _PREV_PACKAGE_VERSION=$(_dist_version_from_disk "$VENV_DIR" "$PACKAGE_NAME")
     [ -z "$_PREV_PACKAGE_VERSION" ] || substep "found $PACKAGE_NAME $_PREV_PACKAGE_VERSION"
@@ -4172,7 +3896,6 @@ torch.testing.assert_close(torch.unique(E), torch.tensor((20,), device=E.device,
     fi
     if [ "$_legacy_ok" = true ]; then
         echo "✅ Legacy environment is healthy — migrating..."
-        # `mv` into an existing directory nests it (#9479), so clear the empty target first.
         if [ -L "$VENV_DIR" ]; then
             rm -f "$VENV_DIR"
         elif [ -d "$VENV_DIR" ] && ! rmdir "$VENV_DIR" 2>/dev/null; then
@@ -4206,7 +3929,6 @@ if [ "$SKIP_TORCH" = true ] && [ "$MAC_INTEL" = true ] && [ -z "$_USER_PYTHON" ]
     fi
 fi
 
-# uv runs install_name_tool, which pops the CLT dialog (astral-sh/uv#14893); don't run it or xcrun to probe.
 _macos_has_selected_install_name_tool() {
     _uvv_developer_dir=$(xcode-select -p 2>/dev/null) || return 1
     [ -n "$_uvv_developer_dir" ] && [ -d "$_uvv_developer_dir" ] || return 1
@@ -4224,7 +3946,6 @@ _macos_has_selected_install_name_tool() {
     return 1
 }
 
-# Probe the nearest existing ancestor so a missing <dir> is not created here.
 _uv_python_dir_is_writable() {
     _uvp_probe=$1
     while [ ! -e "$_uvp_probe" ] && [ "$_uvp_probe" != / ]; do
@@ -4236,21 +3957,18 @@ _uv_python_dir_is_writable() {
     return 0
 }
 
-# A sudo run can leave uv's Python dir root-owned (#22156); fall back only after uv failed.
 _uv_python_dir_fallback() {
     case "${UV_PYTHON_INSTALL_DIR-}" in *[![:space:]]*) return 1 ;; esac
     _uvp_dir=$(uv python dir 2>/dev/null | tail -n 1)
     case "$_uvp_dir" in /*) ;; *) return 1 ;; esac
     _uv_python_dir_is_writable "$_uvp_dir" && return 1
     UV_PYTHON_INSTALL_DIR="$STUDIO_HOME/python"
-    # Created even before a download: Studio reads it as this choice at runtime.
     mkdir -p "$UV_PYTHON_INSTALL_DIR" 2>/dev/null || { unset UV_PYTHON_INSTALL_DIR; return 1; }
     export UV_PYTHON_INSTALL_DIR
     step "uv python" "$_uvp_dir is not writable (owned by another user?); using $UV_PYTHON_INSTALL_DIR" "$C_WARN"
     return 0
 }
 
-# uv counts a managed Python with no interpreter as installed: uv venv fails, plain uv python install no-ops.
 _uv_repair_managed_python() {
     _urmp_suffix=""
     _urmp_range=false
@@ -4276,15 +3994,12 @@ _uv_repair_managed_python() {
     _urmp_minor=$(printf '%s' "$_urmp_version" | cut -d. -f1-2)
     _urmp_store=$(uv python dir 2>/dev/null | tail -n 1)
     [ -n "$_urmp_store" ] || return 1
-    # uv resolves a relative store from its working directory.
     case "$_urmp_store" in /*) ;; *) _urmp_store="${UV_WORKING_DIR:-${UV_WORKING_DIRECTORY:-$PWD}}/$_urmp_store" ;; esac
     _urmp_rc=1
     for _urmp_dir in "$_urmp_store"/$_urmp_glob; do
         [ -d "$_urmp_dir" ] || continue
         _urmp_key=${_urmp_dir##*/}
-        # +freethreaded and +debug builds name their interpreter differently.
         case "$_urmp_key" in *+*) continue ;; esac
-        # uv runs the interpreter from install/ when a build has one.
         _urmp_base=$_urmp_dir
         [ -d "$_urmp_dir/install" ] && _urmp_base=$_urmp_dir/install
         [ -e "$_urmp_base/bin/python$_urmp_minor" ] && continue
@@ -4292,8 +4007,6 @@ _uv_repair_managed_python() {
         [ "$_urmp_range" = true ] && _python_is_skipped "${_urmp_patch%%-*}" && continue
         _urmp_rc=0
         substep "uv's Python $_urmp_key is incomplete; reinstalling it." "$C_WARN"
-        # One build per call: uv refuses a whole batch over one it cannot resolve. The subshell keeps a mirror
-        # retry's switch to the mirror and spare use from later downloads; its traps clean up what the installer can't see.
         (
             _urmp_clean='rm -rf "${_UV_INSTALL_NAME_TOOL_SHIM_DIR:-}" "${_ric_log:-}" 2>/dev/null'
             trap "$_urmp_clean; exit 129" HUP
@@ -4331,7 +4044,6 @@ _run_uv_venv_once() {
     _run_uv_guarded "$_uvvo_label" venv "$@"
 }
 
-# With no real install_name_tool, shim a failing one for uv only, so uv keeps its warning path.
 _run_uv_guarded() {
     _uvv_label="$1"
     shift
@@ -4367,7 +4079,6 @@ _run_uv_guarded() {
     return "$_uvv_status"
 }
 
-# arm64 CPython, as torch has no x86_64 macOS wheels; only-managed avoids the CLT dialog; retry unflagged offline.
 _uv_venv_arm64() {
     _run_uv_venv "$1" "$VENV_DIR" \
         --python-preference only-managed \
@@ -4376,7 +4087,6 @@ _uv_venv_arm64() {
         --python "cpython-${PYTHON_VERSION}-macos-aarch64-none"
 }
 
-# A distro Python may lack Python.h, so Triton builds no GPU kernel; try uv's own first, one retry.
 _uv_venv_managed_linux() {
     [ "$OS" != "macos" ] && [ -z "$_USER_PYTHON" ] || return 1
     ! _mirror_configured python-preference || return 1
@@ -4389,13 +4099,11 @@ _uv_venv_managed_linux() {
     _run_uv_venv "$1" "$VENV_DIR" --python-preference only-managed --python "$_uvml_req" || _uvml_rc=$?
     UV_HTTP_RETRIES=$_uvml_retries
     [ "$_uvml_rc" -ne 0 ] || return 0
-    # uv refuses an existing directory, so remove what this attempt half made.
     [ "$_uvml_kept" = true ] || rm -rf "$VENV_DIR"
     substep "uv could not set up its own Python; trying one from this system" "$C_WARN"
     return "$_uvml_rc"
 }
 
-# Fedora sets python-downloads = "manual"; install the interpreter explicitly, then retry.
 _uv_venv_requested() {
     _uv_venv_managed_linux "$1" && return 0
     _uvvr_label="$1"
@@ -4456,7 +4164,6 @@ if [ -x "$VENV_DIR/bin/python" ]; then
     : > "$VENV_DIR/.unsloth-studio-owned" 2>/dev/null || true
 fi
 
-# Two independent Apple Silicon venv guards (Rosetta x86_64, 3.13.8 torch bug); re-inspect, not elif.
 if [ -z "$_USER_PYTHON" ] && [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ]; then
     _inspect_venv() {
         "$VENV_DIR/bin/python" -c \
@@ -4467,7 +4174,6 @@ if [ -z "$_USER_PYTHON" ] && [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ]; then
     _VENV_ARCH=${_info%% *}
     _PY_VER=${_info##* }
     if [ -z "$_VENV_ARCH" ] && [ -x "$VENV_DIR/bin/python" ]; then
-        # file -L first: lipo is a CLT shim and running it can pop a GUI dialog.
         _archs=$(file -L "$VENV_DIR/bin/python" 2>/dev/null \
             || lipo -archs "$VENV_DIR/bin/python" 2>/dev/null || true)
         case "$_archs" in
@@ -4501,7 +4207,6 @@ if [ -z "$_USER_PYTHON" ] && [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ]; then
     fi
 fi
 
-# The request above only decides new venvs; an old one may hold a skipped Python. Honour --python.
 if [ -z "$_USER_PYTHON" ] && [ -x "$VENV_DIR/bin/python" ]; then
     _PY_VER=$("$VENV_DIR/bin/python" -c \
         'import sys; print("{}.{}.{}".format(*sys.version_info[:3]))' 2>/dev/null || echo "")
@@ -4521,11 +4226,9 @@ if [ -x "$VENV_DIR/bin/python" ]; then
     substep "${VENV_DIR}"
 fi
 
-# Bump all three ceilings when the next minor is validated; ROCm floors below stay literal.
 _TORCH_CEILING="2.12.0"
 _TORCHVISION_CEILING="0.27.0"
 _TORCHAUDIO_CEILING="2.12.0"
-# No cp313 arm64 macOS wheels below torch 2.6; torch 2.4 works without torchcodec (#10598).
 TORCH_CONSTRAINT="torch>=2.4,<${_TORCH_CEILING}"
 if [ "$SKIP_TORCH" = false ] && [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ]; then
     _PY_MINOR=$("$VENV_DIR/bin/python" -c \
@@ -4534,22 +4237,17 @@ if [ "$SKIP_TORCH" = false ] && [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ]; t
         TORCH_CONSTRAINT="torch>=2.6,<${_TORCH_CEILING}"
     fi
 fi
-# Bound companions to torch's window: torchaudio 2.11 dropped its torch pin, so it can drift.
 TORCHVISION_CONSTRAINT="torchvision>=0.19,<${_TORCHVISION_CEILING}"
 TORCHAUDIO_CONSTRAINT="torchaudio>=2.4,<${_TORCHAUDIO_CEILING}"
 _CU130_TORCH_CEILING="2.15.0"
-# 2.14.1 exactly is the torch Studio's locked vLLM / SGLang (x86_64 only) share.
 _CU130_NEW_INSTALL_TORCH="torch>=2.14.1,<2.15.0"
 _CU130_NEW_INSTALL_VISION="torchvision>=0.29.0,<0.30.0"
 _CU130_NEW_INSTALL_FLOOR="${_CU130_NEW_INSTALL_TORCH#torch>=}"; _CU130_NEW_INSTALL_FLOOR="${_CU130_NEW_INSTALL_FLOOR%%,*}"
-# Apple Silicon: mflux needs >=2.13 (fused MPS attention); 2.15 lacks cp310/torchvision.
 _MACOS_TORCH_CEILING="2.15.0"
 _MACOS_NEW_INSTALL_TORCH="torch>=2.14.1,<2.15.0"
-# New homes never pick torch 2.15/2.16; homes already on them keep them, and cu134 has nothing older.
 _KEPT_TORCH_CEILING="2.17.0"
 
 _REPO_ROOT="$(cd "$(dirname "$0" 2>/dev/null || echo ".")" && pwd)"
-# Trust adjacent scripts only for explicit --local from the file: a piped run's cwd may hold planted ones.
 _REPO_IS_CHECKOUT=0
 case "$0" in
     */install.sh|install.sh)
@@ -4578,7 +4276,6 @@ _ensure_rocm_probe_env() {
     fi
 }
 
-# ROCm torch requested despite CUDA (unset: remembered =1, #10450); mirrors _rocm_torch_explicitly_requested.
 _rocm_torch_explicitly_requested() {
     case "$(printf '%s' "${UNSLOTH_FORCE_ROCM_TORCH:-}" \
             | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')" in
@@ -4590,7 +4287,6 @@ _rocm_torch_explicitly_requested() {
     esac
 }
 
-# The NVIDIA veto is inside because tests/sh lifts probes one function at a time.
 _has_amd_rocm_gpu() {
     _ensure_rocm_probe_env
     if [ "${1:-}" != "ignore-nvidia" ] && _has_usable_nvidia_gpu && \
@@ -4606,16 +4302,13 @@ _has_amd_rocm_gpu() {
     elif [ -e /dev/kfd ] && \
          awk '/vendor_id/ && $2 == 4098 { found = 1 } END { exit !found }' \
              /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null; then
-        # vendor_id 4098 (0x1002) is AMD.
         return 0
     fi
     return 1
 }
 
-# Hardware-only check: _infer_linux_amd_gfx_arch returns a declared arch before probing.
 _amd_hardware_corroborated() {
     _amd_gpu_present_via_pci && return 0
-    # On WSL neither /dev/dxg nor librocdxg names a vendor, hence "physical" mode.
     if [ -e /dev/dxg ] || grep -qi microsoft /proc/version 2>/dev/null; then
         for _ahc_d in /opt/rocm/lib /opt/rocm/lib64 /opt/rocm-*/lib /opt/rocm-*/lib64; do
             { [ -e "$_ahc_d/librocdxg.so" ] || [ -e "$_ahc_d/librocdxg.so.1" ]; } || continue
@@ -4627,7 +4320,6 @@ _amd_hardware_corroborated() {
     return 1
 }
 
-# Mirrors _gfx_has_a_wheel_route / _GENERIC_ROCM_WHEEL_GFX in install_python_stack.py.
 _amd_gfx_has_wheel_route() {
     _amd_arch_index_family_for_gfx "$1" >/dev/null 2>&1 && return 0
     case "$1" in
@@ -4638,7 +4330,6 @@ _amd_gfx_has_wheel_route() {
     _amd_generic_tag_carries_gfx "$1"
 }
 
-# Does the generic ROCm wheel cover this arch? For gated arches, unreadable is NO; mirrors _GENERIC_WHEEL_GFX_MIN_ROCM.
 _amd_generic_tag_carries_gfx() {
     case "$1" in
         gfx950|gfx1150|gfx1151) _agtc_min_major=7; _agtc_min_minor=0 ;;
@@ -4657,7 +4348,6 @@ _amd_generic_tag_carries_gfx() {
     return 1
 }
 
-# ${VAR+x}: a set-but-empty mask hides every device.
 _amd_visible_masks_select_no_gpu() {
     if [ -n "${HIP_VISIBLE_DEVICES+x}" ]; then
         _avm_hip=HIP_VISIBLE_DEVICES
@@ -4675,7 +4365,6 @@ _amd_visible_masks_select_no_gpu() {
     return 1
 }
 
-# Survivors are the prefix of resolvable ordinals; ROCr also stops at a repeated ordinal.
 _amd_mask_survivors() {
     printf '%s\n' "$1" | _ams_vis="$2" _ams_layer="${3:-}" awk '
         BEGIN { vis = ENVIRON["_ams_vis"]; layer = ENVIRON["_ams_layer"] }
@@ -4694,7 +4383,6 @@ _amd_mask_survivors() {
         }'
 }
 
-# ROCr filters and renumbers beneath HIP.
 _amd_runtime_gfx_target() {
     _argt_list="$1"
     if [ -n "${ROCR_VISIBLE_DEVICES:-}" ]; then
@@ -4712,7 +4400,6 @@ _amd_runtime_gfx_target() {
     printf '%s\n' "$_argt_list" | awk 'NF { print; exit }'
 }
 
-# Mirrors _SHADOWING_INTEGRATED_GFX; see tests/studio/install/test_rocm_arch_table_parity.py.
 _amd_gfx_is_shadowing_integrated() {
     case "$1" in
         gfx90c|gfx1013|gfx1033|gfx1035|gfx1036|gfx1103|gfx1153) return 0 ;;
@@ -4720,7 +4407,6 @@ _amd_gfx_is_shadowing_integrated() {
     return 1
 }
 
-# Prefer a discrete GPU over an APU (#7776), never gfx906; arg "torch" also defers Strix. Mirrors _STRIX_APU_GFX.
 _amd_prefer_discrete_gfx() {
     _apdg_devs="$1"
     _apdg_sel="$2"
@@ -4728,14 +4414,12 @@ _amd_prefer_discrete_gfx() {
     case "${3:-}:$_apdg_sel" in
         torch:gfx1150|torch:gfx1151|torch:gfx1152) _apdg_strix=1 ;;
     esac
-    # Strix defers only to a generic rocm7.13+ index, which has AMD's Strix fixes.
     if [ -n "$_apdg_strix" ]; then
         case "${_torch_index_leaf:-}" in
             rocm[0-9]*.[0-9]*) _rocm_leaf_below "$_torch_index_leaf" 7 13 && _apdg_strix="" ;;
             *) _apdg_strix="" ;;
         esac
     fi
-    # A readable HSA override spoofs every agent, the dGPU included: keep the Strix wheels.
     if [ -n "$_apdg_strix" ] && [ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ] && \
        [ -n "$(_hsa_override_gfx_arch "$HSA_OVERRIDE_GFX_VERSION" 2>/dev/null)" ]; then
         _apdg_strix=""
@@ -4752,7 +4436,6 @@ _amd_prefer_discrete_gfx() {
     _apdg_others=$(printf '%s\n' "$_apdg_devs" | awk 'NF' | while IFS= read -r _apdg_g; do
         _amd_gfx_is_shadowing_integrated "$_apdg_g" && continue
         [ "$_apdg_g" = gfx906 ] && continue
-        # No `case` here: bash 3.2 (macOS /bin/sh) misparses its `)` inside `$(...)`.
         if [ -n "$_apdg_strix" ] && { [ "$_apdg_g" = gfx1150 ] || [ "$_apdg_g" = gfx1151 ] || \
            [ "$_apdg_g" = gfx1152 ]; }; then
             continue
@@ -4772,10 +4455,8 @@ _amd_prefer_discrete_gfx() {
 _amd_request_has_a_wheel_route() {
     _AMD_REQUEST_TARGET_GFX=""
     _AMD_REFUSED_IGPU=""
-    # Only a probe-resolved target may clear a safety gate; a declared one just routes.
     _AMD_REQUEST_TARGET_SOURCE=""
     _amd_visible_masks_select_no_gpu && return 1
-    # A declared arch decides, but only after hardware corroborates there is an AMD GPU.
     _arwr_decl=$(printf '%s' "${UNSLOTH_ROCM_GFX_ARCH:-}" \
         | tr '[:upper:]' '[:lower:]' | sed 's/:.*$//' | tr -d '[:space:]')
     if [ -n "$_arwr_decl" ]; then
@@ -4806,9 +4487,7 @@ _amd_request_has_a_wheel_route() {
     _arwr_archs=$(printf '%s\n' "$_arwr_all" | sed 's/:.*$//' \
         | tr '[:upper:]' '[:lower:]' | awk 'NF')
     [ -n "$_arwr_archs" ] || return 1
-    # Counted before masks: gfx906's rocm6.3 tag requires it to be the sole arch.
     _arwr_count=$(printf '%s\n' "$_arwr_archs" | sort -u | wc -l | tr -d ' ')
-    # Fails closed: a wrong yes replaces a working CUDA stack with kernel-less wheels.
     _arwr_devs=$(_amd_ordered_gfx_devices 2>/dev/null | sed 's/:.*$//' \
         | tr '[:upper:]' '[:lower:]' | awk 'NF')
     if [ -z "$_arwr_devs" ]; then
@@ -4833,7 +4512,6 @@ _amd_request_has_a_wheel_route() {
     _arwr_sel=$(_amd_prefer_discrete_gfx "$_arwr_pref" "$_arwr_sel")
     [ "$_arwr_sel" = gfx906 ] && [ "$_arwr_count" -gt 1 ] && return 1
     _amd_gfx_has_wheel_route "$_arwr_sel" || return 1
-    # CUDA_VISIBLE_DEVICES also masks HIP, but doesn't mean the user chose AMD.
     if [ "${1:-}" = nvidia ] && _amd_gfx_is_shadowing_integrated "$_arwr_sel" && \
        [ -z "${HIP_VISIBLE_DEVICES:-}${ROCR_VISIBLE_DEVICES:-}" ] && \
        { [ -z "${_nv_proc_only:-}" ] || _nvidia_library_inventory >/dev/null 2>&1; }; then
@@ -4847,7 +4525,6 @@ _amd_request_has_a_wheel_route() {
     return 0
 }
 
-# Single answer to "does NVIDIA win" so index selection and reroutes agree (#10450).
 _nvidia_gpu_wins_over_amd() {
     _has_usable_nvidia_gpu || return 1
     if _rocm_torch_explicitly_requested && _amd_request_has_a_wheel_route nvidia; then
@@ -4857,7 +4534,6 @@ _nvidia_gpu_wins_over_amd() {
 }
 _pci_devices_root() { printf '%s' /sys/bus/pci/devices; }
 
-# Same allowlist as _INTEL_XPU_PCI_* in hardware.py.
 _intel_xpu_gpu_id() {
     for _ix_vendor in "$(_pci_devices_root)"/*/vendor; do
         [ -r "$_ix_vendor" ] || continue
@@ -4870,7 +4546,6 @@ _intel_xpu_gpu_id() {
         _ix_d=$(printf '%s' "$_ix_d" | tr '[:upper:]' '[:lower:]')
         case "$_ix_d" in
             0x7d55|0x7d51|0x64a0|0xb080|0xb081|0xb082|0xb083|0xb084|0xb085|0xb086|0xb087) printf '%s' "$_ix_d"; return 0 ;;
-            # PVC (Data Center GPU Max) by exact id: nearby 0x0BE0-0x0BE5 is Cedar Trail.
             0x0bd0|0x0bd4|0x0bd5|0x0bd6|0x0bd7|0x0bd8|0x0bd9|0x0bda|0x0bdb|0x0b69|0x0b6e) printf '%s' "$_ix_d"; return 0 ;;
         esac
         _ix_n=$(printf '%d' "$_ix_d" 2>/dev/null) || continue
@@ -4882,16 +4557,13 @@ _intel_xpu_gpu_id() {
     return 1
 }
 
-# Declines beside any AMD silicon: the runtime-less AMD reroute owns a */cpu index there.
 _intel_xpu_auto_gpu_id() {
     [ "${UNSLOTH_DISABLE_XPU_AUTO:-0}" = 1 ] && return 1
     [ -n "${UNSLOTH_ROCM_GFX_ARCH:-}" ] && return 1
-    # SYCL/Level Zero filter indices need not follow PCI order, so any filter requires a pin.
     _ix_var=""
     [ -n "${SYCL_DEVICE_FILTER+x}" ] && _ix_var=SYCL_DEVICE_FILTER
     [ -n "${SYCL_DEVICE_ALLOWLIST+x}" ] && _ix_var=SYCL_DEVICE_ALLOWLIST
     [ -n "${ONEAPI_DEVICE_SELECTOR+x}" ] && _ix_var=ONEAPI_DEVICE_SELECTOR
-    # Level Zero reads an empty or "default" mask as unset.
     case "${ZE_AFFINITY_MASK-default}" in ""|default) ;; *) _ix_var=ZE_AFFINITY_MASK ;; esac
     if [ -n "$_ix_var" ]; then
         echo "[INFO] $_ix_var is set -- skipping the Intel XPU auto route; set UNSLOTH_TORCH_INDEX_FAMILY=xpu to install XPU PyTorch." >&2
@@ -4901,7 +4573,6 @@ _intel_xpu_auto_gpu_id() {
     _intel_xpu_gpu_id
 }
 
-# AMD display GPU on PCI even if ROCm cannot use it; only sharpens the "no GPU detected" hint.
 _amd_gpu_present_via_pci() {
     [ -d /sys/bus/pci/devices ] || return 1
     for _pci_vendor in /sys/bus/pci/devices/*/vendor; do
@@ -4920,7 +4591,6 @@ _amd_candidate_nodes() {
     printf '%s\n' /dev/kfd /dev/dri/renderD*
 }
 
-# Unreadable is not the same answer as "not AMD".
 _amd_render_node_vendor() {
     _arnv_file="/sys/class/drm/${1##*/}/device/vendor"
     [ -r "$_arnv_file" ] || return 1
@@ -4928,14 +4598,12 @@ _amd_render_node_vendor() {
     printf '%s' "$_arnv_vendor"
 }
 
-# Only AMD-owned nodes: render nodes are root:render for every vendor.
 _amd_nodes_closed_to_this_user() {
     _anctu_amd_in_topology=""
     _amd_candidate_nodes | while IFS= read -r _node; do
         [ -e "$_node" ] || continue
         { [ -r "$_node" ] && [ -w "$_node" ]; } && continue
         if [ "$_node" = /dev/kfd ]; then
-            # An unreadable KFD topology is not evidence of another vendor; DRM confirms instead.
             _anctu_kfd_state=0
             _kfd_topology_amd_state || _anctu_kfd_state=$?
             if [ "$_anctu_kfd_state" -eq 1 ]; then
@@ -4946,7 +4614,6 @@ _amd_nodes_closed_to_this_user() {
         elif _node_vendor=$(_amd_render_node_vendor "$_node"); then
             [ "$_node_vendor" = "0x1002" ] || continue
         else
-            # Unknown sysfs vendor is not "not AMD"; the world-readable KFD topology answers.
             if [ -z "$_anctu_amd_in_topology" ]; then
                 if _kfd_topology_has_an_amd_gpu; then
                     _anctu_amd_in_topology=yes
@@ -4972,7 +4639,6 @@ _an_amd_render_node_is_open() {
     return 1
 }
 
-# Exit 0 = KFD names an AMD GPU, 1 = read and none, 2 = unreadable (masked /sys/class/kfd).
 _kfd_topology_amd_state() {
     _ktas=$(awk '
         FNR == 1 { read_one = 1 }
@@ -4992,7 +4658,6 @@ _kfd_node_is_amds() {
     [ "$_kina_state" -ne 1 ]
 }
 
-# If KFD is unreadable, a render node must be CONFIRMED AMD.
 _amd_silicon_behind_a_missing_kfd() {
     if _kfd_topology_has_an_amd_gpu; then return 0; fi
     _asbmk_state=0
@@ -5001,7 +4666,6 @@ _amd_silicon_behind_a_missing_kfd() {
     _a_confirmed_amd_render_node_exists
 }
 
-# Strict: an unreadable vendor does not count.
 _a_confirmed_amd_render_node_exists() {
     for _acarne_node in /dev/dri/renderD*; do
         [ -e "$_acarne_node" ] || continue
@@ -5017,7 +4681,6 @@ _kfd_topology_has_an_amd_gpu() {
     [ "$_kthag" -eq 0 ]
 }
 
-# Unknown vendor counts as present.
 _amd_render_node_present() {
     _arnp_unknown=false
     for _arnp_node in /dev/dri/renderD*; do
@@ -5042,88 +4705,37 @@ _shell_quote() {
     esac
 }
 
-# One line per node: join:NAME, gid:N (no group entry, usermod cannot take a GID), mode:PATH.
 _amd_node_repairs() {
     for _anr_node in $1; do
-        # With an ACL the group bits are the mask, so they cannot prescribe membership.
-        # shellcheck disable=SC2012  # not parsing a file LIST: this reads column 11 of the
-        # mode string for one named node; find -printf cannot report the ACL "+".
         case "$(ls -ld "$_anr_node" 2>/dev/null | cut -c11)" in
             +) printf 'acl:%s\n' "$_anr_node"; continue ;;
         esac
-        # The group name goes last: NSS controls it and it may contain the separator.
         stat -c '%a|%g|%u|%n|%G' "$_anr_node" 2>/dev/null || true
     done | awk -F'|' -v self="$(id -u 2>/dev/null || echo -1)" \
               -v mygids=" $(id -G 2>/dev/null) " '
         /^acl:/ { print; next }
         {
-            # mode|gid|uid|path|group-name. The name is last and is rejoined from every
-            # remaining field, so a name carrying the separator is recovered whole rather
-            # than silently truncated at its first pipe.
             gname = $5
             for (i = 6; i <= NF; i++) { gname = gname "|" $i }
-            # A name that cannot be pasted on as ONE group is treated as no name at all,
-            # and the node is reported by its GID instead. usermod -G takes a
-            # comma-separated list, so a group genuinely named "render,sudo" is two groups
-            # to it and the privileged test below, which compares whole names, walks
-            # straight past it. Quoting is the wrong layer: the splitting happens inside
-            # usermod, after the shell has handed it a single argument. The charset is
-            # groupadd(8) portable plus the trailing $ of a Samba machine account, and
-            # mirrors _GROUP_NAME_RE in utils/hardware/amd.py.
             if (gname !~ /^[A-Za-z_][A-Za-z0-9_.-]*[$]?$/) { gname = "" }
-            # POSIX resolves the owner class EXCLUSIVELY once the uid matches, so on a
-            # node this account owns the group bits are never consulted and no membership
-            # opens it however they read. The repair there is the mode.
             if (self != -1 && $3 + 0 == self + 0) {
-                # Unless the OWNER digit already grants rw: the node is known shut, so
-                # the mode is not what denies it. Same external denial as the
-                # already-a-member branch, by owner class. Mirrors amd.py external.
-                # Padded first: stat %a drops leading zeros, so mode 060 prints "60" and
-                # an owner index of 0 is not an error -- gawk and mawk return the GROUP
-                # digit, busybox "", so the answer would vary by which awk the host ships.
-                # The group read counts from the right, so it is unaffected.
                 perm = $1
                 while (length(perm) < 3) { perm = "0" perm }
                 u = substr(perm, length(perm) - 2, 1) + 0
                 if (u == 6 || u == 7) { print "external:" $4; next }
                 print "owner:" $4; next
             }
-            # A record whose GID did not come back as a number is one this cannot reason
-            # about at all, so it is reported as a node no membership opens rather than
-            # branched on. Unreachable while stat answers, and the direction that cannot
-            # invent a repair if it ever stops.
             if ($2 !~ /^[0-9]+$/) { print "mode:" $4; next }
-            # Neither the owner nor in the owning group leaves this account in the OTHER
-            # class, which POSIX resolves exclusively too: if its digit already grants rw
-            # the mode is not what denies a node already known shut, and no chmod or
-            # usermod moves it. Mirrors the other-class branch in amd.py. Guarded on
-            # membership, since a member is in the group class and the already branch
-            # names the group; above the group-digit test, which would otherwise print a
-            # mode repair for a node the mode is not blocking. The other digit is the
-            # LAST, so unlike the owner one it needs no padding to be read.
             o = substr($1, length($1), 1) + 0
             if ((o == 6 || o == 7) && mygids !~ (" " $2 " ")) { print "external:" $4; next }
-            # Group digit of the octal mode; read AND write, since HIP and the Vulkan
-            # loader both open the node read-write.
             g = substr($1, length($1) - 1, 1) + 0
             if (g != 6 && g != 7) { print "mode:" $4; next }
-            # Joining one of these hands over a great deal besides the GPU, so a node
-            # owned by one is a udev misconfiguration to report, not a membership to
-            # prescribe. gid 0 as well as the name, since a renamed root group is still
-            # root. Mirrors _PRIVILEGED_GROUPS in utils/hardware/amd.py. ABOVE the unnamed
-            # test: stat prints UNKNOWN for a gid the group database cannot name, so a
-            # minimal container with no entry for gid 0 filed the node as an ordinary
-            # unnamed GID and prescribed groupadd -g 0 plus usermod into root.
             if ($2 + 0 == 0 || gname ~ /^(root|wheel|sudo|admin|adm|disk|kmem|shadow|docker|lxd)$/) {
                 pname = gname
                 if (pname == "" || pname ~ /^UNKNOWN/) { pname = "root" }
                 if (!pseen[pname]++) print "privileged:" pname
                 next
             }
-            # The node is already known shut, so a group this account is ALREADY in is
-            # not what denies it: a container device cgroup or an LSM is, and usermod
-            # would exit 0 and change nothing. Read from `id -G`, space-padded so 100
-            # cannot match 1001. Above the unnamed branch for the same reason.
             if (mygids ~ (" " $2 " ")) {
                 held = gname
                 if (held == "" || held ~ /^UNKNOWN/) { held = $2 }
@@ -5150,7 +4762,6 @@ _amd_agreed_index_family() {
     printf '%s\n' "$_aif_family"
 }
 
-# setup.sh prefers UNSLOTH_ROCM_GFX_ARCH, so do not name an arbitrary family member.
 _amd_sole_index_arch() {
     _sia=$(_amd_probe_arches "$1")
     [ -n "$_sia" ] || return 1
@@ -5165,7 +4776,6 @@ _amd_kfd_sole_index_arch() {
     _amd_sole_index_arch "$(_kfd_gfx_targets 2>/dev/null || true)"
 }
 
-# Mirrors install.ps1 $archFamilyMap.
 _amd_arch_index_family_for_gfx() {
     case "$1" in
         gfx1201|gfx1200) echo gfx120X-all ;;
@@ -5180,7 +4790,6 @@ _amd_arch_index_family_for_gfx() {
     esac
 }
 
-# Kept in sync with install.ps1 nameArchTable.
 _infer_amd_gfx_arch_from_gpu_name() {
     case "$1" in
         *9070*|*9080*|*"R9700"*|*"R9600D"*) echo gfx1201 ;;
@@ -5200,7 +4809,6 @@ _infer_amd_gfx_arch_from_gpu_name() {
     esac
 }
 
-# Messaging only (#8529). Keep RDNA 1 arms first: *"RX 570"* would match "RX 5700 XT".
 _infer_unsupported_amd_gfx_arch_from_gpu_name() {
     case "$1" in
         *"Radeon Pro V520"*|*"Radeon Pro 5600M"*) echo gfx1011 ;;
@@ -5218,7 +4826,6 @@ _infer_linux_unsupported_amd_gfx_arch() {
     else
         _unsup_raw=$(lspci -nn 2>/dev/null) && _unsup_ok=1 || _unsup_ok=""
         _unsup_disp=$(printf '%s\n' "$_unsup_raw" | grep -E 'VGA compatible controller|3D controller|Display controller' | grep -E 'AMD|ATI' || true)
-        # Only a successful query is kept, written atomically so a failed write leaves no memo.
         if [ -n "$_unsup_ok" ] && [ -n "${_LSPCI_MEMO:-}" ]; then
             { printf '%s\n' "$_unsup_disp" > "$_LSPCI_MEMO.tmp" && mv -f "$_LSPCI_MEMO.tmp" "$_LSPCI_MEMO"; } 2>/dev/null || rm -f "$_LSPCI_MEMO.tmp" 2>/dev/null || true
         fi
@@ -5235,14 +4842,12 @@ EOF
     return 1
 }
 
-# Best-effort gfx inference when ROCm tools cannot see the GPU (unslothai#7301).
 _infer_linux_amd_gfx_arch() {
     if [ -n "${UNSLOTH_ROCM_GFX_ARCH:-}" ]; then
         printf '%s\n' "$(printf '%s' "$UNSLOTH_ROCM_GFX_ARCH" | tr '[:upper:]' '[:lower:]')"
         return 0
     fi
     _gpu_evidence=""
-    # Krackan Point 2 names overlap gfx1152 patterns: test them first, as install_python_stack.py does.
     _krackan2_ere='820M|Krackan ?(Point ?)?2|AI 5 (PRO )?330'
     if [ -e /dev/dxg ] || grep -qi microsoft /proc/version 2>/dev/null; then
         for _d in /opt/rocm/lib /opt/rocm/lib64 /opt/rocm-*/lib /opt/rocm-*/lib64; do
@@ -5261,7 +4866,6 @@ _infer_linux_amd_gfx_arch() {
         echo gfx1150
         return 0
     fi
-    # Krackan Point 2 has no Linux torch wheel, so a discrete AMD card lspci names wins.
     _k2=""
     if [ -n "$_gpu_evidence" ] && grep -qiE "$_krackan2_ere" /proc/cpuinfo 2>/dev/null; then
         _k2=1
@@ -5271,26 +4875,22 @@ _infer_linux_amd_gfx_arch() {
         return 0
     fi
     if command -v lspci >/dev/null 2>&1; then
-        # Scan all display lines; the "ATI" match must stay case-sensitive ("CorporATIon").
         if [ -n "${_LSPCI_MEMO:-}" ] && [ -f "$_LSPCI_MEMO" ]; then
             _amd_disp=$(cat "$_LSPCI_MEMO")
         else
             _amd_raw=$(lspci -nn 2>/dev/null) && _amd_ok=1 || _amd_ok=""
             _amd_disp=$(printf '%s\n' "$_amd_raw" | grep -E 'VGA compatible controller|3D controller|Display controller' | grep -E 'AMD|ATI' || true)
-            # Only a successful query is kept, written atomically so a failed write leaves no memo.
             if [ -n "$_amd_ok" ] && [ -n "${_LSPCI_MEMO:-}" ]; then
                 { printf '%s\n' "$_amd_disp" > "$_LSPCI_MEMO.tmp" && mv -f "$_LSPCI_MEMO.tmp" "$_LSPCI_MEMO"; } 2>/dev/null || rm -f "$_LSPCI_MEMO.tmp" 2>/dev/null || true
             fi
         fi
         while IFS= read -r _ln; do
             [ -n "$_ln" ] || continue
-            # A Krackan Point 2 line is only the fallback: a covered adapter later still answers.
             if printf '%s\n' "$_ln" | grep -Eqi "$_krackan2_ere"; then
                 _k2=1
                 continue
             fi
             if _gfx=$(_infer_amd_gfx_arch_from_gpu_name "$_ln"); then
-                # With the Krackan Point 2 CPU, its own iGPU line (Krackan names) is not a peer.
                 if [ -n "${_k2:-}" ] && { [ "$_gfx" = gfx1152 ] || [ "$_gfx" = gfx1153 ]; }; then
                     continue
                 fi
@@ -5308,7 +4908,6 @@ EOF
     return 1
 }
 
-# Builds gfx<major><minor><stepping hex>; keep in sync with install_python_stack.py.
 _hsa_override_gfx_arch() {
     printf '%s' "${1:-}" | awk '
         {
@@ -5316,13 +4915,11 @@ _hsa_override_gfx_arch() {
             if ($0 !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit
             split($0, p, ".")
             maj = p[1] + 0; min = p[2] + 0; step = p[3] + 0
-            # Steppings are a single hex nibble; wider is not a real target.
             if (maj <= 0 || min > 9 || step > 15) exit
             printf "gfx%d%d%x", maj, min, step
         }'
 }
 
-# KFD ignores HSA_OVERRIDE_GFX_VERSION (#7331); keep in sync with install_python_stack.py.
 _kfd_gfx_targets() {
     [ -d /sys/class/kfd/kfd/topology/nodes ] || return 0
     for _kfd_node in /sys/class/kfd/kfd/topology/nodes/*/properties; do
@@ -5342,10 +4939,8 @@ _kfd_gfx_targets() {
     return 0
 }
 
-# Keep in sync with studio/setup.sh.
 _rocminfo_gpu_records() {
     awk '
-        # Split at the first colon so embedded colons survive.
         function value(line,   v) {
             v = line
             sub(/^[^:]*:[[:space:]]*/, "", v)
@@ -5353,11 +4948,9 @@ _rocminfo_gpu_records() {
             return v
         }
         /^[[:space:]]*Name:/ {
-            # Keep a slot for a nameless GPU.
             if (gfx != "" && !named) { print gfx "|"; gpus++ }
             gfx = ""; named = 0
             name = value($0)
-            # Accept target suffixes such as gfx90a:sramecc+, but reject ISA names.
             if (match(name, /^gfx[1-9][0-9a-z][0-9a-z][0-9a-z]?/)) {
                 rest = substr(name, RLENGTH + 1)
                 if (rest == "" || rest ~ /^[^0-9a-z]/) gfx = substr(name, 1, RLENGTH)
@@ -5378,7 +4971,6 @@ _rocminfo_gpu_records() {
 }
 
 _amd_smi_hip_order() {
-    # POSIX awk forbids a newline in a -v value, so records arrive on stdin.
     { printf '%s\n' "$1"; echo "@@hip-map@@"; cat; } | awk '
         function value(line,   v) {
             v = line
@@ -5395,7 +4987,6 @@ _amd_smi_hip_order() {
             next
         }
         END {
-            # All or nothing, like get_hip_id_by_gpu_index: a partial or colliding map is not 1:1.
             if (r == 0 || n != r) { keep(); exit }
             for (i = 1; i <= n; i++) {
                 if (hip[i] < 0 || hip[i] >= r || (hip[i] in used)) { keep(); exit }
@@ -5408,7 +4999,6 @@ _amd_smi_hip_order() {
     '
 }
 
-# amd-smi order differs from HIP mask order; unknown arches keep slots. Sync with studio/setup.sh.
 _gfx_arch_slots() {
     awk -F'|' '
         NF { rec[n++] = $1; if ($1 != "") any = 1 }
@@ -5419,7 +5009,6 @@ _gfx_arch_slots() {
     '
 }
 
-# One record per adapter in `GPU: N` order. Keep in sync with studio/setup.sh.
 _amd_smi_gpu_records() {
     awk '
         function value(line,   v) {
@@ -5432,9 +5021,6 @@ _amd_smi_gpu_records() {
             if (started) print gfx "|" mkt
             gfx = ""; mkt = ""
         }
-        # amd-smi upper-cases every key (amdsmi_logger.py _capitalize_keys), so match
-        # case-folded. Two header shapes: `GPU: 0` opens a keyed block with the arch later,
-        # `GPU[0] : gfx1100` IS the record. Matching only the first answered no arch at all.
         /^[[:space:]]*GPU[[:space:]]*[:\[][[:space:]]*[0-9]/ {
             flush(); started = 1
             if (match($0, /gfx[1-9][0-9a-z][0-9a-z][0-9a-z]?/)) gfx = substr($0, RSTART, RLENGTH)
@@ -5452,7 +5038,6 @@ _amd_smi_gpu_records() {
 }
 
 
-# Physical arch under an HSA spoof (#7331); keep in sync with _hsa_spoofed_physical_gfx in Python.
 _hsa_spoofed_physical_gfx() {
     _hsp_inferred="${1:-}"
     _hsp_probed_all="${2:-}"
@@ -5482,7 +5067,6 @@ _hsa_spoofed_physical_gfx() {
         return 0
     fi
 
-    # Re-probe without the override and masks; an unchanged name means real silicon.
     _hsp_re=""
     if command -v rocminfo >/dev/null 2>&1; then
         _hsp_re=$( (unset HSA_OVERRIDE_GFX_VERSION ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES; \
@@ -5507,9 +5091,6 @@ _hsa_spoofed_physical_gfx() {
     return 0
 }
 
-# Always returns 0 (set -e). Probes clear device masks; "physical" also strips HSA_OVERRIDE_GFX_VERSION.
-# shellcheck disable=SC2086  # $_pg_strip is a LIST of names for unset; quoting it would
-# unset one variable whose name contains spaces.
 _probe_amd_gfx_arch() {
     _ensure_rocm_probe_env
     case "${1:-}" in
@@ -5533,14 +5114,12 @@ _probe_amd_gfx_arch() {
     printf '%s\n' "$_pg"
 }
 
-# One gfx per GPU in ROCr order; twin of _detect_amd_gfx_codes(dedup=False).
 _amd_ordered_gfx_devices() {
     _ensure_rocm_probe_env
     command -v rocminfo >/dev/null 2>&1 || return 0
     (unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES HSA_OVERRIDE_GFX_VERSION; rocminfo 2>/dev/null) \
         | _rocminfo_gpu_records | sed 's/|.*$//' | awk 'NF'
 }
-# Ignores CUDA_VISIBLE_DEVICES; decision shared with install.ps1, setup.ps1, install_python_stack.py.
 _nvidia_cu126_verdict() {
     if [ -n "${2:-}" ]; then
         _ncv_caps=$2
@@ -5589,7 +5168,6 @@ _cap_cuda_family_for_pre_turing() {
     printf '%s\n' "$1"
 }
 
-# Sources return 0 (set -e) and probes are bounded so a wedged tool cannot hang install.
 _rocm_tag_from_amd_smi() {
     command -v amd-smi >/dev/null 2>&1 || return 0
     _run_bounded amd-smi version 2>/dev/null | awk -F'ROCm version: ' \
@@ -5630,7 +5208,6 @@ _rocm_tag_from_hipconfig() {
 
 _rocm_tag_from_dpkg() {
     command -v dpkg-query >/dev/null 2>&1 || return 0
-    # Require "installed" status: removed-but-not-purged packages still report a version.
     { _run_bounded dpkg-query -W -f='${Package} ${Status} ${Version}\n' rocm-core libhsa-runtime64-1 2>/dev/null || true; } \
         | awk '
             $4 == "installed" && $5 != "" {
@@ -5650,7 +5227,6 @@ _rocm_tag_from_dpkg() {
 
 _rocm_tag_from_rpm() {
     command -v rpm >/dev/null 2>&1 || return 0
-    # Bounded: rpm -q can hang on stale db locks or dnf.
     _rt_ver=$(_run_bounded rpm -q --qf '%{VERSION}\n' rocm-core rocm-runtime rocm-hip 2>/dev/null \
         | awk '/^[0-9]/{print}') || return 0
     [ -n "$_rt_ver" ] || return 0
@@ -5671,7 +5247,6 @@ _highest_rocm_tag() {
     '
 }
 
-# Take the highest source, not the first: split packaging ships stale components (#8402).
 
 _ROCM_TAG_MEMO=""
 _detect_rocm_version_tag() {
@@ -5685,7 +5260,6 @@ _detect_rocm_version_tag() {
         _rocm_tag_from_dpkg
         _rocm_tag_from_rpm
     } 2>/dev/null) || _rt_readings=""
-    # ROCm 10 versions HIP on its own 7.x line, so hipconfig only counts below 10.
     if ! printf '%s\n' "$_rt_readings" | grep -q '^rocm[1-9][0-9][0-9]*\.'; then
         _rt_hip=$(_rocm_tag_from_hipconfig 2>/dev/null) || _rt_hip=""
         [ -n "$_rt_hip" ] && _rt_readings=$(printf '%s\n%s' "$_rt_readings" "$_rt_hip")
@@ -5705,7 +5279,6 @@ _detect_rocm_version_tag() {
     printf '%s\n' "$_rt_best"
 }
 
-# Floors automatic generic picks to the bitsandbytes ABI; explicit and legacy leaf mapping stays.
 _ROCM_BNB_GENERIC_FLOOR_TAG="rocm6.4"
 _rocm_bnb_compatible_generic_tag() {
     case "$1" in
@@ -5718,14 +5291,12 @@ _rocm_bnb_compatible_generic_tag() {
     esac
 }
 
-# Mirrors Get-TorchIndexUrl in install.ps1.
 get_torch_index_url() {
     _AMD_REFUSED_IGPU=""
     _AMD_REQUEST_TARGET_GFX=""
     _AMD_REQUEST_TARGET_SOURCE=""
     _base="${UNSLOTH_PYTORCH_MIRROR:-https://download.pytorch.org/whl}"
     _base="${_base%/}"
-    # An explicit override skips ALL GPU probing.
     _url="${UNSLOTH_TORCH_INDEX_URL:-}"
     _url="${_url#"${_url%%[![:space:]]*}"}"; _url="${_url%"${_url##*[![:space:]]}"}"
     if [ -n "$_url" ]; then
@@ -5750,7 +5321,6 @@ get_torch_index_url() {
             _smi="/usr/bin/nvidia-smi"
         fi
     fi
-    # Here too: UNSLOTH_TORCH_BACKEND=cuda would make _ensure_rocm_torch return early (#10450).
     if [ "$_nvidia_detected" -eq 1 ] && _rocm_torch_explicitly_requested && \
        _amd_request_has_a_wheel_route nvidia; then
         echo "[INFO] UNSLOTH_FORCE_ROCM_TORCH is set (or remembered from an earlier run) and an AMD GPU is present -- selecting ROCm PyTorch over CUDA." >&2
@@ -5780,25 +5350,20 @@ get_torch_index_url() {
                 echo "[WARN] AMD GPU detected but rocminfo/amd-smi can't read its gfx arch -- inferring $_amd_inferred_gfx from hardware IDs." >&2
                 echo "$_base/cpu"; return
             fi
-            # Same deferral when only KFD names the arch; the reroute reads it too.
             _amd_kfd_gfx=$(_amd_kfd_sole_index_arch 2>/dev/null) || _amd_kfd_gfx=""
             if [ -n "$_amd_kfd_gfx" ]; then
                 echo "[WARN] AMD GPU detected but rocminfo/amd-smi can't read its gfx arch -- the kernel driver (KFD) reports $_amd_kfd_gfx." >&2
                 echo "$_base/cpu"; return
             fi
-            # Arches without wheels (#8529): advice only, same CPU index; gfx1153 needs no name match.
             if { [ "${_amd_inferred_gfx:-}" = gfx1153 ] && _amd_unsup_gfx=gfx1153; } || \
                _amd_unsup_gfx=$(_infer_linux_unsupported_amd_gfx_arch 2>/dev/null); then
-                # Name only this card: another AMD GPU here may have wheels.
                 echo "[WARN] AMD GPU detected ($_amd_unsup_gfx) -- Unsloth has no ROCm PyTorch wheels for that arch, installing CPU PyTorch." >&2
                 echo "[WARN] This is expected on this GPU; repairing rocminfo/amd-smi or setting UNSLOTH_ROCM_GFX_ARCH will not give it ROCm PyTorch." >&2
-                # `export` is load-bearing: a bare assignment never reaches the re-run (#8458).
                 if [ "$_amd_unsup_gfx" = gfx1153 ]; then
                     echo "[INFO] GGUF chat still uses this GPU: a llama.cpp ROCm build when one covers gfx1153 or hipcc can build it, otherwise the Vulkan build." >&2
                 else
                     echo "[INFO] GGUF chat can still use this GPU through Vulkan: export UNSLOTH_LLAMA_CPP_BACKEND=vulkan and re-run this installer (it selects the llama.cpp bundle at install time)." >&2
                 fi
-                # Only arches TheRock builds; untested, nothing routes here on its own.
                 if _amd_therock_extra=$(_therock_device_extra_for_gfx "$_amd_unsup_gfx" 2>/dev/null); then
                     echo "[INFO] Untested: AMD's TheRock publishes nightly $_amd_unsup_gfx wheels. To try them, export both and re-run:" >&2
                     echo "[INFO]   export UNSLOTH_TORCH_INDEX_URL='$THEROCK_MIRROR'" >&2
@@ -5810,11 +5375,9 @@ get_torch_index_url() {
             echo "[WARN] For GPU PyTorch, install or repair rocminfo/amd-smi (e.g. sudo pacman -S rocm-hip-sdk) and re-run this installer." >&2
             echo "$_base/cpu"; return
         fi
-        # Only measured-miscompute archs (gfx1033, not gfx906/other gfx103x, #7277) go to CPU, even on mixed hosts.
         _amd_gfx_gate_probe=$(_probe_amd_gfx_arch physical 2>/dev/null || true)
         [ -n "$_amd_gfx_gate_probe" ] || _amd_gfx_gate_probe=$(_kfd_gfx_targets 2>/dev/null || true)
         if [ -z "$_amd_gfx_gate_probe" ] && [ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]; then
-            # Only the HSA override, not UNSLOTH_ROCM_GFX_ARCH, which declares an arch (#7301).
             echo "[WARN] HSA_OVERRIDE_GFX_VERSION is set and this host cannot confirm its real arch (no unspoofed rocminfo, amd-smi or KFD topology)." >&2
             echo "[WARN] Installing CPU-only PyTorch rather than trusting the spoofed name: gfx1033 (Van Gogh) computes incorrect results under ROCm (studio/ROCM_RDNA2_APU.md)." >&2
             echo "[WARN] Unset HSA_OVERRIDE_GFX_VERSION so the arch can be read, or pin UNSLOTH_TORCH_INDEX_URL to choose deliberately." >&2
@@ -5830,7 +5393,6 @@ get_torch_index_url() {
         case "${_AMD_REQUEST_TARGET_GFX:-}" in
             ""|gfx1033) : ;;
             *)
-                # if/fi, not `[ ... ] &&`: a failing last test would abort under set -e.
                 if [ "${_AMD_REQUEST_TARGET_SOURCE:-}" = probe ]; then
                     _amd_gfx_bad_arch=false
                 fi
@@ -5842,20 +5404,12 @@ get_torch_index_url() {
             echo "[WARN] Details: studio/ROCM_RDNA2_APU.md. Override with UNSLOTH_TORCH_INDEX_URL if you want ROCm anyway." >&2
             echo "$_base/cpu"; return
         fi
-        # end of the miscomputing-arch gate -- tests/sh/test_rocm_bad_arch_gate.sh lifts
-        # the block between the header comment above and this line, so keep both exact.
-        # RDNA 1 / Polaris / gfx1153 / gfx90c (Renoir-Barcelo iGPU) read fine and still have no wheels: no pytorch.org tag and no
-        # AMD per-arch index carries their kernels (at most the opt-in multi-arch index does), so the generic tag below installed a multi-GB
-        # torch that crashes on its first GPU op (#8529). Only when EVERY probed arch is one, so
-        # a covered peer keeps its wheels. A readable HSA_OVERRIDE_GFX_VERSION is the arch the
-        # runtime runs, whatever amd-smi reads, so it alone is judged unless an arch is declared.
         _amd_unsup_src="$_amd_gfx_probe"
         _amd_hsa_gfx=$(_hsa_override_gfx_arch "${HSA_OVERRIDE_GFX_VERSION:-}" 2>/dev/null) || _amd_hsa_gfx=""
         [ -n "$_amd_hsa_gfx" ] && [ -z "${UNSLOTH_ROCM_GFX_ARCH:-}" ] && _amd_unsup_src="$_amd_hsa_gfx"
         _amd_unsup_all=$(printf '%s\n' "$_amd_unsup_src" | sed 's/:.*$//' | tr '[:upper:]' '[:lower:]' \
             | awk 'NF { if ($1 !~ /^gfx(1010|1011|1012|1153|803|90c)$/) bad = 1; else if (!seen[$1]++) l = l (l ? ", " : "") $1 }
                    END { if (!bad && l != "") print l }')
-        # gfx90c ROCm torch runs via HSA_OVERRIDE_GFX_VERSION=9.0.0, so updates keep it.
         if [ "$_amd_unsup_all" = gfx90c ]; then
             case "${_PREV_TORCH_VER:-}" in
                 *+rocm*)
@@ -5899,7 +5453,6 @@ get_torch_index_url() {
                     echo "[WARN]   UNSLOTH_TORCH_INDEX_URL=<full index URL>   (takes precedence, used verbatim)" >&2
                     echo "$_base/cpu"; return ;;
             esac
-            # Leading ( on every arm: bash 3.2 ends $(...) at a bare `)`.
             _rocm_index=$(case "$_rocm_tag" in
                 (rocm6.0|rocm6.0.*) echo "$_base/rocm6.0" ;;
                 (rocm6.1|rocm6.1.*) echo "$_base/rocm6.1" ;;
@@ -5915,14 +5468,12 @@ get_torch_index_url() {
                     echo "$_base/rocm7.2" ;;
             esac)
             _rocm_selected_tag=${_rocm_index##*/}
-            # Floor 6.0-6.3 to rocm6.4 for bitsandbytes (#10273), except sole gfx906; dedupe arches first.
             _bnb_floor_gfx=$(printf '%s\n' "$_amd_gfx_probe" \
                 | sed 's/:.*$//' | tr -d '[:blank:]' | awk 'NF && !seen[$0]++')
             case "$_bnb_floor_gfx" in
                 (gfx906) : ;;
                 (*) _rocm_index="$_base/$(_rocm_bnb_compatible_generic_tag "$_rocm_selected_tag")" ;;
             esac
-            # No UNSLOTH_TORCH_INDEX_FAMILY hint: newer leaves have nothing inside _TORCH_CEILING (#10657).
             if [ "$_rocm_tag" != "$_rocm_selected_tag" ]; then
                 echo "[INFO] No validated PyTorch for ROCm ${_rocm_tag#rocm}; capping to the $_rocm_selected_tag index (its wheels bundle their own runtime, so this is expected)." >&2
             fi
@@ -5976,7 +5527,6 @@ get_torch_index_url() {
             _cuda_from_driver=1
         fi
     fi
-    # Jetson below CUDA 13: SBSA wheels see no GPU (#4856). Inline as tests extract this function.
     if { [ -e /etc/nv_tegra_release ] || grep -qa 'nvidia,tegra' /proc/device-tree/compatible 2>/dev/null; } && \
        { [ -z "$_cuda_ver" ] || [ "${_cuda_ver%%.*}" -lt 13 ]; }; then
         echo "[WARN] NVIDIA Jetson (Tegra) detected${_cuda_ver:+ with CUDA $_cuda_ver}: the generic aarch64 CUDA PyTorch wheels do not run on it -- installing CPU-only PyTorch." >&2
@@ -6008,7 +5558,6 @@ get_torch_index_url() {
     echo "$_base/$_cuda_tag"
 }
 
-# The xpu arm is load-bearing: without it +xpu reads as cpu and reinstalls every run.
 _torch_flavor_tag() {
     case "$1" in
         *+cu[0-9]*) printf '%s\n' "$1" | sed -n 's/.*+\(cu[0-9][0-9]*\).*/\1/p' ;;
@@ -6021,7 +5570,6 @@ _torch_flavor_tag() {
 }
 
 _torch_index_url_leaf() {
-    # The RX 9000 route: AMD's multi-arch index in place of the gfx120X-all family.
     if [ -n "${_RX9000_INDEX_URL:-}" ] && [ "$1" = "$_RX9000_INDEX_URL" ]; then
         printf 'gfx120x-all'
         return
@@ -6041,7 +5589,6 @@ _torch_index_url_is_rocm() {
     esac
 }
 
-# HIP reads CUDA_VISIBLE_DEVICES when HIP_VISIBLE_DEVICES is unset, so "" hides AMD.
 _warn_if_cuda_mask_hides_amd() {
     _cvd_hides_nvidia || return 0
     [ -z "${HIP_VISIBLE_DEVICES+x}" ] || return 0
@@ -6106,7 +5653,6 @@ _cu130_torch213_route() {
     [ "$(_pypi_unsloth_admits_torch "${_CU130_NEW_INSTALL_FLOOR:-2.14.1}")" = "yes" ] && echo "yes" || echo "no"
 }
 
-# New installs only: torch 2.13/2.14 have no cp313t wheel; kernel wheels need glibc 2.35.
 _cu130_torch213_host_ok() {
     _cth_gil=$("$VENV_DIR/bin/python" -c "import sysconfig; print('gil-disabled' if sysconfig.get_config_var('Py_GIL_DISABLED') else 'gil-enabled')" 2>/dev/null || echo "")
     [ "$_cth_gil" = "gil-enabled" ] || { echo "no"; return; }
@@ -6114,7 +5660,6 @@ _cu130_torch213_host_ok() {
     [ "$_cth_glibc" -ge 35 ] 2>/dev/null && echo "yes" || echo "no"
 }
 
-# No network: this alone sets the preservation window, so a PyPI outage cannot downgrade.
 _cu130_torch213_platform() {
     [ "$(_torch_index_url_leaf "$1")" = "cu130" ] || { echo "no"; return; }
     case "$OS" in linux|wsl) ;; *) echo "no"; return ;; esac
@@ -6123,7 +5668,6 @@ _cu130_torch213_platform() {
     [ "$_ctr_py" = "3.13" ] && echo "yes" || echo "no"
 }
 
-# Local check only; it alone sets the preservation window.
 _macos_torch213_platform() {
     [ "$(_torch_index_url_leaf "$1")" = "cpu" ] || { echo "no"; return; }
     [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ] || { echo "no"; return; }
@@ -6131,13 +5675,11 @@ _macos_torch213_platform() {
     case "$_mtr_py" in 3.10|3.11|3.12|3.13|3.14) echo "yes" ;; *) echo "no" ;; esac
 }
 
-# Index to reinstall torch 2.15/2.16 from ($1 version, $2 host index), or "". cu130 stops at 2.14.
 _newer_torch_index() {
     case "${1%%+*}" in 2.15.[0-9]|2.16.[0-9]) ;; *) echo ""; return ;; esac
     _nti_base="${2%/*}"
     case "$(_torch_index_url_leaf "$2"):$1" in
         cu130:*+cu132) echo "$_nti_base/cu132" ;;
-        # cu135 has no torchaudio; cu134 has the same torch release.
         cu130:*+cu134|cu130:*+cu135) echo "$_nti_base/cu134" ;;
         cu132:*+cu13*|cu134:*+cu13*|cpu:*+cpu) echo "$2" ;;
         cpu:*+*) echo "" ;;
@@ -6152,7 +5694,6 @@ _macos_product_major() {
     case "$_mpm" in ''|*[!0-9]*) echo "" ;; *) echo "$_mpm" ;; esac
 }
 
-# New installs only: torch 2.13's macOS wheels are macosx_14_0, with no cp313t build.
 _macos_torch213_host_ok() {
     _mth_major=$(_macos_product_major)
     [ -n "$_mth_major" ] && [ "$_mth_major" -ge 14 ] 2>/dev/null || { echo "no"; return; }
@@ -6160,7 +5701,6 @@ _macos_torch213_host_ok() {
     [ "$_mth_gil" = "gil-enabled" ] && echo "yes" || echo "no"
 }
 
-# Prints "yes" or why not. `studio update` runs the installed release's setup, which would downgrade newer torch.
 _pypi_unsloth_admits_torch() {
     _pua_off=$(printf '%s' "${UV_OFFLINE:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     case "$_pua_off" in 1|t|true|y|yes|on) echo "offline mode is on (UV_OFFLINE)"; return ;; esac
@@ -6179,7 +5719,6 @@ _pypi_unsloth_admits_torch() {
         _pua_none="UNSLOTH_PYPI_JSON_URL did not answer"
     else
         set -- "$1" "https://pypi.org/pypi/unsloth/json"
-        # uv installs from the mirror the fallback picked, so ask it first. Its /pypi/unsloth/json is a copy from 2024.
         case "${_uv_index_by_user:-}:${UV_DEFAULT_INDEX:-}" in
             no:*/pypi/web/simple)
                 set -- "$1" "${UV_DEFAULT_INDEX%/simple}/json/unsloth" "$2"
@@ -6193,13 +5732,10 @@ want, urls = sys.argv[1], sys.argv[2:]
 def rel(v):
     return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) + (0,) * (3 - len(re.findall(r"\d+", v)[:3]))
 def late(*_):
-    # Not an OSError: the connect loop would take that for one dead address and go on.
     raise RuntimeError("deadline")
 signal.signal(signal.SIGALRM, late)
 def fetch(url):
-    # The mirror answers 403 without a User-Agent.
     req = urllib.request.Request(url, headers = {"User-Agent": "unsloth-installer", "Accept-Encoding": "gzip"})
-    # The socket timeout restarts with every packet; the alarm bounds headers and body together.
     signal.alarm(15)
     try:
         with urllib.request.urlopen(req, timeout = 15) as r:
@@ -6245,7 +5781,6 @@ _torch_route_open() {
     return 1
 }
 
-# torchaudio 2.11 is the last release (stable ABI), so newer torch minors pair with it.
 _torchaudio_for_torch_minor() {
     if [ "$1" -ge 12 ] 2>/dev/null; then
         echo "torchaudio==2.11.*"
@@ -6271,7 +5806,6 @@ _previous_torch_pin() {
 
 THEROCK_MIRROR="${UNSLOTH_THEROCK_MIRROR:-https://rocm.nightlies.amd.com/whl-multi-arch/}"
 
-# Only arches Unsloth's indexes miss; TheRock has no gfx803 target or device-gfx90c extra.
 _therock_device_extra_for_gfx() {
     case "$1" in
         gfx1010|gfx1011|gfx1012|gfx1153) echo "device-$1" ;;
@@ -6304,10 +5838,8 @@ _install_torch_default_index() {
         case "$_itdi_base" in
             2.*)
                 _itdi_tv="torchvision==0.$((_itdi_minor + 15)).*"
-                # torchvision 0.29.2 is the build for every torch from 2.15 on; there is no 0.30.
                 [ "$_itdi_minor" -lt 15 ] || _itdi_tv="torchvision>=0.29.2,<0.30.0"
                 _itdi_ta=$(_torchaudio_for_torch_minor "$_itdi_minor")
-                # RX 9000: 2.11.0.2 is built for another ROCm than its torch and does not load.
                 [ -z "${_RX9000_INDEX_URL:-}" ] || _itdi_ta="$TORCHAUDIO_CONSTRAINT"
                 ;;
         esac
@@ -6343,7 +5875,6 @@ _expected_torch_flavor_tag() {
     esac
 }
 
-# xpu reads the version from disk: `import torch` can hang on a wedged Intel driver.
 _installed_torch_version_for_tag() {
     if [ "$1" = "xpu" ]; then
         for _itv in "$VENV_DIR"/lib/python*/site-packages/torch/version.py; do
@@ -6457,7 +5988,6 @@ print('cp{}{}'.format(sys.version_info.major, sys.version_info.minor))
         _RADEON_LISTING=$(wget -qO- --timeout=20 "$_RADEON_BASE_URL" 2>/dev/null) || _radeon_rc=$?
     fi
     [ "$_radeon_rc" -eq 0 ] || _RADEON_LISTING=""
-    # Only 404/410 mean no such release; curl and wget exit codes also cover other errors.
     case "$_radeon_http" in
         404|410) [ "$_RADEON_HOST_ANSWERED" = inconclusive ] || _RADEON_HOST_ANSWERED=true ;;
         *) [ -n "$_RADEON_LISTING" ] || _RADEON_HOST_ANSWERED=inconclusive ;;
@@ -6477,25 +6007,17 @@ _pick_radeon_wheel() {
             {
                 line = $0
                 while (match(line, /href="[^"]*"/)) {
-                    # Strip the leading href=" (6 chars) and trailing " (1 char)
                     url = substr(line, RSTART + 6, RLENGTH - 7)
                     line = substr(line, RSTART + RLENGTH)
 
-                    # Extract basename, strip query / fragment
                     n = split(url, p, "/")
                     base = p[n]
                     sub(/[?#].*/, "", base)
 
                     prefix = pkg "-" ver_prefix
-                    # Match cpXY-cpXY or cpXY-abi3 with any linux x86_64
-                    # platform tag (linux_x86_64, manylinux_2_28_x86_64,
-                    # manylinux2014_x86_64, etc.)
                     if (substr(base, 1, length(prefix)) == prefix &&
                             index(base, "-" tag "-") > 0 &&
                             match(base, /x86_64\.whl$/)) {
-                        # Extract the version component (first
-                        # dotted-number run) and pad each piece so a
-                        # plain lexical comparison gives us the newest.
                         if (match(base, /[0-9]+\.[0-9]+(\.[0-9]+)?/)) {
                             ver = substr(base, RSTART, RLENGTH)
                             m = split(ver, v, ".")
@@ -6518,7 +6040,6 @@ _pick_radeon_wheel() {
     esac
 }
 
-# Can torch $1 torch.compile on cpXY $2? Dynamo got 3.13 in torch 2.6, 3.14 in 2.10.
 _radeon_torch_compiles_for_pytag() {
     case "$2" in
         cp313) _rtc_need=6 ;;
@@ -6535,11 +6056,9 @@ _radeon_torch_compiles_for_pytag() {
     [ "$_rtc_major" -eq 2 ] && [ "$_rtc_minor" -ge "$_rtc_need" ]
 }
 
-# ROCm-on-WSL bootstrap for Strix Halo (gfx1151): idempotent, best-effort, no-op without librocdxg.
 _rocm_wsl_dropin_stale() {
     grep -qF 'lib:${LD_LIBRARY_PATH:-}' /etc/profile.d/unsloth-rocm-wsl.sh 2>/dev/null
 }
-# _ROCM_WSL_HELPER_REF's helper can predate the fix and leave the old ~/.bashrc line.
 _repair_rocm_wsl_bashrc() {
     [ -n "${HOME:-}" ] && grep -qF 'lib:${LD_LIBRARY_PATH:-}' "${HOME}/.bashrc" 2>/dev/null || return 0
     sed --follow-symlinks -i '/^# >>> Unsloth ROCm-on-WSL/,/^# <<< Unsloth ROCm-on-WSL/ s#lib:\${LD_LIBRARY_PATH:-}#lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}#' "${HOME}/.bashrc" 2>/dev/null || true
@@ -6555,11 +6074,9 @@ _persist_rocm_wsl_dropin() {
     export LD_LIBRARY_PATH="${_rw_rocm}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     if [ -r /etc/profile.d/unsloth-rocm-wsl.sh ]; then
         _rocm_wsl_dropin_stale || return 0
-        # An old drop-in left a trailing ':' (the cwd) on an empty LD_LIBRARY_PATH.
         _rw_fix='s#lib:\${LD_LIBRARY_PATH:-}#lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}#'
         if [ "$(id -u)" = "0" ]; then
             sed --follow-symlinks -i "$_rw_fix" /etc/profile.d/unsloth-rocm-wsl.sh 2>/dev/null || true
-        # Never prompt unexplained; no prompt under --tauri, whose background process group would stop.
         elif ! { command -v sudo >/dev/null 2>&1 && {
             sudo -n sed --follow-symlinks -i "$_rw_fix" /etc/profile.d/unsloth-rocm-wsl.sh </dev/null >/dev/null 2>&1 ||
                 { [ "${TAURI_MODE:-false}" != true ] && _can_read_tty &&
@@ -6606,10 +6123,8 @@ _maybe_bootstrap_rocm_wsl() {
 
     if [ -e /opt/rocm/lib/librocdxg.so ] || [ -e /opt/rocm/lib64/librocdxg.so ]; then
         if [ -r /etc/profile.d/unsloth-rocm-wsl.sh ] && ! _rocm_wsl_dropin_stale; then
-            # shellcheck disable=SC1091
             . /etc/profile.d/unsloth-rocm-wsl.sh || true
         else
-            # The env drop-in is missing or stale.
             _persist_rocm_wsl_dropin
         fi
         _repair_rocm_wsl_bashrc
@@ -6622,9 +6137,7 @@ _maybe_bootstrap_rocm_wsl() {
     substep "Setting up ROCm-on-WSL (ROCm 7.2 + librocdxg) automatically to enable this GPU."
     substep "One-time, uses sudo and a large download. (skip: re-run with UNSLOTH_SKIP_ROCM_WSL_SETUP=1)"
 
-    # Pinned SHA, never a branch: helper runs unattended under sudo. A local copy counts only with --local.
     _ROCM_WSL_HELPER_REF="8f3d1c01e6c543f45f9a698f45bc48b5a262c928"
-    # librocdxg pin (v1.2.2), forwarded to the helper. The ref IS the commit, so an older helper that ignores the SHA still resolves this exact revision: its `--branch <sha>` attempt fails and the full clone plus checkout land on it. Kept equal to the helper's defaults; a test enforces that. A user-set ref wins and, with no SHA of its own, turns the helper's check off rather than failing against our pin.
     _rw_dxg_ref="${UNSLOTH_LIBROCDXG_REF:-}"
     _rw_dxg_sha="${UNSLOTH_LIBROCDXG_SHA:-}"
     if [ -z "$_rw_dxg_ref" ]; then
@@ -6637,7 +6150,6 @@ _maybe_bootstrap_rocm_wsl() {
     _rw_helper="${_REPO_ROOT:-.}/scripts/install_rocm_wsl_strixhalo.sh"
     _rw_tmp=""
     if [ "$_REPO_IS_CHECKOUT" != "1" ] || [ ! -r "$_rw_helper" ]; then
-        # Never a fixed /tmp name: this runs elevated and another user could own it.
         if ! _rw_tmp="$(mktemp 2>/dev/null)" || [ -z "$_rw_tmp" ]; then
             substep "Could not create a private temp file for the ROCm-on-WSL helper; using CPU fallback." "$C_WARN"
             return 0
@@ -6651,7 +6163,6 @@ _maybe_bootstrap_rocm_wsl() {
         fi
     fi
 
-    # Run only a helper declaring the contract, so a missing pinned ref fails closed.
     if ! grep -q "^UNSLOTH_ROCM_WSL_HELPER_CONTRACT=2$" "$_rw_helper" 2>/dev/null; then
         substep "ROCm-on-WSL helper predates the pinned-source check; using CPU fallback." "$C_WARN"
         [ -n "$_rw_tmp" ] && rm -f "$_rw_tmp"
@@ -6664,7 +6175,6 @@ _maybe_bootstrap_rocm_wsl() {
         substep "Enable the GPU from the desktop app (or set UNSLOTH_ROCM_WSL_AUTO=1)." "$C_WARN"
         _rw_go=0
     fi
-    # sudo prompts on the terminal whatever stdin is, so the helper would hang for a password.
     if [ "$_rw_go" = "1" ] && [ "${_UNATTENDED:-false}" = true ] && [ "$(id -u)" != "0" ] &&
         ! sudo -n -k true </dev/null >/dev/null 2>&1; then
         substep "Nobody is there to type the sudo password it needs; using CPU fallback. Re-run in a terminal to enable this GPU." "$C_WARN"
@@ -6676,10 +6186,8 @@ _maybe_bootstrap_rocm_wsl() {
            UNSLOTH_LIBROCDXG_REF="$_rw_dxg_ref" UNSLOTH_LIBROCDXG_SHA="$_rw_dxg_sha" \
            bash "$_rw_helper"; then
             if [ -r /etc/profile.d/unsloth-rocm-wsl.sh ] && ! _rocm_wsl_dropin_stale; then
-                # shellcheck disable=SC1091
                 . /etc/profile.d/unsloth-rocm-wsl.sh || true
             else
-                # The pinned helper may write the old drop-in: rewrite it and export here.
                 _persist_rocm_wsl_dropin
             fi
             _repair_rocm_wsl_bashrc
@@ -6701,7 +6209,6 @@ if [ -n "$_ti_url_trim" ] || [ -n "$_ti_family_trim" ]; then
 fi
 [ "$_torch_index_pinned" = true ] || _maybe_bootstrap_rocm_wsl || true
 
-# mktemp -d, never $$: a predictable /tmp path can be pre-created as a symlink.
 _ROCM_TAG_MEMO_DIR=$(mktemp -d "${TMPDIR:-/tmp}/unsloth-rocm.XXXXXX" 2>/dev/null) \
     && _ROCM_TAG_MEMO="$_ROCM_TAG_MEMO_DIR/tag" || _ROCM_TAG_MEMO=""
 _LSPCI_MEMO=""
@@ -6722,11 +6229,9 @@ if [ "$_torch_index_pinned" = false ] && [ "$SKIP_TORCH" = false ]; then
 fi
 TORCH_INDEX_URL=$(get_torch_index_url)
 
-# No runtime or unreadable ROCm version: reroute inferable gfx to AMD wheels (#7301, #7314); unsupported: cpu.
 
 _amd_no_rocm_version_reroute=false
 _amd_probed_gfx_first=""
-# Read first: a closed node is invisible to probes (#10466). `|| true` guards set -e.
 _closed_amd_nodes="$(_amd_nodes_closed_to_this_user || true)"
 case "$TORCH_INDEX_URL" in
     */cpu)
@@ -6752,7 +6257,6 @@ case "$TORCH_INDEX_URL" in
                 _amd_reroute_target="${_AMD_REQUEST_TARGET_GFX:-}"
             fi
             _amd_reroute_bad_arch=false
-            # A measured-bad arch anywhere disqualifies the whole family (gfx1033 shares gfx103X-all).
             case " $(printf '%s\n' "$_amd_probe_out" | sed 's/:.*$//' \
                      | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')" in
                 *" gfx1033 "*) _amd_reroute_bad_arch=true ;;
@@ -6798,12 +6302,10 @@ if [ "$_torch_index_pinned" = false ] && [ "$SKIP_TORCH" = false ] && \
             _linux_inferred_gfx=$(_infer_linux_amd_gfx_arch 2>/dev/null || true)
             _linux_inferred_gfx=$(_amd_sole_index_arch "$_linux_inferred_gfx") \
                 || _linux_inferred_gfx=""
-            # pci.ids too old to name the card ("Device [1002:7590]"): take KFD's arch, never over a declared one.
             _amd_kfd_spoof=""
             if [ -z "$_linux_inferred_gfx" ] && [ -z "${UNSLOTH_ROCM_GFX_ARCH:-}" ] && \
                [ "${_amd_no_rocm_version_reroute:-false}" != true ]; then
                 _linux_inferred_gfx=$(_amd_kfd_sole_index_arch 2>/dev/null) || _linux_inferred_gfx=""
-                # KFD ignores the HSA override, so a mismatch is a spoof the wheels cannot serve.
                 _amd_kfd_hsa=$(_hsa_override_gfx_arch "${HSA_OVERRIDE_GFX_VERSION:-}")
                 if [ -n "$_linux_inferred_gfx" ] && [ -n "$_amd_kfd_hsa" ] && \
                    [ "$_amd_kfd_hsa" != "$_linux_inferred_gfx" ]; then
@@ -6813,8 +6315,6 @@ if [ "$_torch_index_pinned" = false ] && [ "$SKIP_TORCH" = false ] && \
             if [ "${_amd_no_rocm_version_reroute:-false}" = true ]; then
                 _linux_inferred_gfx="${_amd_probed_gfx_first:-}"
             fi
-            # Re-check the gfx1033 gate here: this reroute can bypass it. Also unset UNSLOTH_ROCM_GFX_ARCH
-            # so setup.sh does not request a HIP build. Keyed on the physical inventory.
             _amd_reroute_physical=$(_probe_amd_gfx_arch physical 2>/dev/null || true)
             [ -n "$_amd_reroute_physical" ] || _amd_reroute_physical=$(_kfd_gfx_targets 2>/dev/null || true)
             case " $(printf '%s\n' "$_amd_reroute_physical" | sed 's/:.*$//' \
@@ -6899,7 +6399,6 @@ fi
 if [ "$SKIP_TORCH" = false ]; then
     _warn_if_cuda_mask_hides_amd "$TORCH_INDEX_URL"
 fi
-# Export the resolved torch backend ("cuda", "rocm", "xpu" or "cpu") so setup.sh and install_python_stack.py know what was chosen here and can skip ROCm-specific repair steps. Classify on the FINAL path segment only: a custom UNSLOTH_PYTORCH_MIRROR whose base path happens to contain "rocm" or "gfx" must not mislabel a cu*/cpu index as ROCm (radeon repo URLs end in rocm-rel-X.Y/, Strix overrides in gfxNNNN/, so the trailing slash is stripped first). Lowercase the leaf so every gfx*/rocm*/cu* arm matches regardless of case (the canonical AMD RDNA4 leaf is gfx120X-all). CUDA is branded only on a real cu[0-9]* leaf, so a mirror leaf (/current) does NOT commit a CUDA backend; an unknown leaf leaves the var unset so the stack probes the GPU. Query and fragment are dropped first, then ALL trailing slashes, in lockstep with the shared _torch_index_url_leaf extractor.
 _torch_index_leaf="${TORCH_INDEX_URL%%\?*}"
 _torch_index_leaf="${_torch_index_leaf%%#*}"
 while [ -n "$_torch_index_leaf" ] && [ "${_torch_index_leaf%/}" != "$_torch_index_leaf" ]; do
@@ -6919,12 +6418,9 @@ case "$_torch_index_leaf" in
     cpu)        export UNSLOTH_TORCH_BACKEND="cpu"  ;;
     cu[0-9]*)   export UNSLOTH_TORCH_BACKEND="cuda" ;;
     xpu)        export UNSLOTH_TORCH_BACKEND="xpu"  ;;
-    # Unknown leaf: unset so a stale value cannot leak and the stack probes the GPU.
     *)          unset UNSLOTH_TORCH_BACKEND ;;
 esac
 
-# Derived from the index this script RESOLVED, which on a GPU-less machine is "cpu" whether or not anyone asked. Without the marker every ordinary Linux CPU install is recorded as a deliberate choice, and a machine that later gains a GPU is never offered the repair. Only when the stated family SURVIVED the resolution: the case above has already overwritten the variable, so a caller who said "cuda" on a machine with no visible GPU now carries the resolved "cpu", and treating that as stated would deny that host the repair for good if the GPU ever became visible.
-# The XPU opt-out on a host the Intel route would otherwise take is a deliberate CPU choice.
 _xpu_opted_out=false
 if [ "${UNSLOTH_TORCH_BACKEND:-}" = cpu ] && [ "${UNSLOTH_DISABLE_XPU_AUTO:-0}" = 1 ] &&
    _intel_xpu_gpu_id >/dev/null 2>&1 && ! _amd_hardware_corroborated; then
@@ -6950,7 +6446,6 @@ case "$_torch_index_leaf" in
         TORCHVISION_CONSTRAINT="torchvision>=0.26.0,<0.27.0"
         TORCHAUDIO_CONSTRAINT="torchaudio>=2.11.0,<2.12.0"
         ;;
-    # Floor 2.6: unsloth/models/_utils.py raises at import for an XPU device below it.
     xpu)
         TORCH_CONSTRAINT="torch>=2.6,<2.11.0"
         TORCHVISION_CONSTRAINT="torchvision>=0.21,<0.26.0"
@@ -6981,7 +6476,6 @@ _rocm_leaf_below() {
     if [ "$_maj" -eq "$2" ] && [ "$_min" -lt "$3" ]; then return 0; fi
     return 1
 }
-# Mirrors _installed_rocm_wheel_is_below in studio/install_python_stack.py.
 _venv_torch_amd_family() {
     "$1" -I -c 'import re
 from importlib import metadata
@@ -7002,10 +6496,8 @@ _venv_torch_rocm_below() {
     _rocm_leaf_below "$_vtr_leaf" "$2" "$3"
 }
 
-# Strix Halo / Strix Point: gfx1151/gfx1150 need torch 2.11+rocm7.13 from repo.amd.com (#7264).
 case "$_torch_index_leaf" in
     rocm[0-9]*)
-        # Re-declared because test_rocm_support.py lifts this arm out whole (set -u).
         _gfx_rocm64_target=false
         _gfx_rocm64_floor_maj=""
         _gfx_rocm64_floor_min=""
@@ -7032,7 +6524,6 @@ case "$_torch_index_leaf" in
                 [ -n "$_gfx_all" ] && _gfx_probe=amd-smi
             fi
         fi
-        # A mask hiding every agent still lands here; re-probe unmasked. ${VAR+x}: set-but-empty hides all.
         if [ -z "$_gfx_all" ] && [ -n "${ROCR_VISIBLE_DEVICES+x}${HIP_VISIBLE_DEVICES+x}" ]; then
             if command -v rocminfo >/dev/null 2>&1; then
                 _gfx_all=$( (unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES; rocminfo 2>/dev/null) | _rocminfo_gpu_records | _gfx_arch_slots || true)
@@ -7045,7 +6536,6 @@ case "$_torch_index_leaf" in
                 [ -n "$_gfx_all" ] && _gfx_space=discovery
             fi
         fi
-        # Correct an HSA_OVERRIDE_GFX_VERSION spoof to the physical arch first (#7331).
         _spoof_physical=""
         if [ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ] && [ -n "$_gfx_all" ]; then
             _spoof_inferred=$(_infer_linux_amd_gfx_arch 2>/dev/null || true)
@@ -7055,7 +6545,6 @@ case "$_torch_index_leaf" in
         _runtime_gfx=""
         _rocr_unresolved=""
         if [ -n "$_gfx_all" ]; then
-            # first-set-wins, mirroring _pick_visible_index; rocminfo output is already ROCr-filtered.
             _vis_masks="HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES"
             if [ "$_gfx_probe" != rocminfo ] && [ -n "${ROCR_VISIBLE_DEVICES:-}" ] && [ "$ROCR_VISIBLE_DEVICES" != "-1" ]; then
                 _rocr_kept=$(printf '%s\n' "$_gfx_all" | awk -v m="$ROCR_VISIBLE_DEVICES" '
@@ -7106,7 +6595,6 @@ case "$_torch_index_leaf" in
                 echo "" >&2
                 _runtime_gfx=""
             elif [ "$_gfx_space" = hip ] && [ -z "${UNSLOTH_ROCM_GFX_ARCH:-}" ] && [ -n "$_runtime_gfx" ]; then
-                # Unmasked iGPU listed first: install for the discrete card, Strix included (#7776), as setup.sh does.
                 _gfx_igpu="$_runtime_gfx"
                 _runtime_gfx=$(_amd_prefer_discrete_gfx "$_gfx_all" "$_runtime_gfx" torch)
                 case "$_gfx_igpu" in
@@ -7147,11 +6635,9 @@ case "$_torch_index_leaf" in
             _amd_arch_index_routed=true
             _amd_arch_index_family="$_strix_gfx"
             TORCH_CONSTRAINT="torch>=2.11.0,<2.12.0"
-            # Pin companions to 2.11 (per-gfx index publishes them independently).
             TORCHVISION_CONSTRAINT="torchvision>=0.26.0,<0.27.0"
             TORCHAUDIO_CONSTRAINT="torchaudio>=2.11.0,<2.12.0"
             _amd_gpu_radeon=false
-            # Clear the spoof only when native wheels go in; mirrors _clear_confirmed_hsa_spoof (Python stack).
             if [ -n "$_spoof_physical" ] && [ "$SKIP_TORCH" = false ]; then
                 unset HSA_OVERRIDE_GFX_VERSION
                 echo "  [WARN] Clearing HSA_OVERRIDE_GFX_VERSION for the rest of this install:" >&2
@@ -7160,14 +6646,12 @@ case "$_torch_index_leaf" in
                 echo "  [WARN] (~/.bashrc, ~/.profile) as well, or the next terminal restores it." >&2
             fi
         fi
-        # RDNA 4 generic wheels below 7.13 have a null HIP _grouped_mm (TheRock #5284).
         _rdna4_gfx=""
         if [ "$_gfx906_env" != "gfx906" ]; then
             case "$_runtime_gfx" in
                 gfx1200|gfx1201) _rdna4_gfx="$_runtime_gfx" ;;
             esac
         fi
-        # gfx120X-all publishes cp310+ only.
         if [ -n "$_rdna4_gfx" ] && [ "$("${VENV_DIR:-}/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)" = "3.9" ]; then
             _rdna4_gfx=""
         fi
@@ -7181,7 +6665,6 @@ case "$_torch_index_leaf" in
             while [ "${_amd_rdna4_base%/}" != "$_amd_rdna4_base" ]; do
                 _amd_rdna4_base="${_amd_rdna4_base%/}"
             done
-            # Literal, not _amd_arch_index_family_for_gfx: tests lift this arm out whole.
             TORCH_INDEX_URL="${_amd_rdna4_base}/gfx120X-all/"
             _amd_arch_index_routed=true
             _amd_arch_index_family="gfx120x-all"
@@ -7191,7 +6674,6 @@ case "$_torch_index_leaf" in
             _amd_gpu_radeon=false
             _torch_index_leaf="gfx120x-all"
         fi
-        # Keep in step with _GENERIC_WHEEL_GFX_MIN_ROCM in studio/install_python_stack.py.
         case "$_runtime_gfx" in
             gfx1102)          _gfx_rocm64_floor_maj=6; _gfx_rocm64_floor_min=3 ;;
             gfx1200|gfx1201)  _gfx_rocm64_floor_maj=6; _gfx_rocm64_floor_min=4 ;;
@@ -7213,8 +6695,6 @@ case "$_torch_index_leaf" in
                 _torch_index_leaf="$_gfx_rocm64_tag"
             fi
         fi
-        # MI50 / Radeon VII (gfx906): rocm6.4+ fails with "TensileLibrary.dat ... not read for gfx906" (ROCm/TheRock#1844); rocm6.3 is the last index that runs.
-        # UNSLOTH_ROCM_GFX_ARCH wins; else gfx906 must be the only arch, since _gfx_all loses the device order of a mixed host.
         _gfx906_target=false
         if [ -n "$_gfx906_env" ]; then
             [ "$_gfx906_env" = "gfx906" ] && _gfx906_target=true
@@ -7246,14 +6726,12 @@ case "$_torch_index_leaf" in
         ;;
 esac
 fi  # _torch_index_pinned guard (Radeon + Strix reroute)
-# ROCm 7.13 gave wrong bf16 matmuls on gfx1201, and AMD's family index stops at 7.13.
 _RX9000_INDEX_URL=""
 if [ "$_torch_index_pinned" = false ] && [ "$SKIP_TORCH" = false ] && [ -z "${UNSLOTH_AMD_ROCM_MIRROR:-}" ] && \
    [ "$TORCH_INDEX_URL" = "https://repo.amd.com/rocm/whl/gfx120X-all/" ]; then
     _RX9000_INDEX_URL="https://repo.amd.com/rocm/whl-multi-arch/"
     TORCH_INDEX_URL="$_RX9000_INDEX_URL"
     _TORCH_EXTRA="device-gfx1200,device-gfx1201"
-    # 2.11.0.2 is there for ROCm 7.14.0 only and does not load beside the torch for 7.14.1.
     TORCHAUDIO_CONSTRAINT="torchaudio>=2.11.0,<2.11.0.1"
 fi
 _PRESERVE_TORCH_CONSTRAINT="$TORCH_CONSTRAINT"
@@ -7261,7 +6739,6 @@ _CU130_NEW_INSTALL_ROUTE=false
 _MACOS_NEW_INSTALL_ROUTE=false
 if [ "$SKIP_TORCH" = false ] && [ "$(_cu130_torch213_platform "$TORCH_INDEX_URL")" = "yes" ]; then
     _PRESERVE_TORCH_CONSTRAINT="torch>=2.4,<${_CU130_TORCH_CEILING}"
-    # The PyPI check reads unsloth's metadata, so a --package other than unsloth keeps the default.
     if [ "$(printf '%s' "$PACKAGE_NAME" | tr '[:upper:]' '[:lower:]')" = "unsloth" ] \
        && { [ "$_EXISTING_INSTALL" = false ] || [ "${UNSLOTH_TORCH_UPGRADE:-0}" = "1" ]; } \
        && [ "$(_cu130_torch213_host_ok)" = "yes" ] \
@@ -7275,13 +6752,11 @@ elif [ "$SKIP_TORCH" = false ] && [ "$(_macos_torch213_platform "$TORCH_INDEX_UR
        && [ "${_torch_index_pinned:-false}" = false ] \
        && [ "$(_macos_torch213_host_ok)" = "yes" ] \
        && _torch_route_open "$(_pypi_unsloth_admits_torch "2.14.1")"; then
-        # A user-set index (mirror or snapshot) may not carry 2.14, so only the chosen one moves.
         _MACOS_NEW_INSTALL_ROUTE=true
     fi
 fi
 _PREV_TORCH_PIN=""
 _PREV_FALLBACK_INDEX_URL=""
-# These CUDA 13 indexes, which only the user can name, have nothing below torch 2.12.
 _newer_leaf=""
 [ "$SKIP_TORCH" = true ] || _newer_leaf=$(_torch_index_url_leaf "$TORCH_INDEX_URL")
 case "$_newer_leaf" in
@@ -7343,7 +6818,6 @@ _TAURI_GPU_BRANCH=$(_tauri_gpu_branch "$_TAURI_TORCH_INDEX_FAMILY" "$_amd_gpu_ra
 tauri_diag_marker "$_TAURI_GPU_BRANCH" "$_TAURI_TORCH_INDEX_FAMILY"
 
 
-# ── GPU detection summary: asks the resolved index, as a pin names a wheel family, not a card ──
 if _has_usable_nvidia_gpu && \
    { [ "$_torch_index_pinned" = true ] || ! _torch_index_url_is_rocm "$TORCH_INDEX_URL"; }; then
     _nv_banner_fields
@@ -7354,7 +6828,6 @@ if _has_usable_nvidia_gpu && \
     else
         step "gpu" "NVIDIA GPU detected"
     fi
-    # An `if`, since `[ ... ] && substep ...` leaves a non-zero status when there is no driver string.
     if [ -n "$_nv_driver" ]; then substep "Driver: $_nv_driver"; fi
 elif _torch_index_url_is_rocm "$TORCH_INDEX_URL"; then
     _ensure_rocm_probe_env
@@ -7386,7 +6859,6 @@ elif _torch_index_url_is_rocm "$TORCH_INDEX_URL"; then
         _gpu_disp_gfx_all=$(amd-smi list 2>/dev/null | grep -oE 'gfx[1-9][0-9a-z]{2,3}' || true)
         [ -z "$_gpu_disp_gfx_all" ] && \
             _gpu_disp_gfx_all=$(printf '%s\n' "$_gpu_disp_smi_records" | awk -F'|' '$1 != "" { print $1 }')
-        # amd-smi is not ROCr-filtered: keep ROCr's survivors first, as the routing block does.
         if [ -n "${ROCR_VISIBLE_DEVICES:-}" ] && [ "$ROCR_VISIBLE_DEVICES" != "-1" ]; then
             for _gpu_disp_v in _gpu_disp_smi_records _gpu_disp_gfx_all; do
                 eval "_gpu_disp_in=\$$_gpu_disp_v"
@@ -7397,10 +6869,8 @@ elif _torch_index_url_is_rocm "$TORCH_INDEX_URL"; then
                 [ -n "$_gpu_disp_kept" ] && eval "$_gpu_disp_v=\$_gpu_disp_kept"
             done
         fi
-        # A silent amd-smi does not own the device list: keep rocminfo's APU fallback.
         [ -n "$_gpu_disp_smi_records" ] && _gpu_disp_records="$_gpu_disp_smi_records"
     fi
-    # Same masks as the routing block: rocminfo is already ROCr-filtered, CUDA is HIP's alias.
     _gpu_vis=""
     for _gpu_vis_m in HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do
         eval "_gpu_vis_set=\${$_gpu_vis_m+x}"
@@ -7419,7 +6889,6 @@ elif _torch_index_url_is_rocm "$TORCH_INDEX_URL"; then
             'NF { a[n++]=$0 } END { if(idx>=n) idx=0; if(n>0) print a[idx+0] }')
         _gpu_disp_gfx=${_gpu_disp_record%%|*}
         _gpu_disp_mkt=${_gpu_disp_record#*|}
-        # Only when unpinned: a pinned index installs what it names, not the dGPU.
         if [ "$_torch_index_pinned" = false ] && [ -z "${UNSLOTH_ROCM_GFX_ARCH:-}" ] && [ -n "$_gpu_disp_gfx" ]; then
             _gpu_disp_pref=$(_amd_prefer_discrete_gfx \
                 "$(printf '%s\n' "$_gpu_disp_records" | awk -F'|' '$1 != "" { print $1 }')" "$_gpu_disp_gfx" torch)
@@ -7432,17 +6901,14 @@ elif _torch_index_url_is_rocm "$TORCH_INDEX_URL"; then
             fi
         fi
     fi
-    # Only old amd-smi (no TARGET_GRAPHICS_VERSION) lands here: names but no arch.
     if [ -z "$_gpu_disp_gfx" ]; then
         _gpu_disp_gfx=$(printf '%s\n' "$_gpu_disp_gfx_all" | awk -v idx="$_gpu_vis_idx" \
             'NF && !seen[$0]++ { a[n++]=$0 } END { if(idx>=n) idx=0; if(n>0) print a[idx+0] }')
     fi
-    # UNSLOTH_ROCM_GFX_ARCH env override (mirrors install.ps1)
     if [ -n "${UNSLOTH_ROCM_GFX_ARCH:-}" ]; then
         _gpu_disp_gfx="${UNSLOTH_ROCM_GFX_ARCH}"
         substep "gfx arch from UNSLOTH_ROCM_GFX_ARCH env override: $_gpu_disp_gfx"
     elif [ -z "$_gpu_disp_gfx" ] && [ -n "$_gpu_disp_mkt" ]; then
-        # In sync with install.ps1 nameArchTable; gfx1102 before gfx1100 ("RX 7700S").
         case "$_gpu_disp_mkt" in
             *9070*|*9080*|*"R9700"*|*"R9600D"*)                                                                       _gpu_disp_gfx="gfx1201" ;;
             *9060*|*"RX 9050"*)                                                                                        _gpu_disp_gfx="gfx1200" ;;
@@ -7490,12 +6956,9 @@ elif _torch_index_url_is_rocm "$TORCH_INDEX_URL"; then
 elif [ "$OS" = "macos" ] && [ "$_ARCH" = "arm64" ]; then
     step "gpu" "Apple Silicon (Metal, unified memory)"
 elif _has_amd_rocm_gpu; then
-    # The arch read fine and get_torch_index_url sent it to CPU for having no wheels (#8529),
-    # so "no usable ROCm" would blame a working install. Same filter as that function.
     _amd_unsup_read=""
     if [ "$_torch_index_pinned" != true ]; then
         _amd_unsup_read=$(_probe_amd_gfx_arch 2>/dev/null) || _amd_unsup_read=""
-        # Runtime-less gfx1153 is only inferable.
         if [ -z "$_amd_unsup_read" ] && \
            [ "$(_infer_linux_amd_gfx_arch 2>/dev/null || true)" = gfx1153 ]; then
             _amd_unsup_read=gfx1153
@@ -7523,7 +6986,6 @@ else
     step "gpu" "none (CPU-only)" "$C_WARN"
 fi
 
-# ── PyTorch wheel index note ──
 case "$TORCH_INDEX_URL" in
     */cpu)
         if [ "$SKIP_TORCH" = false ] && [ "$OS" != "macos" ]; then
@@ -7533,14 +6995,12 @@ case "$TORCH_INDEX_URL" in
                  _tegra_note_cuda=$(_nvidia_driver_cuda_version 2>/dev/null || true) && \
                  if [ -n "$_tegra_note_cuda" ]; then [ "${_tegra_note_cuda%%.*}" -lt 13 ]
                  else
-                     # No driver answer: L4T R38+ or Thor (tegra264) is JetPack 7, as in utils/tegra.py.
                      case "$(head -n 1 /etc/nv_tegra_release 2>/dev/null)" in
                          "# R"[1-9][0-9][0-9]* | "# R"[4-9][0-9]* | "# R3"[89]*) false ;;
                          "# R"[0-9]*) true ;;
                          *) ! grep -qa 'nvidia,tegra264' /proc/device-tree/compatible 2>/dev/null ;;
                      esac
                  fi; then
-                # Re-detected: get_torch_index_url ran in a subshell. Thor (CUDA 13) is not on this route.
                 _tegra_cpu_route=true
                 substep "NVIDIA Jetson detected -- CPU-only PyTorch: the generic aarch64 CUDA wheels do not run on Tegra." "$C_WARN"
                 substep "Training runs on the CPU. A JetPack PyTorch build for this venv's Python, if you install one, is kept by updates;" "$C_WARN"
@@ -7609,7 +7069,6 @@ case "$TORCH_INDEX_URL" in
         fi
         ;;
 esac
-# Route-gated so hybrid NVIDIA hosts aren't told to install ROCm; harnesses lift this block back to its `if`.
 
 _torch_opens_amd_nodes() {
     [ "$SKIP_TORCH" = true ] && return 1
@@ -7637,7 +7096,6 @@ _auto_bundle_opens_amd_nodes() {
     return 0
 }
 
-# Mirrors llama_backend.py::environment_backend_override resolution order.
 _requested_llama_backend() {
     _rlb=$(printf '%s' "${UNSLOTH_LLAMA_CPP_BACKEND:-}" | awk '{$1=$1; print tolower($0)}')
     case "$_rlb" in
@@ -7667,7 +7125,6 @@ _run_may_open_a_gpu_node() {
     return 0
 }
 
-# _is_pip_rocm_family_leaf rejects custom pins; `|| true` because diagnostics must not abort.
 _amd_node_diag_leaf=$(_torch_index_url_leaf "$TORCH_INDEX_URL" || true)
 case "$_amd_node_diag_leaf" in
     rocm-rel-*[!0-9.]*) _amd_node_diag_route=false ;;
@@ -7690,7 +7147,6 @@ fi
 case "$(_requested_llama_backend)" in
     rocm|hip|vulkan) _amd_node_diag_route=true ;;
 esac
-# Separate branches: amd-smi succeeds with only /dev/dri mapped, where HIP has no /dev/kfd.
 if [ "$_amd_node_diag_route" = true ] && \
    _run_may_open_kfd && [ "$OS" != "macos" ] && \
    [ ! -e /dev/kfd ] && _amd_silicon_behind_a_missing_kfd; then
@@ -7720,7 +7176,6 @@ fi
 if ! _run_may_open_kfd; then
     _closed_amd_nodes=$(printf '%s\n' "$_closed_amd_nodes" | grep -vx /dev/kfd || true)
 fi
-# A closed /dev/kfd stops ROCm; a closed render node also stops Vulkan (#10466).
 if [ "$_amd_node_diag_route" = true ] && _run_may_open_a_gpu_node && \
    [ -n "$_closed_amd_nodes" ]; then
     substep "An AMD GPU is present but this account cannot open its device nodes:" "$C_WARN"
@@ -7755,7 +7210,6 @@ if [ "$_amd_node_diag_route" = true ] && _run_may_open_a_gpu_node && \
         | tr '\n' ',' | sed 's/,*$//')
     _closed_amd_external=$(printf '%s\n' "$_closed_amd_repairs" | sed -n 's/^external://p' \
         | tr '\n' ',' | sed 's/,*$//')
-    # $USER may be stale; with no passwd entry GNU `id -un` fails but prints the uid, so check its status.
     _amd_repair_user=$(id -un 2>/dev/null) || _amd_repair_user=''
     if [ -z "$_closed_amd_groups" ] && [ -z "$_closed_amd_gids" ] && \
        [ -z "$_closed_amd_modes" ] && [ -z "$_closed_amd_acls" ] && \
@@ -7792,9 +7246,7 @@ if [ "$_amd_node_diag_route" = true ] && _run_may_open_a_gpu_node && \
         if [ -n "$_amd_repair_user" ]; then
             substep "  and add yourself to every one of them, then log out and back in:"
             for _amd_gid in $(printf '%s' "$_closed_amd_gids" | tr ',' ' '); do
-                # Generated name, not a <name> placeholder: angle brackets are redirections.
                 _amd_gid_name="amdgpu$_amd_gid"
-                # Chained with && so a failed groupadd cannot be followed by usermod on the wrong group.
                 substep "  sudo groupadd -g $_amd_gid $_amd_gid_name && \\"
                 substep "    sudo usermod -a -G $_amd_gid_name $(_shell_quote "$_amd_repair_user")"
             done
@@ -7926,11 +7378,9 @@ _drop_unavailable_mlx_override() {
 
 _drop_unavailable_mlx_override
 
-# -I hides a PYTHONPATH torch from the install but not from `import torch` at runtime.
 _TORCH_SHADOW_WARNED=false
 _warn_torch_shadowed() {
     [ -n "$1" ] && [ "$_TORCH_SHADOW_WARNED" = false ] || return 0
-    # From /: `-c` adds the cwd to sys.path, which a launched backend does not.
     _wts_ambient=$(cd / && _run_bounded "$_VENV_PY" -c "
 from importlib.metadata import version
 print('torch==' + version('torch'))
@@ -7942,11 +7392,9 @@ print('torch==' + version('torch'))
     fi
 }
 
-# Freeze the trio, or uv may take PyPI's default. The flavor guard below misses this, since PyPI's is cu128.
 _build_unsloth_torch_overrides() {
     _UNSLOTH_TORCH_OVERRIDES=""
     [ "$SKIP_TORCH" = false ] || return 0
-    # -I keeps a torch on PYTHONPATH or in the cwd from being frozen (#11980).
     _torch_trio_pins=$("$_VENV_PY" -I -c "
 from importlib.metadata import version, PackageNotFoundError
 for _p in ('torch', 'torchvision', 'torchaudio'):
@@ -7958,14 +7406,12 @@ for _p in ('torch', 'torchvision', 'torchaudio'):
     _warn_torch_shadowed "$(printf '%s\n' "$_torch_trio_pins" | sed -n 's/^torch==//p' | head -n 1)"
     case "$_torch_trio_pins" in
         torch==*)
-            # uv resolves an override file's -r includes from its folder, so merge there; glob off: uv reads names literally.
             _ov_glob=on
             case $- in *f*) _ov_glob=off ;; esac
             set -f
             _ov_dir=""
             _ov_dir_ok=1
             for _ov_file in ${UV_OVERRIDE:-}; do
-                # Only inherited files can have relative includes.
                 [ "$_ov_file" != "${_NO_MLX_OVERRIDE_FILE:-}" ] || continue
                 [ -f "$_ov_file" ] || continue
                 _ov_this=$(CDPATH= cd -- "$(dirname -- "$_ov_file")" 2>/dev/null && pwd) || _ov_this=""
@@ -7982,7 +7428,6 @@ for _p in ('torch', 'torchvision', 'torchaudio'):
             _UNSLOTH_TORCH_OVERRIDES=""
             if [ "$_ov_dir_ok" = 1 ] && [ -n "$_ov_dir" ] && [ -w "$_ov_dir" ]; then
                 _UNSLOTH_TORCH_OVERRIDES="$_ov_dir/.unsloth-torch-overrides.$$.txt"
-                # 0600: inherited requirements can hold authenticated URLs; `: >` keeps an old file's mode.
                 if (umask 077; : > "$_UNSLOTH_TORCH_OVERRIDES") 2>/dev/null; then
                     chmod 600 "$_UNSLOTH_TORCH_OVERRIDES" 2>/dev/null || true
                 else
@@ -7991,11 +7436,9 @@ for _p in ('torch', 'torchvision', 'torchaudio'):
             fi
             [ -n "$_UNSLOTH_TORCH_OVERRIDES" ] || _UNSLOTH_TORCH_OVERRIDES=$(mktemp)
             printf '%s\n' "$_torch_trio_pins" > "$_UNSLOTH_TORCH_OVERRIDES"
-            # --overrides replaces UV_OVERRIDE, so fold its pins in. tolower: uv would reject "Torch<2.11".
             for _ov_file in ${UV_OVERRIDE:-}; do
                 [ -f "$_ov_file" ] && awk '!(tolower($0) ~ /^[[:space:]]*torch(vision|audio)?([[:space:]<>=!~;@[]|$)/)' "$_ov_file" >> "$_UNSLOTH_TORCH_OVERRIDES"
             done
-            # `if`, not `&&`: a false last test would fail the function under set -e.
             if [ "$_ov_glob" = on ]; then set +f; fi
             ;;
     esac
@@ -8005,12 +7448,10 @@ _unsloth_desktop_install_spec=""
 if [ -n "${UNSLOTH_DESKTOP_BACKEND_VERSION:-}" ]; then
     _unsloth_desktop_install_spec="unsloth>=${UNSLOTH_DESKTOP_BACKEND_VERSION}"
 fi
-_unsloth_release_install_spec="${_unsloth_desktop_install_spec:-unsloth>=2026.12.16}"
-_unsloth_zoo_install_spec="unsloth-zoo>=2026.12.13"
+_unsloth_release_install_spec="${_unsloth_desktop_install_spec:-unsloth>=2027.1.2}"
+_unsloth_zoo_install_spec="unsloth-zoo>=2027.1.2"
 
-# A lagging index may lack these floors (#14031); the marker stops Desktop preflight repairing forever.
 _UNSLOTH_FEED_CEILING_MARKER="$VENV_DIR/unsloth_feed_ceiling.json"
-# --output-file stops a uv.toml output-file being overwritten by every probe.
 _rfi_newest() {
     _rfi_out="$VENV_DIR/.unsloth-index-probe.txt"
     rm -f "$_rfi_out"
@@ -8119,7 +7560,6 @@ _relax_unsloth_floors_to_index() {
         return 0
     fi
     printf '%s\n%s\n' "$_unsloth_release_install_spec" "$_unsloth_zoo_install_spec" | _rfi_newest unsloth > /dev/null && return 0
-    # Pick newest zoo, then newest unsloth not above it, since unsloth never needs a newer zoo.
     _rfi_zoo=$(printf 'unsloth-zoo\n' | _rfi_newest unsloth-zoo) || return 0
     [ -n "$_rfi_zoo" ] || return 0
     _rfi_unsloth=$(printf 'unsloth<=%s\n' "$_rfi_zoo" | _rfi_newest unsloth) || return 0
@@ -8139,11 +7579,9 @@ if [ "$_MIGRATED" = true ]; then
     _gfx906_bnb_snapshot
     substep "upgrading unsloth in migrated environment..."
     if [ "$SKIP_TORCH" = true ]; then
-        # This spec is the zoo floor under --no-deps; keep equal to pyproject.toml.
         run_install_cmd_retry "install unsloth (migrated no-torch)" uv pip install --python "$_VENV_PY" --no-deps \
             --reinstall-package unsloth --reinstall-package unsloth-zoo \
             "$_unsloth_release_install_spec" "$_unsloth_zoo_install_spec"
-        # Resolve pydantic with deps so pydantic-core matches; no-torch-runtime.txt installs with --no-deps.
         run_install_cmd_retry "install pydantic (with deps for compatible core)" \
             uv pip install --python "$_VENV_PY" pydantic
         _NO_TORCH_RT="$(_find_no_torch_runtime)"
@@ -8173,7 +7611,6 @@ if [ "$_MIGRATED" = true ]; then
         else
             _install_bnb_rocm "install bitsandbytes (AMD)" "$_VENV_PY"
         fi
-        # Repair ROCm torch if overwritten during migrated install
         _has_hip=$("$_VENV_PY" -I -c "import torch; print(getattr(torch.version,'hip','') or '')" 2>/dev/null || true)
         if [ -z "$_has_hip" ]; then
             substep "repairing ROCm torch (overwritten by dependency resolution)..."
@@ -8191,10 +7628,6 @@ if [ "$_MIGRATED" = true ]; then
         fi
         _gfx906_bnb_prune
     fi
-    # The ROCm repair above cannot reach an extras pin: whl-multi-arch is not a pip ROCm family
-    # leaf, so _torch_index_is_rocm_family is false and the migrated install silently resolves
-    # torch from PyPI. The pin is the only signal a specific build was wanted, so repair on it.
-    # Inert by default: a default path leaves _TORCH_EXTRA empty or is a ROCm family (RX 9000).
     if [ "$SKIP_TORCH" = false ] && [ "$_torch_index_is_rocm_family" = false ] && [ -n "${_TORCH_EXTRA:-}" ]; then
         substep "reinstalling torch from the pinned index (UNSLOTH_TORCH_EXTRA=$_TORCH_EXTRA)..."
         _install_torch_default_index --force-reinstall
@@ -8281,7 +7714,6 @@ elif [ -n "$TORCH_INDEX_URL" ]; then
                     [ "$_tv_equiv_minor" -lt "$_target_minor" ] && _target_minor=$_tv_equiv_minor
                     [ "$_ta_minor" -lt "$_target_minor" ] && _target_minor=$_ta_minor
 
-                    # Loop downwards to find the first complete matching trio (repo gaps).
                     _attempts=0
                     while [ "$_attempts" -lt 5 ] && [ "$_target_minor" -ge 0 ]; do
                         _expected_tv_minor=$((_target_minor + 15))
@@ -8320,7 +7752,6 @@ elif [ -n "$TORCH_INDEX_URL" ]; then
                     done
                 fi
 
-                # A matched set may be unable to torch.compile on this Python; the ROCm index has newer builds.
                 _sel_torch_ver=$(_extract_version "$_torch_whl" "torch")
                 if [ "$_radeon_versions_match" = true ] && [ -n "$_sel_torch_ver" ] && \
                    ! _radeon_torch_compiles_for_pytag "$_sel_torch_ver" "$_RADEON_PYTAG"; then
@@ -8373,7 +7804,6 @@ elif [ -n "$TORCH_INDEX_URL" ]; then
     substep "installing unsloth (this may take a few minutes)..."
     _build_unsloth_torch_overrides
     if [ "$SKIP_TORCH" = true ]; then
-        # This spec is the zoo floor under --no-deps; keep equal to pyproject.toml.
         run_install_cmd_retry "install unsloth (no-torch)" uv pip install --python "$_VENV_PY" --no-deps \
             --upgrade-package unsloth --upgrade-package unsloth-zoo \
             "$_unsloth_release_install_spec" "$_unsloth_zoo_install_spec"
@@ -8421,7 +7851,6 @@ elif [ -n "$TORCH_INDEX_URL" ]; then
         _gfx906_bnb_prune
     fi
 else
-    # GPU detection failed to produce a URL, so let uv resolve torch.
     tauri_log "STEP" "Installing Unsloth"
     substep "installing unsloth (this may take a few minutes)..."
     if [ "$STUDIO_LOCAL_INSTALL" = true ]; then
@@ -8453,8 +7882,6 @@ import sys
 try:
     from studio.install_manifest import installed_version_probe
 except Exception:
-    # --package installs something that does not ship studio/. Report what the
-    # old probe would have, rather than claiming the version is unknown.
     from importlib.metadata import PackageNotFoundError, version
     try:
         print(version(sys.argv[1]))
@@ -8484,7 +7911,6 @@ else
     substep "[WARN] installed $PACKAGE_NAME version could not be determined" "$C_WARN"
 fi
 
-# ── Enforce the installed torch flavor matches the GPU: uv ignores +cpu/+cuXXX labels ──
 if [ "$SKIP_TORCH" = false ] && [ -n "${TORCH_INDEX_URL:-}" ]; then
     _expected_torch_tag=$(_expected_torch_flavor_tag "$TORCH_INDEX_URL")
     if [ -n "$_expected_torch_tag" ] && [ "$_expected_torch_tag" != "cpu" ]; then
@@ -8581,7 +8007,6 @@ if cuda is None or cuda.cuDriverGetVersion(ctypes.byref(driver)) != 0:
     driver.value = 0
 family = "cu126" if min(missing) < (7, 5) else ("cu130" if driver.value >= 13000 else "cu128")
 status = "none" if len(missing) == len(caps) else "some"
-# No wheel to point at (pre-Maxwell, or the family already installed): warn, never fail the install.
 if min(missing) < (5, 0) or family == "cu" + torch.version.cuda.replace(".", ""):
     status = "nofix"
 fmt = lambda cs: ",".join(f"{a}.{b}" for a, b in cs)
@@ -8614,12 +8039,7 @@ EOF_ARCH
     esac
 fi
 
-# An extras pin lands on a leaf the flavor enforcement above does not recognise, so it skips
-# the pin, yet whether the build works IS the reason to pin an extra. Ask torch rather than
-# read the version label: these indexes need not carry a +rocm local tag, which
-# _torch_flavor_tag would read as "cpu". Bounded: a half-working HIP runtime can hang it.
 if [ "$SKIP_TORCH" = false ] && [ -n "${_TORCH_EXTRA:-}" ] && [ -z "${_RX9000_INDEX_URL:-}" ]; then
-    # Match a sentinel line, since an import hook may print before torch does.
     _extra_probe=$(_run_bounded "$_VENV_PY" -I -c \
         "import torch; print('UNSLOTH_CUDA_OK=%s' % torch.cuda.is_available())" 2>/dev/null \
         | sed -n 's/^UNSLOTH_CUDA_OK=//p' | tail -n 1 || true)
@@ -8633,7 +8053,6 @@ if [ "$SKIP_TORCH" = false ] && [ -n "${_TORCH_EXTRA:-}" ] && [ -z "${_RX9000_IN
     fi
 fi
 
-# ── Intel XPU: bitsandbytes with XPU kernels ──
 if [ "$SKIP_TORCH" = false ] && [ "$(_torch_index_url_leaf "${TORCH_INDEX_URL:-}")" = "xpu" ]; then
     substep "installing bitsandbytes with Intel XPU kernels..."
     run_install_cmd "install bitsandbytes (xpu)" uv pip install --python "$_VENV_PY" \
@@ -8641,7 +8060,6 @@ if [ "$SKIP_TORCH" = false ] && [ "$(_torch_index_url_leaf "${TORCH_INDEX_URL:-}
         substep "[WARN] could not install an XPU-capable bitsandbytes; 4-bit QLoRA may be unavailable." "$C_WARN"
 fi
 
-# CI only, not a consumer knob: overlay a source checkout.
 if [ -n "${UNSLOTH_CI_SOURCE_OVERLAY:-}" ]; then
     if [ ! -f "$UNSLOTH_CI_SOURCE_OVERLAY/pyproject.toml" ]; then
         echo "[ERROR] UNSLOTH_CI_SOURCE_OVERLAY is set to '$UNSLOTH_CI_SOURCE_OVERLAY' but there is no pyproject.toml there." >&2
@@ -8659,7 +8077,6 @@ if [ "$STUDIO_LOCAL_INSTALL" = true ] && [ -f "$_REPO_ROOT/studio/setup.sh" ]; t
 fi
 
 if [ -z "$SETUP_SH" ] || [ ! -f "$SETUP_SH" ]; then
-    # -I: otherwise the caller's cwd shadows `studio` with a checkout's setup.sh.
     SETUP_SH=$("$VENV_DIR/bin/python" -I -c "
 import importlib.resources
 print(importlib.resources.files('studio') / 'setup.sh')
@@ -8709,7 +8126,6 @@ if [ -n "$_WITH_LLAMA_CPP_DIR" ]; then
     fi
     _WITH_LLAMA_CPP_DIR="$(CDPATH= cd -P -- "$_WITH_LLAMA_CPP_DIR" && pwd -P)"
 fi
-# Carry a remembered UNSLOTH_FORCE_ROCM_TORCH=1 into the replacement venv.
 if [ "$_ROCM_TORCH_RECORDED" = true ] && [ -d "$VENV_DIR" ]; then
     : > "$VENV_DIR/.unsloth-rocm-torch-requested" 2>/dev/null || true
 fi
@@ -8726,7 +8142,6 @@ if [ "$STUDIO_LOCAL_INSTALL" = true ]; then
     _UNSLOTH_UNATTENDED="$_UNATTENDED" \
     bash "$SETUP_SH" </dev/null || _SETUP_EXIT=$?
 else
-    # Reset STUDIO_LOCAL_* so a stale value cannot flip a normal install onto the local-dev path.
     _run_setup_with_studio_home env \
     SKIP_STUDIO_BASE="$_SKIP_BASE" \
     SKIP_STUDIO_FRONTEND="$_SKIP_FRONTEND" \
@@ -8741,7 +8156,6 @@ else
 fi
 
 if [ "$_SETUP_EXIT" -eq 0 ]; then
-    # First: until this runs, a failure below would restore the old environment over the new one.
     _commit_studio_venv_replacement
     tauri_clear_install_error "studio setup completed"
 fi
@@ -8778,16 +8192,13 @@ _path_has_dir() {
     return "$_phd_found"
 }
 
-# Copy back into the original so a symlinked rc keeps link, mode and owner.
 _unsloth_repoint_rc_line() {
     [ -f "$1" ] || return 1
-    # Only lines under our "# Added by Unsloth" marker: users write identical PATH lines.
     _URRL_OLD="$2" awk '
         $0 == ENVIRON["_URRL_OLD"] && prev ~ /^# Added by Unsloth/ { found = 1 }
         { prev = $0 }
         END { exit(found ? 0 : 1) }
     ' "$1" 2>/dev/null || return 1
-    # `cat tmp > file` truncates first; renaming over a symlink makes it a regular file, so resolve it.
     _urrl_real="$1"
     _urrl_hops=0
     while [ -L "$_urrl_real" ] && [ "$_urrl_hops" -lt 40 ]; do
@@ -8801,9 +8212,6 @@ _unsloth_repoint_rc_line() {
     done
     [ -f "$_urrl_real" ] || return 1
     _urrl_tmp="$_urrl_real.unsloth-tmp.$$"
-    # `cp -p` keeps the original's mode; without it the umask masks it and a 0644 .bashrc
-    # comes back 0600. ENVIRON, not `-v`: POSIX awk decodes backslash escapes in `-v`, so an
-    # escaped path arrived as something else and renamed an unchanged file.
     if { cp -p -- "$_urrl_real" "$_urrl_tmp" 2>/dev/null \
         || cp -- "$_urrl_real" "$_urrl_tmp" 2>/dev/null; } \
         && _URRL_OLD="$2" _URRL_NEW="$3" awk '
@@ -8828,7 +8236,6 @@ _persist_fish_path_dir() {
     mkdir -p "$_pfp_dir_conf" 2>/dev/null || return 0
     _pfp_file="$_pfp_dir_conf/unsloth.fish"
     _pfp_quoted=$(printf '%s' "$_pfp_dir" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")
-    # Under conda append (#5871); -a -P -m are all required to move an existing entry to PATH's end.
     _pfp_line="fish_add_path '$_pfp_quoted'"
     if _unsloth_conda_env_active; then
         _pfp_line="fish_add_path -a -P -m '$_pfp_quoted'"
@@ -8842,7 +8249,6 @@ _persist_fish_path_dir() {
     [ "$_pfp_mode" = "repoint" ] && return 0
     if ! grep -v '^[[:space:]]*#' "$_pfp_file" 2>/dev/null \
         | grep -qxF -e "fish_add_path '$_pfp_quoted'" -e "fish_add_path -a '$_pfp_quoted'" -e "fish_add_path -a -P '$_pfp_quoted'" -e "fish_add_path -a -P -m '$_pfp_quoted'"; then
-        # 2>/dev/null comes first so the shell's own redirect error is silenced.
         if {
             echo "# Added by Unsloth installer"
             echo "$_pfp_line"
@@ -8859,7 +8265,6 @@ _persist_fish_path_dir() {
 
 _PATH_LINE_RE='(^|[^[:alnum:]_])(PATH[[:space:]]*=|fish_add_path|pathmunge|path_helper)'
 
-# $6 "repoint" only fixes a line a previous run wrote.
 _persist_login_path_dir() {
     _plp_dir="$1"; _plp_literal="$2"; _plp_label="$3"; _plp_pattern="$4"; _plp_file="${5:-}"
     _plp_mode="${6:-}"
@@ -8881,10 +8286,6 @@ _persist_login_path_dir() {
         _SHELL_PROFILE="$HOME/.profile"
     fi
     [ -n "$_SHELL_PROFILE" ] || return 0
-    # A persisted PREPEND outlives the activation and leaves conda resolving out of our
-    # directory in every later shell (#5871). Inside one, write the same line as an APPEND;
-    # the grep below matches either spelling, so no second line is added. install.ps1 makes
-    # the same choice for the Windows registry.
     _plp_line="export PATH=\"$_plp_literal:\$PATH\""
     if _unsloth_conda_env_active; then
         _plp_prepend="$_plp_line"
@@ -8903,7 +8304,6 @@ _persist_login_path_dir() {
     [ "$_plp_mode" = "repoint" ] && return 0
     if ! grep -v '^[[:space:]]*#' "$_SHELL_PROFILE" 2>/dev/null \
         | grep -E "$_PATH_LINE_RE" | grep -qE "$_plp_pattern"; then
-        # One redirect, so a dying write cannot leave a dangling marker.
         if {
             echo ''
             echo '# Added by Unsloth installer'
@@ -8933,14 +8333,12 @@ if ! _path_has_dir "$_UNSLOTH_LOGIN_PATH" "$_LOCAL_BIN"; then
         fi
 fi
 
-# Persist uv's destination, as astral does; never Studio's own: in a shell it would shadow the user's uv.
 if [ -n "${_UNSLOTH_UV_BIN_DIR:-}" ] \
    && [ -z "${UV_NO_MODIFY_PATH:-}" ] && [ -z "${UV_UNMANAGED_INSTALL:-}" ] \
    && [ "$_STUDIO_HOME_REDIRECT" != "env" ] \
    && [ "$_UNSLOTH_UV_BIN_DIR" != "${_STUDIO_UV_DIR:-}" ]; then
     if _unsloth_conda_env_active; then
         _uv_repoint_literal=$(printf '%s' "$_UNSLOTH_UV_BIN_DIR" | sed 's/[\\"$`]/\\&/g')
-        # Also match the $HOME-relative spelling the shim block writes, across every astral startup file.
         _uv_repoint_home_literal=""
         case "$_UNSLOTH_UV_BIN_DIR" in
             "$HOME"/*)
@@ -8978,13 +8376,11 @@ if [ -n "${_UNSLOTH_UV_BIN_DIR:-}" ] \
         _persist_fish_path_dir "$_UNSLOTH_UV_BIN_DIR"
     fi
 fi
-# end of the PATH persistence block
 
 if [ "$TAURI_MODE" != true ]; then
     create_studio_shortcuts "$VENV_ABS_BIN/unsloth" "$OS"
 fi
 
-# If setup.sh failed, report and exit now.
 if [ "$_SETUP_EXIT" -ne 0 ]; then
     echo ""
     _set_disk_full_suffix
@@ -9002,7 +8398,6 @@ if [ "$_SETUP_EXIT" -ne 0 ]; then
     exit "$_SETUP_EXIT"
 fi
 
-# ── Tauri mode: done, skip shortcuts and auto-launch ──
 if [ "$TAURI_MODE" = true ]; then
     tauri_log "DONE" ""
     exit 0
@@ -9061,7 +8456,6 @@ if [ "$_SKIP_AUTOSTART" != true ] && [ -t 1 ]; then
             step "launch" "starting Unsloth Studio..."
 
             _prepare_studio_uv_cache_for_launch
-            # </dev/null stops the server draining a piped script; the subshell restores Ctrl+C for the child.
             trap '' INT
             _LAUNCH_EXIT=0
             (trap - INT; exec "$VENV_DIR/bin/unsloth" studio -p 8888 </dev/null) || _LAUNCH_EXIT=$?
@@ -9107,5 +8501,4 @@ fi
 
 }
 
-# All of the script is parsed before this line runs.
 _unsloth_main "$@"

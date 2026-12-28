@@ -5842,8 +5842,7 @@ get_torch_index_url() {
             echo "[WARN] Details: studio/ROCM_RDNA2_APU.md. Override with UNSLOTH_TORCH_INDEX_URL if you want ROCm anyway." >&2
             echo "$_base/cpu"; return
         fi
-        # end of the miscomputing-arch gate -- tests/sh/test_rocm_bad_arch_gate.sh lifts
-        # the block between the header comment above and this line, so keep both exact.
+        # end of the miscomputing-arch gate (tests match these words; keep them)
         # RDNA 1 / Polaris / gfx1153 / gfx90c (Renoir-Barcelo iGPU) read fine and still have no wheels: no pytorch.org tag and no
         # AMD per-arch index carries their kernels (at most the opt-in multi-arch index does), so the generic tag below installed a multi-GB
         # torch that faults on its first GPU op (#8529). Only when EVERY probed arch is one, so
@@ -8005,8 +8004,8 @@ _unsloth_desktop_install_spec=""
 if [ -n "${UNSLOTH_DESKTOP_BACKEND_VERSION:-}" ]; then
     _unsloth_desktop_install_spec="unsloth>=${UNSLOTH_DESKTOP_BACKEND_VERSION}"
 fi
-_unsloth_release_install_spec="${_unsloth_desktop_install_spec:-unsloth>=2026.12.17}"
-_unsloth_zoo_install_spec="unsloth-zoo>=2026.12.14"
+_unsloth_release_install_spec="${_unsloth_desktop_install_spec:-unsloth>=2027.1.2}"
+_unsloth_zoo_install_spec="unsloth-zoo>=2027.1.2"
 
 # A lagging index may lack these floors (#14031); the marker stops Desktop preflight repairing forever.
 _UNSLOTH_FEED_CEILING_MARKER="$VENV_DIR/unsloth_feed_ceiling.json"
