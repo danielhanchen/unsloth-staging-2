@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -120,3 +122,30 @@ def test_upstream_tags_are_checked_against_a_pinned_commit(
     assert steps[guard]["env"]["PINNED_COMMIT"] == f"${{{{ inputs.{commit_input} }}}}"
     assert "${{" not in body
     assert "$env:PINNED_COMMIT" in body and "rev-parse HEAD" in body and "[0-9a-f]{40}" in body
+
+
+def test_publishing_keeps_the_signed_pypi_copies_in_the_listing(tmp_path):
+    """The workflow rebuilds index.txt from its own wheels, and install.ps1 deletes what the listing lacks."""
+    run = next(
+        step["run"]
+        for step in _steps(_workflow(), "publish")
+        if step.get("name") == "Create or update the release"
+    )
+    own, signed = (
+        "pyarrow-25.0.1-cp313-cp313-win_arm64.whl",
+        "numpy-2.5.5-1unsloth-cp313-cp313-win_arm64.whl",
+    )
+    for folder, names in (("wheelhouse", [own]), ("release", [own, signed])):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "index.txt").write_bytes("".join(f"{n}\r\n" for n in names).encode())
+        (tmp_path / folder / "SHA256SUMS").write_bytes(
+            "".join(f"00  {n}\r\n" for n in names).encode()
+        )
+    (tmp_path / "wheelhouse" / own).touch()
+    gh = (
+        'gh() { if [ "$2" = download ]; then mkdir -p published && cp release/* published/; fi; }\n'
+    )
+    env = {**os.environ, "TAG": "t", "GITHUB_REPOSITORY": "o/r"}
+    subprocess.run(["bash", "-c", gh + run], cwd = tmp_path, env = env, check = True)
+    assert (tmp_path / "wheelhouse" / "index.txt").read_text().split() == [own, signed]
+    assert (tmp_path / "wheelhouse" / "SHA256SUMS").read_text().split() == ["00", own, "00", signed]

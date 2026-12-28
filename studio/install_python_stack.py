@@ -29,6 +29,8 @@ import textwrap
 import threading
 import time
 import urllib.parse
+import urllib.request
+import zipfile
 from pathlib import Path
 
 _STUDIO_DIR = Path(__file__).resolve().parent
@@ -6169,6 +6171,102 @@ def _install_wheelhouse_optionals() -> None:
         _note(f"windows on arm: installed {name}=={version} from the wheelhouse")
 
 
+# install.ps1's default wheelhouse.
+WOA_WHEELHOUSE = "https://github.com/unslothai/unsloth/releases/download/Windows-ARM64"
+
+
+def _woa_wheel_dir() -> "Path | None":
+    """install.ps1's <studio>/woa/wheels, which setup.ps1 puts into UV_FIND_LINKS."""
+    if _is_win_arm64_interpreter():
+        for entry in os.environ.get("UV_FIND_LINKS", "").split(","):
+            path = Path(entry.strip().strip('"'))
+            if path.name == "wheels" and path.parent.name == "woa" and path.is_dir():
+                return path
+    return None
+
+
+def _signed_wheels(folder: Path) -> "dict[str, str]":
+    """{wheel with our build number: where it is}: PyPI's wheel of that version plus our signature."""
+    source = (os.environ.get("UNSLOTH_WOA_WHEELHOUSE") or WOA_WHEELHOUSE).strip().rstrip("/")
+    found = {path.name: str(path) for path in folder.glob("*.whl")}
+    try:
+        if "://" in source:
+            with urllib.request.urlopen(f"{source}/index.txt", timeout = 20) as answer:
+                names = answer.read().decode("utf-8", "replace").split()
+            found = {**{name: f"{source}/{name}" for name in names}, **found}
+        else:
+            found = {**{path.name: str(path) for path in Path(source).glob("*.whl")}, **found}
+    except (OSError, ValueError):
+        pass  # What is staged already still counts.
+    return {
+        name: where
+        for name, where in found.items()
+        if re.fullmatch(r"[\w.]+-[\w.!+]+-\d+unsloth(-[\w.]+){3}\.whl", name)
+        and _wheel_matches_interpreter(name)
+    }
+
+
+def _stage_signed_wheel(name: str, where: str, folder: Path) -> None:
+    target = folder / name
+    if zipfile.is_zipfile(target):
+        return
+    part = target.with_suffix(".part")
+    if "://" in where:
+        with urllib.request.urlopen(where, timeout = 60) as answer, open(part, "wb") as out:
+            shutil.copyfileobj(answer, out)
+    else:
+        shutil.copyfile(where, part)
+    if not zipfile.is_zipfile(part):
+        raise OSError(f"{name} is not a readable wheel")
+    os.replace(part, target)
+
+
+def _install_signed_copies() -> None:
+    """Smart App Control can refuse PyPI's unsigned files any day; uv keeps an installed copy of the same version."""
+    folder = _woa_wheel_dir()
+    if folder is None or not USE_UV:
+        return
+    wheels = _signed_wheels(folder)
+    side = sorted(path for path in folder.parent.parent.glob(".venv_t5_*") if path.is_dir())
+    for root in (Path(sysconfig.get_path("platlib")), *side):
+        specs: list[str] = []
+        for wheel, where in sorted(wheels.items()):
+            name, version, build = wheel.split("-")[:3]
+            info = root / f"{name}-{version}.dist-info"
+            try:
+                about = (info / "WHEEL").read_text(encoding = "utf-8").splitlines()
+                if f"Build: {build}" in about:
+                    continue
+                for row in (info / "RECORD").read_text(encoding = "utf-8").splitlines():
+                    file = row.split(",")[0]
+                    if file.lower().endswith((".pyd", ".dll", ".exe")):
+                        # A library in use cannot be deleted, and half an uninstall breaks the package.
+                        open(root / file, "r+b").close()
+                _stage_signed_wheel(wheel, where, folder)
+            except (OSError, ValueError):
+                continue
+            specs += ["--reinstall-package", name, f"{name}=={version}"]
+        if not specs:
+            continue
+        count = len(specs) // 3
+        if root in side:
+            specs += ["--target", _uv_safe_path(root)]
+        done = pip_install_try(
+            f"Installing {count} signed copies",
+            "--no-deps",
+            "--no-index",
+            "--find-links",
+            _uv_safe_path(folder),
+            *specs,
+            constrain = False,
+        )
+        _note(
+            f"windows on arm: replaced {count} package(s) in {root.name} with signed copies"
+            if done
+            else f"windows on arm: could not install the signed copies in {root.name}"
+        )
+
+
 def _torch_build_family(label: str) -> str:
     tag = label.partition("+")[2].strip().lower()
     if tag.startswith("cu"):
@@ -10835,6 +10933,8 @@ def install_python_stack() -> int:
             )
 
     _ensure_trust_floor()
+    # First too: the steps below import torch, which a refused NumPy stops.
+    _install_signed_copies()
 
     # Stale dist-info makes version() arbitrary; repair before any fast op.
     if not _repair_duplicate_core_metadata(
@@ -11294,6 +11394,8 @@ def install_python_stack() -> int:
                 f"could not install {_codec_spec} -- audio decoding stays disabled, "
                 "the rest of the install is unaffected"
             )
+
+    _install_signed_copies()
 
     # 14. Packages of older versions go; the final pip check is silent (third-party conflicts are expected).
     _remove_dropped_packages(_LAST_PASS_MS)

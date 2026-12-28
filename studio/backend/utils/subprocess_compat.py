@@ -4,6 +4,7 @@
 import contextlib
 import subprocess
 import sys
+import sysconfig
 import threading
 import types
 from typing import Iterator
@@ -53,6 +54,23 @@ _POWER_THROTTLING_EXECUTION_SPEED = 0x1
 _POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = (
     0x4  # Windows 11; Windows 10 refuses the call with it set
 )
+
+
+def with_signed_wheels(env: dict[str, str]) -> dict[str, str]:
+    """install.ps1's wheels carry our signature: Smart App Control can refuse the unsigned ones of PyPI."""
+    if (
+        sys.platform != "win32"
+        or sysconfig.get_platform() != "win-arm64"
+        or env.get("UV_FIND_LINKS")
+    ):
+        return env
+    from utils.paths.storage_roots import studio_root
+
+    wheels = studio_root() / "woa" / "wheels"
+    # uv splits UV_FIND_LINKS at commas.
+    if "," in str(wheels) or not wheels.is_dir():
+        return env
+    return {**env, "UV_FIND_LINKS": str(wheels)}
 
 
 def windows_disable_power_throttling(process) -> int:

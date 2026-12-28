@@ -72,8 +72,9 @@ def _child_env() -> dict[str, str]:
     from utils.child_stdio import utf8_child_env
     from utils.mlx_repair import _uv_executable
     from utils.native_path_leases import child_env_without_native_path_secret
+    from utils.subprocess_compat import with_signed_wheels
 
-    env = utf8_child_env(child_env_without_native_path_secret())
+    env = with_signed_wheels(utf8_child_env(child_env_without_native_path_secret()))
     env["VIRTUAL_ENV"] = sys.prefix
     uv = _uv_executable()
     # A desktop start has a short PATH, and the installer looks uv up there.

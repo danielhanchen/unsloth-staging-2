@@ -43,6 +43,7 @@ from utils.child_stdio import utf8_child_env
 from utils.hf_cache_settings import get_hf_cache_paths
 from utils.subprocess_compat import (
     windows_hidden_subprocess_kwargs as _windows_hidden_subprocess_kwargs,
+    with_signed_wheels,
 )
 from utils.utils import hf_env_offline
 
@@ -2569,8 +2570,10 @@ def _install_args_to_dir(
             text = True,
             encoding = "utf-8",
             errors = "replace",
-            env = utf8_child_env(
-                get_hf_cache_paths().child_env(child_env_without_native_path_secret())
+            env = with_signed_wheels(
+                utf8_child_env(
+                    get_hf_cache_paths().child_env(child_env_without_native_path_secret())
+                )
             ),
             **_windows_hidden_subprocess_kwargs(),
         )

@@ -838,11 +838,43 @@ function Install-UnslothStudio {
     function Test-WoaWheelhouseWheelIsRedundant {
         param([string]$Name, [string]$PyTag, [string]$AbiTag = "")
         if ($Name -notlike "*win_arm64*") { return $false }
+        # Build number "1unsloth": PyPI's wheel, signed by us. Same version, and uv prefers the build number.
+        if ($Name -match '-\d+unsloth-') { return $false }
         $fields = ($Name -replace '(?i)\.whl$', '') -split '-'
         if ($fields.Count -lt 5) { return $false }
         if (-not (Test-WoaResolveReachesPyPI)) { return $false }
         if (-not (Test-WoaWheelTagsUsable -Name $Name -PyTag $PyTag -AbiTag $AbiTag)) { return $false }
         return (Test-WoaPyPIWheel -Project $fields[0] -PyTag $PyTag -AbiTag $AbiTag -Floor $fields[1] -AllowAgnostic -Exact)
+    }
+
+    # uv keeps an installed PyPI copy of the same version, whose unsigned files Smart App Control can refuse any day.
+    function Install-WoaSignedCopies {
+        param([string]$WheelDir, [string]$PyTag, [string]$AbiTag)
+        $signed = @(Get-ChildItem -LiteralPath $WheelDir -Filter "*unsloth-*win_arm64.whl" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^[^-]+-[^-]+-\d+unsloth-' -and (Test-WoaWheelTagsUsable -Name $_.Name -PyTag $PyTag -AbiTag $AbiTag) })
+        $sites = @(Join-Path $VenvDir "Lib\site-packages")
+        $sites += @(Get-ChildItem -LiteralPath $StudioHome -Directory -Force -Filter ".venv_t5_*" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        foreach ($site in $sites) {
+            $specs = @()
+            foreach ($wheel in $signed) {
+                $name, $version, $build = ($wheel.Name -split '-')[0..2]
+                $info = Join-Path $site "$name-$version.dist-info"
+                try {
+                    if (@(Get-Content -LiteralPath (Join-Path $info "WHEEL") -ErrorAction Stop) -contains "Build: $build") { continue }
+                    # A library in use cannot be deleted, and half an uninstall breaks the package: leave that one.
+                    foreach ($row in @(Get-Content -LiteralPath (Join-Path $info "RECORD") -ErrorAction Stop)) {
+                        if ($row -match '^([^",]+\.(?:pyd|dll|exe)),') { [System.IO.File]::Open((Join-Path $site $Matches[1]), 'Open', 'ReadWrite', 'None').Dispose() }
+                    }
+                } catch { continue }
+                $specs += @("--reinstall-package", $name, "$name==$version")
+            }
+            if ($specs.Count -eq 0) { continue }
+            $count = $specs.Count / 3
+            if ($site -ne $sites[0]) { $specs += @("--target", $site) }
+            $code = Invoke-InstallCommand -Label "install signed copies" { & $script:UvExe pip install --python $VenvPython --no-deps --no-index --find-links $WheelDir @specs }
+            if ($code -eq 0) { substep "windows on arm: replaced $count package(s) in $(Split-Path -Leaf $site) with signed copies." }
+            else { substep "windows on arm: could not install the signed copies in $(Split-Path -Leaf $site); Smart App Control may refuse PyPI's files." "Yellow" }
+        }
     }
 
     function Test-WoaWheelAvailable {
@@ -7916,6 +7948,7 @@ exit 0
         }
         step "windows on arm" "native ARM64 CUDA stack selected"
         substep "overrides: $WoaOverrides"
+        Install-WoaSignedCopies -WheelDir $WoaWheelDir -PyTag $WoaWheelTag -AbiTag $WoaWheelAbi
     }
 
     if (-not (Test-VenvPythonReady -PythonExe $VenvPython)) {
@@ -10977,6 +11010,7 @@ sys.exit(2 if conflict else (0 if installed else 1))
         return (Exit-InstallFailure "unsloth studio setup failed (exit code $setupExit)" $setupExit)
     }
     Clear-TauriInstallError "studio setup completed"
+    if ($script:WoaNativeCudaTorch) { Install-WoaSignedCopies -WheelDir $WoaWheelDir -PyTag $WoaWheelTag -AbiTag $WoaWheelAbi }
 
     # The venv Scripts dir must stay off PATH: its python.exe would hijack the system one.
     $LegacyScriptsDir = Join-Path $VenvDir "Scripts"

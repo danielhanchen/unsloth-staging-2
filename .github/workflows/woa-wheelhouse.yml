@@ -644,6 +644,12 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --title "Windows on ARM wheelhouse" \
               --notes "Signed win_arm64 wheels for the native Windows on ARM installer: pyarrow (cp311-cp314) and sqlite-vec, which publish no win_arm64 wheel on PyPI, and pandas (cp311-cp314), whose PyPI files are not signed. The native binaries inside each wheel are Authenticode signed through Azure Trusted Signing; SHA256SUMS lists the digest of every wheel as published."
+          else
+            # Keep the signed copies of PyPI's wheels (build number "1unsloth"): this workflow does not build them.
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern index.txt --pattern SHA256SUMS --dir published
+            for list in index.txt SHA256SUMS; do
+              { grep -E -- '-[0-9]+unsloth-' "published/$list" || true; } | tr -d '\r' >> "wheelhouse/$list"
+            done
           fi
           # --clobber: a rolling wheelhouse; rebuilt wheels replace their predecessors.
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
