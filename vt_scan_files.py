@@ -34,7 +34,12 @@ def upload(key, path):
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{os.path.basename(path)}\"\r\n"
         "Content-Type: application/octet-stream\r\n\r\n"
     ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
-    return call(key, "POST", "/files", body, f"multipart/form-data; boundary={boundary}")["data"]["id"]
+    ctype = f"multipart/form-data; boundary={boundary}"
+    if len(body) < 32e6:
+        return call(key, "POST", "/files", body, ctype)["data"]["id"]
+    big = urllib.request.Request(call(key, "GET", "/files/upload_url")["data"], data = body, method = "POST", headers = {"x-apikey": key, "Content-Type": ctype})
+    with urllib.request.urlopen(big, timeout = 600) as r:
+        return json.load(r)["data"]["id"]
 
 
 def wait_analysis(key, analysis_id, wait):
