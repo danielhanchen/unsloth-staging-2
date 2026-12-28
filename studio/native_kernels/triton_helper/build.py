@@ -76,6 +76,16 @@ PLATFORMS = {
     "win_arm64": ("pythonarm64", "aarch64-windows-gnu", "arm64", 0xAA64),
 }
 HELPERS = {"cuda_utils": "nvidia", "hip_utils": "amd"}
+DESCRIPTION = """# unsloth-triton-helper
+
+Triton 3.7 and newer compile one small C file (`driver.c`) the first time they use a GPU. This package holds that file
+ready-made for NVIDIA and AMD, so that [Unsloth](https://github.com/unslothai/unsloth) can use Triton on a machine
+without a C compiler. Unsloth loads it by itself; there is nothing to call.
+
+It is used only when it was built from exactly the source of the installed Triton. Otherwise Triton compiles the file
+as always. The files are built from Triton's own MIT-licensed source by `studio/native_kernels/triton_helper/build.py`
+in the Unsloth repository, with no change to the code for NVIDIA.
+"""
 LIBHIP = '"/*py_libhip_search_path*/"'
 SYSTEM_LIBRARIES = re.compile(
     r"^(libcuda\.so\.1|lib[cm]\.so\.6|libdl\.so\.2|ld-linux-[a-z0-9-]+\.so\.\d)$"
@@ -319,7 +329,9 @@ def pack(platform, built, out, licence):
         f"{info}/METADATA": (
             f"Metadata-Version: 2.1\nName: {NAME.replace('_', '-')}\nVersion: {VERSION}\n"
             "Summary: Triton's C helper, prebuilt (and signed on Windows)\n"
+            "Home-page: https://github.com/unslothai/unsloth\nAuthor: Unsloth AI\n"
             f"License: MIT\nRequires-Python: >={'3.11' if platform.startswith('win') else '3.10'}\n"
+            f"Description-Content-Type: text/markdown\n\n{DESCRIPTION}"
         ).encode(),
         f"{info}/LICENSE": licence,
         f"{info}/WHEEL": f"Wheel-Version: 1.0\nGenerator: unsloth\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n".encode(),
