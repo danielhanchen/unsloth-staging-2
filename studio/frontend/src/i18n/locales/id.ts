@@ -1234,6 +1234,11 @@ export const id = {
     showPrompt: "Tampilkan prompt",
     hidePrompt: "Sembunyikan prompt",
   },
+  gpuMemoryNotice: {
+    title: "Model melambat",
+    description:
+      "Program lain sedang memakai memori kartu grafis. Tutup program itu agar kecepatan penuh kembali.",
+  },
   chatMenu: {
     more: "Opsi chat",
     copy: "Salin",
@@ -9045,8 +9050,6 @@ export const id = {
     toast: {
       chatNotFound: "Chat tidak ditemukan",
       chatNotFoundDescription: "Percakapan itu sudah tidak ada, jadi kami membuka chat baru.",
-      connectionsDisabled: "Penyedia model dinonaktifkan",
-      connectionsDisabledDescription: "Beralih dari model yang di-host.",
       alreadyLoading: "Model ini sudah sedang dimuat",
       alreadyLoadingDescription:
         "Model sedang diunduh sebagai bagian dari pemuatan yang berlangsung.",

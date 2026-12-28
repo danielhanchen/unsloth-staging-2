@@ -1137,6 +1137,11 @@ export const hi = {
     showPrompt: "प्रॉम्प्ट दिखाएँ",
     hidePrompt: "प्रॉम्प्ट छिपाएँ",
   },
+  gpuMemoryNotice: {
+    title: "मॉडल धीमा हो गया है",
+    description:
+      "कोई दूसरा प्रोग्राम ग्राफ़िक्स कार्ड की मेमोरी इस्तेमाल कर रहा है। पूरी गति वापस पाने के लिए उसे बंद करें।",
+  },
   // The chat header's "…" menu.
   chatMenu: {
     more: "चैट विकल्प",
@@ -8647,8 +8652,6 @@ export const hi = {
     toast: {
       chatNotFound: "चैट नहीं मिली",
       chatNotFoundDescription: "वह चैट अब मौजूद नहीं है, इसलिए हमने नई चैट खोल दी।",
-      connectionsDisabled: "मॉडल प्रदाता बंद किए गए",
-      connectionsDisabledDescription: "होस्ट किए गए मॉडल से हटकर दूसरा मॉडल चुना गया।",
       alreadyLoading: "यह मॉडल पहले से लोड हो रहा है",
       alreadyLoadingDescription: "चल रहे लोड के हिस्से के रूप में यह डाउनलोड हो रहा है।",
       downloadingInBackground: "बैकग्राउंड में डाउनलोड हो रहा है",

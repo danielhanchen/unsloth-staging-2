@@ -1137,6 +1137,11 @@ export const ja = {
     showPrompt: "プロンプトを表示",
     hidePrompt: "プロンプトを隠す",
   },
+  gpuMemoryNotice: {
+    title: "モデルの速度が低下しています",
+    description:
+      "別のプログラムがグラフィックカードのメモリを使用しています。そのプログラムを閉じると、元の速度に戻ります。",
+  },
   // The chat header's "…" menu.
   chatMenu: {
     more: "チャットのオプション",
@@ -8535,8 +8540,6 @@ export const ja = {
     toast: {
       chatNotFound: "チャットが見つかりません",
       chatNotFoundDescription: "そのチャットはもう存在しないため、新しいチャットを開きました。",
-      connectionsDisabled: "モデルプロバイダーを無効にしました",
-      connectionsDisabledDescription: "ホスト型モデルから切り替えました。",
       alreadyLoading: "このモデルはすでに読み込み中です",
       alreadyLoadingDescription: "進行中の読み込みの一部としてダウンロードしています。",
       downloadingInBackground: "バックグラウンドでダウンロード中",

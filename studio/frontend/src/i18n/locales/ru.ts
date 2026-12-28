@@ -1138,6 +1138,11 @@ export const ru = {
     showPrompt: "Показать промпт",
     hidePrompt: "Скрыть промпт",
   },
+  gpuMemoryNotice: {
+    title: "Модель работает медленнее",
+    description:
+      "Другая программа использует память видеокарты. Закройте её, чтобы вернуть полную скорость.",
+  },
   // The chat header's "…" menu.
   chatMenu: {
     more: "Параметры чата",
@@ -8672,8 +8677,6 @@ export const ru = {
     toast: {
       chatNotFound: "Чат не найден",
       chatNotFoundDescription: "Этого чата больше нет, поэтому мы открыли новый.",
-      connectionsDisabled: "Поставщики моделей отключены",
-      connectionsDisabledDescription: "Выполнен переход с облачной модели на другую.",
       alreadyLoading: "Эта модель уже загружается",
       alreadyLoadingDescription: "Она скачивается в рамках текущей загрузки.",
       downloadingInBackground: "Скачивание в фоне",

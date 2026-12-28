@@ -1136,6 +1136,11 @@ export const zhCN = {
     showPrompt: "显示提示词",
     hidePrompt: "隐藏提示词",
   },
+  gpuMemoryNotice: {
+    title: "模型速度变慢了",
+    description:
+      "另一个程序正在占用显卡内存。关闭该程序即可恢复全速。",
+  },
   // The chat header's "…" menu.
   chatMenu: {
     more: "聊天选项",
@@ -8470,8 +8475,6 @@ export const zhCN = {
     toast: {
       chatNotFound: "未找到聊天",
       chatNotFoundDescription: "该聊天已不存在，因此为你打开了新聊天。",
-      connectionsDisabled: "模型提供商已停用",
-      connectionsDisabledDescription: "已切换离开托管模型。",
       alreadyLoading: "此模型已在加载中",
       alreadyLoadingDescription: "它正作为当前加载的一部分进行下载。",
       downloadingInBackground: "正在后台下载",

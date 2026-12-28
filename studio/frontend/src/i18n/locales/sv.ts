@@ -1191,6 +1191,11 @@ export const sv = {
     showPrompt: "Visa prompt",
     hidePrompt: "Dölj prompt",
   },
+  gpuMemoryNotice: {
+    title: "Modellen har blivit långsammare",
+    description:
+      "Ett annat program använder grafikkortets minne. Stäng det för att få tillbaka full hastighet.",
+  },
   chatMenu: {
     more: "Chattalternativ",
     copy: "Kopiera",
@@ -8885,8 +8890,6 @@ export const sv = {
     toast: {
       chatNotFound: "Chatten hittades inte",
       chatNotFoundDescription: "Den tråden finns inte längre, så vi öppnade en ny chatt.",
-      connectionsDisabled: "Modelleverantörer inaktiverade",
-      connectionsDisabledDescription: "Bytte bort från den värdbaserade modellen.",
       alreadyLoading: "Den här modellen läses redan in",
       alreadyLoadingDescription: "Den hämtas som en del av den pågående inläsningen.",
       downloadingInBackground: "Hämtar i bakgrunden",

@@ -1230,6 +1230,11 @@ export const fa = {
     showPrompt: "نمایش پرامپت",
     hidePrompt: "پنهان کردن پرامپت",
   },
+  gpuMemoryNotice: {
+    title: "مدل کند شده است",
+    description:
+      "برنامهٔ دیگری از حافظهٔ کارت گرافیک استفاده می‌کند. آن را ببندید تا سرعت کامل برگردد.",
+  },
   chatMenu: {
     more: "گزینه‌های گفتگو",
     copy: "کپی",
@@ -9007,8 +9012,6 @@ export const fa = {
     toast: {
       chatNotFound: "گفتگو پیدا نشد",
       chatNotFoundDescription: "آن گفتگو دیگر وجود ندارد، برای همین گفتگوی جدیدی باز کردیم.",
-      connectionsDisabled: "ارائه‌دهندگان مدل غیرفعال شدند",
-      connectionsDisabledDescription: "از مدل میزبانی‌شده به مدل دیگری رفتید.",
       alreadyLoading: "این مدل از قبل در حال بارگذاری است",
       alreadyLoadingDescription: "به‌عنوان بخشی از بارگذاری در جریان، در حال دانلود است.",
       downloadingInBackground: "در حال دانلود در پس‌زمینه",

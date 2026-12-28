@@ -1235,6 +1235,11 @@ export const cs = {
     showPrompt: "Zobrazit prompt",
     hidePrompt: "Skrýt prompt",
   },
+  gpuMemoryNotice: {
+    title: "Model je zpomalený",
+    description:
+      "Paměť grafické karty používá jiný program. Zavřete ho a model poběží zase plnou rychlostí.",
+  },
   chatMenu: {
     more: "Možnosti chatu",
     copy: "Kopírovat",
@@ -9059,8 +9064,6 @@ export const cs = {
     toast: {
       chatNotFound: "Chat nebyl nalezen",
       chatNotFoundDescription: "Tento chat už neexistuje, proto jsme otevřeli nový.",
-      connectionsDisabled: "Poskytovatelé modelů jsou vypnutí",
-      connectionsDisabledDescription: "Došlo k přepnutí z hostovaného modelu na jiný.",
       alreadyLoading: "Tento model se už načítá",
       alreadyLoadingDescription: "Stahuje se v rámci probíhajícího načítání.",
       downloadingInBackground: "Stahuje se na pozadí",

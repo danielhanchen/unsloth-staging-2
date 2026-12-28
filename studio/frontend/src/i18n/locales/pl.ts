@@ -1242,6 +1242,11 @@ export const pl = {
     showPrompt: "Pokaż prompt",
     hidePrompt: "Ukryj prompt",
   },
+  gpuMemoryNotice: {
+    title: "Model działa wolniej",
+    description:
+      "Inny program używa pamięci karty graficznej. Zamknij go, aby przywrócić pełną szybkość.",
+  },
   chatMenu: {
     more: "Opcje czatu",
     copy: "Kopiuj",
@@ -9097,8 +9102,6 @@ export const pl = {
     toast: {
       chatNotFound: "Nie znaleziono czatu",
       chatNotFoundDescription: "Ten czat już nie istnieje, więc otworzyliśmy nowy.",
-      connectionsDisabled: "Dostawcy modeli wyłączeni",
-      connectionsDisabledDescription: "Przełączono z modelu hostowanego na inny.",
       alreadyLoading: "Ten model jest już wczytywany",
       alreadyLoadingDescription: "Jest pobierany w ramach trwającego wczytywania.",
       downloadingInBackground: "Pobieranie w tle",

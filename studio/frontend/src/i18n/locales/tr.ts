@@ -1228,6 +1228,11 @@ export const tr = {
     showPrompt: "İstemi göster",
     hidePrompt: "İstemi gizle",
   },
+  gpuMemoryNotice: {
+    title: "Model yavaşladı",
+    description:
+      "Başka bir program ekran kartının belleğini kullanıyor. Tam hıza dönmek için o programı kapatın.",
+  },
   chatMenu: {
     more: "Sohbet seçenekleri",
     copy: "Kopyala",
@@ -9035,8 +9040,6 @@ export const tr = {
     toast: {
       chatNotFound: "Sohbet bulunamadı",
       chatNotFoundDescription: "Bu sohbet artık mevcut değil, bu yüzden yeni bir sohbet açtık.",
-      connectionsDisabled: "Model sağlayıcıları devre dışı bırakıldı",
-      connectionsDisabledDescription: "Barındırılan modelden başka bir modele geçildi.",
       alreadyLoading: "Bu model zaten yükleniyor",
       alreadyLoadingDescription: "Süren yüklemenin bir parçası olarak indiriliyor.",
       downloadingInBackground: "Arka planda indiriliyor",

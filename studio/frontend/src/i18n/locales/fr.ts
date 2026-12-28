@@ -1139,6 +1139,11 @@ export const fr = {
     showPrompt: "Afficher le prompt",
     hidePrompt: "Masquer le prompt",
   },
+  gpuMemoryNotice: {
+    title: "Le modèle est ralenti",
+    description:
+      "Un autre programme utilise la mémoire de la carte graphique. Fermez-le pour retrouver toute la vitesse.",
+  },
   // The chat header's "…" menu.
   chatMenu: {
     more: "Options de la discussion",
@@ -8747,8 +8752,6 @@ export const fr = {
     toast: {
       chatNotFound: "Chat introuvable",
       chatNotFoundDescription: "Ce chat n'existe plus, nous en avons donc ouvert un nouveau.",
-      connectionsDisabled: "Fournisseurs de modèles désactivés",
-      connectionsDisabledDescription: "Le modèle hébergé n'est plus utilisé.",
       alreadyLoading: "Ce modèle est déjà en cours de chargement",
       alreadyLoadingDescription: "Son téléchargement fait partie du chargement en cours.",
       downloadingInBackground: "Téléchargement en arrière-plan",
