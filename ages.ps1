@@ -2,8 +2,7 @@ $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 $d = Join-Path $env:USERPROFILE 'Downloads'; New-Item -ItemType Directory -Force $d | Out-Null
 & wevtutil.exe sl 'Microsoft-Windows-SmartScreen/Debug' /e:true /q:true 2>$null
 New-Item -ItemType Directory -Force C:\ss | Out-Null
-gh release download ss-age -R $env:GITHUB_REPOSITORY -D C:\ss
-gh release download v0.1.942-beta -R unslothai/unsloth -p Unsloth-Desktop-Windows-x64.exe -O C:\ss\P-public-0.1.942.exe
+foreach ($v in 'v0.1.942-beta', 'v0.1.941-beta', 'v0.1.940-beta') { foreach ($k in '', '-x64', '-ARM64') { gh release download $v -R unslothai/unsloth -p "Unsloth-Desktop-Windows$k.exe" -O "C:\ss\public-$($v.Substring(1, 7))$k.exe" } }
 "NOW $((Get-Date).ToUniversalTime().ToString('MM-dd HH:mm')) UTC"
 foreach ($s in Get-ChildItem C:\ss\*.exe) { foreach ($name in @($s.Name)) {
     $f = Join-Path $d $name; Copy-Item $s.FullName $f -Force
