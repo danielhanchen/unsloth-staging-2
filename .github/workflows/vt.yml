@@ -12,4 +12,4 @@ jobs:
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
       run: |
-        python3 -u ws13_microsoft.py
+        python3 -u ws13_batch.py
