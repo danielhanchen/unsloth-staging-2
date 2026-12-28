@@ -200,3 +200,30 @@ def test_hidden_size_gate(monkeypatch, hidden, converts):
 def test_fp16_activations_need_loss_scaling():
     assert P.grad_scaler_kind("int8_lora_rotated", torch.float16) == "GradScaler"
     assert P.grad_scaler_kind("int8_lora_rotated", torch.bfloat16) == "none"
+
+
+@pytest.mark.parametrize(
+    "off, to_install, system, said",
+    [
+        (False, None, "posix", "Triton is not installed"),
+        (False, None, "nt", "Triton is not installed (pip install triton-windows)"),
+        (
+            True,
+            ("no C compiler was found. Install one", "install gcc"),
+            "posix",
+            "Triton is off: no C compiler was found. Install one: install gcc",
+        ),
+        (True, None, "nt", "Triton is off, Unsloth said why when it started"),
+    ],
+)
+def test_the_reason_without_triton(monkeypatch, off, to_install, system, said):
+    from types import SimpleNamespace
+
+    from unsloth import _triton_off, torch_native_fallback
+    from unsloth.kernels import int8_lora as IL
+
+    monkeypatch.setattr(IL, "triton", None)
+    monkeypatch.setattr(IL, "os", SimpleNamespace(name = system))
+    monkeypatch.setattr(_triton_off, "IS_OFF", off)
+    monkeypatch.setattr(torch_native_fallback, "_what_to_install", lambda: to_install)
+    assert IL.int8_lora_supported("cuda") == said

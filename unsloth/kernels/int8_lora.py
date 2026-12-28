@@ -239,11 +239,25 @@ def _no_prefetch(active):
         _PREFETCH.skip = previous
 
 
+def _why_no_triton() -> str:
+    from .. import _triton_off
+    from ..torch_native_fallback import _what_to_install
+
+    if not _triton_off.IS_OFF:
+        return "Triton is not installed" + (
+            " (pip install triton-windows)" if os.name == "nt" else ""
+        )
+    to_install = _what_to_install()
+    if to_install:
+        return "Triton is off: " + ": ".join(to_install)
+    return "Triton is off, Unsloth said why when it started"
+
+
 def int8_lora_supported(device) -> Optional[str]:
     """None when this device can run the int8 base, else why not."""
     device = torch.device(device)
     if triton is None:
-        return "Triton is not installed (on Windows: pip install triton-windows)"
+        return _why_no_triton()
     if device.type != "cuda":
         return f"needs an NVIDIA GPU or an AMD RDNA4 (gfx12) GPU (got {device})"
     if is_rocm_torch(torch):
