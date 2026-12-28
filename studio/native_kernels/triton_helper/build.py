@@ -83,7 +83,7 @@ ready-made for NVIDIA and AMD, so that [Unsloth](https://github.com/unslothai/un
 without a C compiler. Unsloth loads it by itself; there is nothing to call.
 
 It is used only when it was built from exactly the source of the installed Triton. Otherwise Triton compiles the file
-as always. The files are built from Triton's own MIT-licensed source by `studio/native_kernels/triton_helper/build.py`
+as always. The `py3-none-any` wheel is empty: it lets the package install on systems the ready-made files do not fit. The files are built from Triton's own MIT-licensed source by `studio/native_kernels/triton_helper/build.py`
 in the Unsloth repository, with no change to the code for NVIDIA.
 """
 LIBHIP = '"/*py_libhip_search_path*/"'
@@ -322,7 +322,9 @@ def compile_linux(platform, found, cache, work):
 
 
 def pack(platform, built, out, licence):
+    """Platform "any": a wheel without files for the systems no other one fits, so that Unsloth installs there too."""
     info = f"{NAME}-{VERSION}.dist-info"
+    python = "3.9" if platform == "any" else "3.11" if platform.startswith("win") else "3.10"
     files = {
         f"{NAME}/__init__.py": b'"""Triton\'s C helper, built by Unsloth (studio/native_kernels/triton_helper)."""\n',
         **{f"{NAME}/{path}": data for path, data in sorted(built.items())},
@@ -330,11 +332,11 @@ def pack(platform, built, out, licence):
             f"Metadata-Version: 2.1\nName: {NAME.replace('_', '-')}\nVersion: {VERSION}\n"
             "Summary: Triton's C helper, prebuilt (and signed on Windows)\n"
             "Home-page: https://github.com/unslothai/unsloth\nAuthor: Unsloth AI\n"
-            f"License: MIT\nRequires-Python: >={'3.11' if platform.startswith('win') else '3.10'}\n"
+            f"License: MIT\nRequires-Python: >={python}\n"
             f"Description-Content-Type: text/markdown\n\n{DESCRIPTION}"
         ).encode(),
         f"{info}/LICENSE": licence,
-        f"{info}/WHEEL": f"Wheel-Version: 1.0\nGenerator: unsloth\nRoot-Is-Purelib: false\nTag: py3-none-{platform}\n".encode(),
+        f"{info}/WHEEL": f"Wheel-Version: 1.0\nGenerator: unsloth\nRoot-Is-Purelib: {str(platform == 'any').lower()}\nTag: py3-none-{platform}\n".encode(),
     }
     record = "".join(
         f"{p},sha256={base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b'=').decode()},{len(d)}\n"
@@ -364,6 +366,7 @@ def main():
         built = compile_linux(platform, found, cache, args.work / "linux")
         path = pack(platform, built, args.out, (args.work / "linux" / "LICENSE").read_bytes())
         print(path, len(built), "files", path.stat().st_size, "bytes")
+    print(pack("any", {}, args.out, (args.work / "linux" / "LICENSE").read_bytes()))
     found = sources("triton-windows", TRITON, cache, args.work)
     for platform in PLATFORMS:
         # Triton has ARM64 wheels from 3.8 on, for NVIDIA only.
