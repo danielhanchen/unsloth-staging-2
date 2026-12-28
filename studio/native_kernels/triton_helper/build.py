@@ -324,7 +324,8 @@ def compile_linux(platform, found, cache, work):
 def pack(platform, built, out, licence):
     """Platform "any": a wheel without files for the systems no other one fits, so that Unsloth installs there too."""
     info = f"{NAME}-{VERSION}.dist-info"
-    python = "3.9" if platform == "any" else "3.11" if platform.startswith("win") else "3.10"
+    # 3.9 like Unsloth, though no file is for it: pip must not stop there.
+    python = "3.11" if platform.startswith("win") else "3.9"
     files = {
         f"{NAME}/__init__.py": b'"""Triton\'s C helper, built by Unsloth (studio/native_kernels/triton_helper)."""\n',
         **{f"{NAME}/{path}": data for path, data in sorted(built.items())},
