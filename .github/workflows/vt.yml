@@ -12,4 +12,4 @@ jobs:
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
       run: |
-        for f in files/*; do python3 -u vt_scan_files.py "$(basename "$f")=$f" --wait 1200 --again; sleep 20; done
+        python3 -u ws13_microsoft.py
