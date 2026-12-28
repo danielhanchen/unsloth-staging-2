@@ -106,6 +106,7 @@ from .diffusion_families import (
     supported_family_names,
     family_for_checkpoint,
     family_pipeline_class,
+    family_selectable,
     companion_base,
     transformer_config_overrides_for,
     transformer_variant_differs_from_base,
@@ -8515,7 +8516,8 @@ class DiffusionBackend:
         if pick_pipeline_class and pick_pipeline_class != fam.pipeline_class:
             # A GGUF routed to the native sd.cpp engine needs no pipeline class, so an older diffusers is fine.
             try:
-                assert_pipeline_class_available(pick_pipeline_class, fam.name)
+                if not family_selectable(replace(fam, pipeline_class = pick_pipeline_class)):
+                    assert_pipeline_class_available(pick_pipeline_class, fam.name)
             except ValueError:
                 if not _gguf_pick_runs_native(fam, kind, gguf_filename):
                     raise
@@ -9808,7 +9810,9 @@ class DiffusionBackend:
                 )
                 if not offline:
                     import_beside_download(
-                        self.load_progress, lambda: _engage_imports(kwargs.get("speed_mode"))
+                        self.load_progress,
+                        lambda: _engage_imports(kwargs.get("speed_mode")),
+                        cancel_event = cancel_event,
                     )
                 try:
                     staged = self._prefetch_files(
@@ -9889,6 +9893,7 @@ class DiffusionBackend:
                 # A cancelled or superseded load must not stamp its error onto the current load.
                 if self._load_token != token:
                     return
+                exc = getattr(cancel_event, "import_error", None) or exc
                 # A console that cannot encode the record (cp1252 on Windows) must not lose the error the client polls for.
                 try:
                     logger.error("diffusion.load_failed: %s", exc, exc_info = True)
@@ -12985,6 +12990,11 @@ class DiffusionBackend:
             logger.debug("dynamo pre-import skipped: %r", exc)
 
         import diffusers
+
+        variant_class = family_pipeline_class(fam, base, checkpoint_base, repo_id, gguf_filename)
+        if variant_class and variant_class != fam.pipeline_class:
+            # The request read only the version; the unload comes next.
+            assert_pipeline_class_available(variant_class, fam.name)
 
         # A Hub 429 / offline answer in transformers' Mistral regex probe must not fail a cached tokenizer load.
         from .tokenizer_hub_probe import install as _guard_tokenizer_hub_probe
