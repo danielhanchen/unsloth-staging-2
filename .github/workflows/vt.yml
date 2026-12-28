@@ -1,0 +1,15 @@
+name: VirusTotal of the installer scripts
+'on': {push: {branches: [vt-scanfile]}}
+permissions: {contents: read}
+jobs:
+  vt:
+    name: VirusTotal
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v4
+    - name: Scan
+      env:
+        VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
+      run: |
+        for f in files/*; do python3 -u vt_scan_files.py "$(basename "$f")=$f" --wait 900; sleep 20; done
