@@ -1,4 +1,4 @@
-name: VirusTotal of the installer scripts
+name: VirusTotal of older versions of install.sh
 'on': {push: {branches: [vt-scanfile]}}
 permissions: {contents: read}
 jobs:
@@ -12,4 +12,4 @@ jobs:
       env:
         VT_API_KEY: ${{ secrets.VIRUS_TOTAL_API_TOKEN }}
       run: |
-        for f in files/*; do python3 -u vt_scan_files.py "$(basename "$f")=$f" --wait 900; sleep 20; done
+        python3 -u ws13_first_flagged.py
