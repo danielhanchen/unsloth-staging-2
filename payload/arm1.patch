@@ -1,0 +1,269 @@
+diff --git a/tests/test_moe_lora_targets.py b/tests/test_moe_lora_targets.py
+index 590d285eb67602349708f251367732ad842970cc..e828df17feb9d0db7eb4dabdf0e40c21440b001e 100644
+--- a/tests/test_moe_lora_targets.py
++++ b/tests/test_moe_lora_targets.py
+@@ -913,3 +913,67 @@ def test_default_targets_warn_only_when_the_experts_stay_frozen(target_modules,
+         "experts" in name for name, param in model.named_parameters() if param.requires_grad
+     )
+     assert any("will NOT be trained" in message for message in records) is not trained
++
++
++def _qwen3_moe():
++    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
++    return Qwen3MoeForCausalLM(Qwen3MoeConfig(intermediate_size = 32, **_TINY))
++
++
++def _gpt_oss():
++    transformers = pytest.importorskip("transformers")
++    sizes = {k: v for k, v in _TINY.items() if k not in ("moe_intermediate_size", "num_experts")}
++    return transformers.GptOssForCausalLM(
++        transformers.GptOssConfig(intermediate_size = 32, num_local_experts = 4, **sizes)
++    )
++
++
++@pytest.mark.parametrize("build", (_gpt_oss, _qwen3_moe))
++@pytest.mark.parametrize(
++    "request_",
++    (
++        dict(target_modules = ["gate_prj", "up_proj"]),
++        dict(target_modules = ["q_proj", "v_proj"]),
++        dict(target_modules = ["gate_proj", "up_proj"], finetune_mlp_modules = False),
++        dict(finetune_language_layers = False),
++    ),
++)
++def test_a_request_that_reaches_no_expert_still_stops(build, request_, vision):
++    model = build()
++    if "gate_prj" in str(request_) and hasattr(model.model.layers[0].mlp.experts, "__getitem__"):
++        pytest.skip("transformers 4 has one Linear per expert, so up_proj matches")
++    model.max_seq_length = 32
++    options = dict(finetune_vision_layers = False, finetune_attention_modules = False)
++    with pytest.raises(RuntimeError, match = "No (layers|modules) to finetune"):
++        vision.FastBaseModel.get_peft_model(
++            model, r = 2, use_gradient_checkpointing = False, **{**options, **request_}
++        )
++
++
++def test_experts_alone_on_the_last_layer(vision):
++    model = _gpt_oss()
++    model.max_seq_length = 32
++    model = vision.FastBaseModel.get_peft_model(
++        model,
++        r = 2,
++        finetune_vision_layers = False,
++        finetune_attention_modules = False,
++        finetune_last_n_layers = 1,
++        use_gradient_checkpointing = False,
++    )
++    trained = [name for name, p in model.named_parameters() if p.requires_grad]
++    assert len(trained) == 4 and all(".layers.1.mlp.experts." in name for name in trained)
++
++
++def test_experts_alone_with_dora_name_the_reason(vision):
++    model = _gpt_oss()
++    model.max_seq_length = 32
++    with pytest.raises(ValueError, match = "use_dora"):
++        vision.FastBaseModel.get_peft_model(
++            model,
++            r = 2,
++            finetune_vision_layers = False,
++            finetune_attention_modules = False,
++            use_dora = True,
++            use_gradient_checkpointing = False,
++        )
+diff --git a/tests/version_compat/test_trl_fake_train_cpu.py b/tests/version_compat/test_trl_fake_train_cpu.py
+index 03bca36a9585f976ea69e629228e67af3789a7de..0e6783f6e1926eab7a049dc9cd5b7b8ee6317b45 100644
+--- a/tests/version_compat/test_trl_fake_train_cpu.py
++++ b/tests/version_compat/test_trl_fake_train_cpu.py
+@@ -318,6 +318,91 @@ def test_fastmodel_reload_keeps_grpo_lora_methods(tmp_path, monkeypatch):
+     assert not hasattr(reloaded, "load_lora")
+ 
+ 
++def _transformers_5():
++    import transformers
++    return int(transformers.__version__.split(".")[0]) >= 5
++
++
++def _saved_tiny_moe(family, path):
++    import transformers
++    from tokenizers import Tokenizer, models
++
++    sizes = dict(
++        vocab_size = 128,
++        hidden_size = 64,
++        num_hidden_layers = 2,
++        num_attention_heads = 4,
++        num_key_value_heads = 2,
++        head_dim = 16,
++        num_experts_per_tok = 2,
++        bos_token_id = 1,
++        eos_token_id = 2,
++        pad_token_id = 0,
++    )
++    if family == "gpt_oss":
++        config = transformers.GptOssConfig(intermediate_size = 32, num_local_experts = 4, **sizes)
++    else:
++        config = transformers.Qwen3MoeConfig(
++            intermediate_size = 64, moe_intermediate_size = 32, num_experts = 4, **sizes
++        )
++    transformers.AutoModelForCausalLM.from_config(config).save_pretrained(path)
++    vocab = {f"t{i}": i for i in range(config.vocab_size)}
++    transformers.PreTrainedTokenizerFast(
++        tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "t3")),
++        pad_token = "t0",
++        bos_token = "t1",
++        eos_token = "t2",
++        unk_token = "t3",
++    ).save_pretrained(path)
++
++
++@pytest.mark.parametrize("family", ["gpt_oss", "qwen3_moe"])
++@pytest.mark.parametrize("api", ["FastModel", "FastLanguageModel"])
++def test_lora_on_the_experts_alone(tmp_path, monkeypatch, family, api):
++    """The MLP of these models has no Linear layer: its weights are stacked Parameters."""
++    from transformers import Trainer
++    import unsloth
++
++    monkeypatch.setattr(Trainer, "get_batch_samples", Trainer.get_batch_samples)
++    api = getattr(unsloth, api)
++    base = str(tmp_path / "base")
++    _saved_tiny_moe(family, base)
++    options = dict(
++        load_in_4bit = False,
++        max_seq_length = 512,
++        device_map = {"": "cpu"},
++        dtype = torch.bfloat16,
++        local_files_only = True,
++        use_gradient_checkpointing = False,
++        attn_implementation = "eager",
++    )
++    mlp = ["gate_proj", "up_proj", "down_proj"]
++    no_attention = dict(finetune_vision_layers = False, finetune_attention_modules = False)
++    requests = [
++        {**no_attention, "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", *mlp]},
++        {"target_modules": mlp, "finetune_vision_layers": False},
++    ]
++    # transformers 4 keeps one Linear per Qwen3-MoE expert: trained only when the names are asked for.
++    if api is unsloth.FastModel and (family == "gpt_oss" or _transformers_5()):
++        requests.append(no_attention)
++    for number, request in enumerate(requests):
++        model, _ = api.from_pretrained(model_name = base, **options)
++        model = api.get_peft_model(model, r = 4, use_gradient_checkpointing = False, **request)
++        trained = {name for name, p in model.named_parameters() if p.requires_grad}
++        assert trained and all(".mlp.experts." in name for name in trained), request
++        assert all(any(f"layers.{i}." in name for name in trained) for i in range(2))
++        with torch.no_grad():
++            for p in model.parameters():
++                if p.requires_grad:
++                    p.fill_(0.5)
++        adapter = str(tmp_path / f"adapter{number}")
++        model.save_pretrained(adapter)
++        model, _ = api.from_pretrained(model_name = adapter, **options)
++        reloaded = [p for name, p in model.named_parameters() if "lora_" in name]
++        assert len(reloaded) == len(trained)
++        assert all(bool((p == 0.5).all()) for p in reloaded)
++
++
+ def test_dpo_trains_on_cpu(tmp_path):
+     from datasets import Dataset
+     from trl import DPOConfig, DPOTrainer
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index 881c33e9b3a6087ac2d81e5e2c2a110e918d881b..225019f89023e0d4533a2052e894eac82d609081 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -101,6 +101,7 @@ __all__ = [
+     "gguf_drop_bitsandbytes",
+     "resolve_vllm_model_path",
+     "is_moe_model",
++    "names_only_known_layers",
+     "install_block_swap",
+     "offload_embedding_if_tight",
+     "embedding_tight_at_load",
+@@ -18392,6 +18393,16 @@ def _resolve_moe_parameter_name(
+ _MOE_BROAD_MLP_TARGETS = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
+ 
+ 
++def names_only_known_layers(model, target_modules) -> bool:
++    """True unless an explicit list has a name that is neither an MLP projection nor a module of the model."""
++    if target_modules is None:
++        return True
++    unknown = set(target_modules) - _MOE_BROAD_MLP_TARGETS
++    if unknown:
++        unknown -= {name.rpartition(".")[2] for name, _ in model.named_modules()}
++    return not unknown
++
++
+ # Fallback expert paths (decoder, VLM text cores) when the model cannot be walked.
+ _MOE_FALLBACK_EXPERT_PATHS = tuple(
+     f"{base}{index}.mlp.experts."
+diff --git a/unsloth/models/vision.py b/unsloth/models/vision.py
+index ef03bce1bc6540f9cb48f8d98b89307573d69a17..028a982e954adb1aeb34502e10fbb7746750c1d6 100644
+--- a/unsloth/models/vision.py
++++ b/unsloth/models/vision.py
+@@ -7562,15 +7562,32 @@ class FastBaseModel:
+             and _is_speech_forward(model)
+             and model.get_output_embeddings() is not None
+         )
+-        if target_modules is None or (target_modules == "all-linear" and not _peft_expands):
+-            target_modules = get_peft_regex(
+-                model,
+-                finetune_vision_layers = finetune_vision_layers,
+-                finetune_language_layers = finetune_language_layers,
+-                finetune_attention_modules = finetune_attention_modules,
+-                finetune_mlp_modules = finetune_mlp_modules,
+-                **_audio_kwargs,
++        # get_peft_regex knows only Linear layers. Stacked experts are Parameters and may be the whole MLP.
++        _no_linear_error = None
++
++        def _may_be_stacked_experts():
++            return (
++                finetune_language_layers
++                and finetune_mlp_modules
++                and target_parameters is None
++                and is_moe_model(model)
++                and names_only_known_layers(model, None if _auto_targets else target_modules)
+             )
++
++        if target_modules is None or (target_modules == "all-linear" and not _peft_expands):
++            try:
++                target_modules = get_peft_regex(
++                    model,
++                    finetune_vision_layers = finetune_vision_layers,
++                    finetune_language_layers = finetune_language_layers,
++                    finetune_attention_modules = finetune_attention_modules,
++                    finetune_mlp_modules = finetune_mlp_modules,
++                    **_audio_kwargs,
++                )
++            except RuntimeError as error:
++                if not _may_be_stacked_experts():
++                    raise
++                _no_linear_error, target_modules = error, []
+             _target_modules_auto_regex = True
+         else:
+             assert type(target_modules) in (list, tuple, str)
+@@ -7607,13 +7624,15 @@ class FastBaseModel:
+                         target_modules = list(target_modules),
+                         **_audio_kwargs,
+                     )
+-                except RuntimeError:
++                except RuntimeError as error:
+                     # Mixtral's [w1, w2, w3]: block_sparse_moe has no MLP tag, so Zoo matches nothing.
+                     expert_regex = None
+                     if finetune_language_layers and finetune_mlp_modules:
+                         expert_regex = native_expert_only_regex(model, target_modules)
+                     if expert_regex is None:
+-                        raise
++                        if not _may_be_stacked_experts():
++                            raise
++                        _no_linear_error, expert_regex = error, []
+                     target_modules = expert_regex
+                 _target_modules_auto_regex = True
+                 _target_modules_from_explicit_list = True
+@@ -7772,6 +7791,8 @@ class FastBaseModel:
+         target_modules, target_parameters = drop_blocked_expert_targets(
+             model, target_modules, target_parameters, kwargs, user_given = _user_target_parameters
+         )
++        if _no_linear_error is not None and not target_modules and not target_parameters:
++            raise _no_linear_error
+         validate_init_target_parameters(init_lora_weights, target_parameters)
+ 
+         lora_dropout = lora_config_dropout(lora_dropout, target_parameters)
