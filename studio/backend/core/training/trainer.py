@@ -2561,6 +2561,7 @@ class UnslothTrainer:
         modules_to_save: list = None,
         random_state: int = 3407,
         use_pissa: bool = False,
+        auto_vision_targets: bool = True,
     ) -> bool:
         try:
             if self.model is None:
@@ -2764,6 +2765,13 @@ class UnslothTrainer:
                 logger.info(f"  - Finetune language layers: {finetune_language_layers}")
                 logger.info(f"  - Finetune attention modules: {finetune_attention_modules}")
                 logger.info(f"  - Finetune MLP modules: {finetune_mlp_modules}\n")
+                # Studio's text defaults miss vision projections like qkv and proj.
+                if (
+                    auto_vision_targets
+                    and isinstance(target_modules, list)
+                    and set(target_modules) == set(_STUDIO_DEFAULT_TARGETS)
+                ):
+                    target_modules = None
 
                 self.model = FastVisionModel.get_peft_model(
                     self.model,
