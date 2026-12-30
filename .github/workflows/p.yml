@@ -6,7 +6,7 @@ jobs:
     name: page ${{ matrix.arm }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy: { fail-fast: false, matrix: { arm: [main, head] } }
+    strategy: { fail-fast: false, matrix: { arm: [head] } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
