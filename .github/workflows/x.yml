@@ -1,0 +1,127 @@
+name: Release smoke next version
+'on':
+  push:
+    branches:
+    - release-smoke-next-1230053407
+permissions:
+  contents: read
+jobs:
+  links-linux:
+    name: links-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: &id001
+      GH_TOKEN: ''
+      PYTHONUTF8: '1'
+      UNSLOTH_SKIP_AUTOSTART: '1'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: 'python -m http.server 18977 --bind 127.0.0.1 --directory wheels > http.log 2>&1 &
+
+        sleep 2
+
+        set -o pipefail; NOCARD=1 DEPS=--with-deps LINKS=http://127.0.0.1:18977/ INSTALLER=https://unsloth.ai/install.sh VERSION=2026.12.18 TAG=b13729-mix-8561dd4 OLDVER=2026.12.17 OLDGIT=v0.1.943-beta OLDTAG=b13729-mix-2232914 WORK=$RUNNER_TEMP/w bash dev_unix.sh 2>&1 | tee run.log; x=$?; cp $RUNNER_TEMP/w/*.log $RUNNER_TEMP/w/*.json $RUNNER_TEMP/w/*.png . ; grep -q ''THIS DEVICE update PASS fresh PASS pages PASS'' run.log || exit 1; echo "WHEEL FETCHED FROM THE FOLDER: $(grep -c ''GET /unsloth-'' http.log) times"; [ "$(grep -c ''GET /unsloth-'' http.log)" -gt 0 ]'
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: links-linux
+        path: '*.json
+
+          *.log
+
+          *.png
+
+          log.txt'
+        retention-days: 3
+  links-win:
+    name: links-win
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env: *id001
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: 'true'
+    - shell: pwsh
+      run: '$web = Start-Process python -ArgumentList ''-m'',''http.server'',''18977'',''--bind'',''127.0.0.1'',''--directory'',''wheels'' -PassThru -WindowStyle Hidden -RedirectStandardError http.log -RedirectStandardOutput http_out.log; Start-Sleep 2
+
+        powershell -NoProfile -ExecutionPolicy Bypass -File dev_win.ps1 $env:RUNNER_TEMP\w 2026.12.18 b13729-mix-8561dd4 -OldVer 2026.12.17 -OldGit v0.1.943-beta -OldTag b13729-mix-2232914 -Links http://127.0.0.1:18977/ -Installer https://unsloth.ai/install.ps1 -NoCard *>&1 | Tee-Object run.log; $x = $LASTEXITCODE
+
+        Copy-Item $env:RUNNER_TEMP\w\*.log, $env:RUNNER_TEMP\w\*.json, $env:RUNNER_TEMP\w\*.png . -ErrorAction SilentlyContinue; $n = @(Select-String -Path http.log -Pattern ''GET /unsloth-'').Count; Write-Host "WHEEL FETCHED FROM THE FOLDER: $n times"; if ($x -or -not $n) { exit 1 }'
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: links-win
+        path: '*.json
+
+          *.log
+
+          *.png
+
+          log.txt'
+        retention-days: 3
+  pypi-linux:
+    name: pypi-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env: *id001
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: set -o pipefail; sudo -E env OLDVER=2026.12.17 OLDGIT=v0.1.943-beta INSTALLER=https://unsloth.ai/install.sh bash next_linux.sh wheels/unsloth-*.whl 2>&1 | tee run.log; x=$?; sudo cp /srv/next/*.log /srv/next/pypi/log.txt . ; exit $x
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: pypi-linux
+        path: '*.json
+
+          *.log
+
+          *.png
+
+          log.txt'
+        retention-days: 3
+  pypi-win:
+    name: pypi-win
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env: *id001
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: 'true'
+    - shell: pwsh
+      run: $w = (Get-ChildItem wheels/unsloth-*.whl | Select-Object -First 1).FullName; powershell -NoProfile -ExecutionPolicy Bypass -File next_win.ps1 $w -OldVer 2026.12.17 -OldGit v0.1.943-beta -Installer https://unsloth.ai/install.ps1 *>&1 | Tee-Object run.log; $x = $LASTEXITCODE; Copy-Item C:\next\*.log, C:\next\pypi\log.txt . -ErrorAction SilentlyContinue; exit $x
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: pypi-win
+        path: '*.json
+
+          *.log
+
+          *.png
+
+          log.txt'
+        retention-days: 3
