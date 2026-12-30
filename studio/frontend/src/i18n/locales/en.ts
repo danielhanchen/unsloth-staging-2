@@ -8093,11 +8093,17 @@ export const en = {
       upgrading: "Upgrading to the full install...",
       gettingReady: "Getting things ready...",
       upgradingDetail:
-        "Downloading PyTorch and its libraries for this machine's GPU. This can take several minutes.",
+        "Adding PyTorch. Your chats, models and settings stay.",
       wontTakeLong: "This won’t take long.",
       upgradeFailed: "Could not upgrade to the full install",
       keepCurrent: "Keep using Unsloth without it",
       updateFailed: "Update failed",
+    },
+    downloads: {
+      preparing: "Checking what is missing...",
+      now: "Downloading {name}",
+      size: "{done} of {total}",
+      installing: "Downloaded, installing now...",
     },
     closing: "Closing Unsloth Desktop...",
     closingDetail: "Shutting down the backend.",

@@ -805,6 +805,7 @@ function TauriWrapper({ children }: { children: ReactNode }) {
     externalServerPort,
     currentStepIndex,
     progressDetail,
+    downloads,
     startupMessage,
     elevationPackages,
     closing,
@@ -1133,6 +1134,7 @@ function TauriWrapper({ children }: { children: ReactNode }) {
             diskFull={installDiskFull}
             currentStepIndex={currentStepIndex}
             progressDetail={startupProgressDetail}
+            downloads={downloads}
             startupMessage={startupMessage}
             elevationPackages={elevationPackages}
             upgradingToFull={upgradingToFull}

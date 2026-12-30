@@ -719,6 +719,7 @@ fn stream_output(
                         diagnostics::append_phase_line(&attempt_clone.handle, "stdout", &text);
                         // install.sh sends per-dependency lines on stderr and install.ps1 on stdout, so both readers filter.
                         if install_watchdog::note_progress(&watch_clone, &text) {
+                            let _ = app_clone.emit("install-download", &text);
                             info!("[install][stdout] {}", text);
                             continue;
                         }
@@ -796,6 +797,7 @@ fn stream_output(
                         let text = String::from_utf8_lossy(trim_line_endings(&buf)).into_owned();
                         diagnostics::append_phase_line(&attempt_clone.handle, "stderr", &text);
                         if install_watchdog::note_progress(&watch_clone, &text) {
+                            let _ = app_clone.emit("install-download", &text);
                             info!("[install][stderr] {}", text);
                             continue;
                         }
