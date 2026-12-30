@@ -10886,7 +10886,8 @@ sys.exit(2 if conflict else (0 if installed else 1))
         $_hadNonInteractive = Test-Path Env:UNSLOTH_NONINTERACTIVE
         if ($script:InstallUacUnanswerable -and -not $_hadNonInteractive) { $env:UNSLOTH_NONINTERACTIVE = "1" }
         try {
-            Invoke-ManagedUnslothCli -Python $VenvPython -Arguments $studioArgs
+            # PowerShell ISE turns warnings of a program into errors.
+            & { $ErrorActionPreference = "Continue"; Invoke-ManagedUnslothCli -Python $VenvPython -Arguments $studioArgs }
         } finally {
             if (-not $_hadNonInteractive) { Remove-Item Env:UNSLOTH_NONINTERACTIVE -ErrorAction SilentlyContinue }
         }
