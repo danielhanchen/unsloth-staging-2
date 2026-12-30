@@ -646,6 +646,7 @@ import {
   withEnhanceChoice,
 } from "./lib/prompt-enhance";
 import { EnhancedPromptRecipeRow, EnhancePromptControls } from "./prompt-enhance-panel";
+import { getPromptUpsamplerStatus } from "./prompt-upsampler-api";
 import { recipeTimeLabel } from "./lib/recipe-time";
 import { offersStagePicture, stripPickShowsOnly, toolTakesStage } from "./lib/tool-source";
 import { upscaledSize } from "./lib/upscale-size";
@@ -2234,6 +2235,7 @@ export function ImagesPage({
   const [busy, setBusy] = useState<Busy>(null);
   // A reload stops the backend upsampler; this re-warms it.
   const [loadEpoch, setLoadEpoch] = useState(0);
+  const [unenhancedRuns, setUnenhancedRuns] = useState(0);
   const wasLoading = useRef(false);
   useEffect(() => {
     if (wasLoading.current && busy !== "loading") setLoadEpoch((n) => n + 1);
@@ -6508,8 +6510,16 @@ export function ImagesPage({
           setSessionSeed(runSeed);
         }
         if (enhanceOn && exact === null && upsamplerCapability.supported) {
-          const notice = enhancementNotice(res.images[0]?.prompt_enhancement);
-          if (notice) toast.info(notice.title, { id: "prompt-enhancement-notice", description: notice.description });
+          const outcome = res.images[0]?.prompt_enhancement;
+          setUnenhancedRuns((n) => (outcome === "unavailable" ? n + 1 : 0));
+          const tell = (notice: ReturnType<typeof enhancementNotice>) => {
+            if (notice) toast.info(notice.title, { id: "prompt-enhancement-notice", description: notice.description });
+          };
+          if (outcome === "unavailable") {
+            void getPromptUpsamplerStatus(undefined, status?.family)
+              .then((upsampler) => tell(enhancementNotice(outcome, upsampler)))
+              .catch(() => {});
+          } else tell(enhancementNotice(outcome));
         }
         if (res.images.some((image) => image.snapback === false)) {
           toast.info("Unchanged areas were not restored", {
@@ -8954,6 +8964,7 @@ export function ImagesPage({
                     enabled={enhanceOn}
                     onEnabledChange={changeEnhancePrompt}
                     modelKey={`${status?.repo_id ?? ""}|${status?.gguf_filename ?? ""}|${loadEpoch}`}
+                    unenhancedRuns={unenhancedRuns}
                     family={status?.family ?? null}
                     prompt={prompt}
                     previewRequest={() => {
