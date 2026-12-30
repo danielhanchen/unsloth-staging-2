@@ -1,0 +1,1618 @@
+diff --git a/tests/_ep_layout_runs.py b/tests/_ep_layout_runs.py
+index 2e6abb74a98b19cc844ef776f667a93e4387b0d0..a62484054354cfbe716e61f187c1b6e3d13fdc1c 100644
+--- a/tests/_ep_layout_runs.py
++++ b/tests/_ep_layout_runs.py
+@@ -308,7 +308,8 @@ def _launch(out, name, world, layout, args):
+     )
+     if "keep" in args[3]:
+         env["UNSLOTH_EP_KEEP_ROWS"] = "1"
+-    if "bf16" in args[3]:
++    # A CPU without bfloat16 loads float32 otherwise; Unsloth reads this once, while it is imported.
++    if any(name in args[3] for name in ("bf16", "fp8", "int8")):
+         env["UNSLOTH_CPU_BF16"] = "1"
+     if "fp32" in args[3]:  # 4-bit experts compute in bfloat16 otherwise
+         env["UNSLOTH_CPU_BF16"] = "0"
+diff --git a/tests/_low_precision_on_cpu.py b/tests/_low_precision_on_cpu.py
+index 1a18730e68887f1b20a2f896fb6c2aca01247549..950eb645cf7e9a04985b876688f8b781f50b3b5c 100644
+--- a/tests/_low_precision_on_cpu.py
++++ b/tests/_low_precision_on_cpu.py
+@@ -43,7 +43,7 @@ def loader(load, kind):
+     from unsloth.models import float8_training as float8
+     from unsloth.models import onthefly_quant, tp_env
+ 
+-    os.environ.update(UNSLOTH_CPU_BF16 = "1", UNSLOTH_INT8_LORA_MIN_HIDDEN = "0")
++    os.environ["UNSLOTH_INT8_LORA_MIN_HIDDEN"] = "0"
+ 
+     def from_pretrained(
+         model_name,
+diff --git a/tests/_shared/shard_durations.json b/tests/_shared/shard_durations.json
+index f3efdc2bf37dc010daee53b58060cf3a3b99df09..c67d2dc419982d4ff4ab8f82e96e42e3f627d715 100644
+--- a/tests/_shared/shard_durations.json
++++ b/tests/_shared/shard_durations.json
+@@ -186,7 +186,9 @@
+ "tests/test_qwen4exp_parallel_gloo.py":{"*":1,"test_qwen4exp_parallel_matches_one_process[fsdp2_2]":31,"test_qwen4exp_parallel_matches_one_process[pp2_1f1b]":29,"test_qwen4exp_parallel_matches_one_process[pp2_gpipe]":29,"test_qwen4exp_parallel_matches_one_process[pp4_gpipe_mb4]":43,"test_qwen4exp_parallel_matches_one_process[tp2]":35,"test_qwen4exp_parallel_matches_one_process[tp4_kv_replicated]":46},
+ "tests/test_rank_zygote_gloo.py":{"*":1,"test_a_forked_rank_reports_what_a_spawned_rank_does":200},
+ "tests/test_tp_dpo_peft_ref_adapter_gloo.py":{"*":1,"test_tp_dpo_fresh_adapter_uses_disabled_adapter_reference":38,"test_tp_dpo_trained_adapter_is_refused":27},
+-"tests/test_tp_env_gloo.py":{"*":2,"test_dp_average_caps_buckets_and_matches_per_tensor_mean":40,"test_dp_average_keeps_fp16_finite_and_bf16_fp32_unchanged":40,"test_dp_average_matches_ddp_for_gradients_on_some_replicas":39,"test_env_layout_parsing_and_refusals":23,"test_env_pp_model_init_is_refused[plain-patched]":33,"test_env_pp_model_init_is_refused[plain-plain_import]":31,"test_env_pp_model_init_is_refused[unsloth_loaders-patched]":39,"test_env_pp_model_init_is_refused[unsloth_loaders-plain_import]":34,"test_env_tp2_trainer_matches_one_process[full_load]":62,"test_env_tp2_trainer_matches_one_process[sharded_16bit]":67,"test_env_tp2_with_fsdp2_flag_and_no_dp_dimension":87,"test_env_tp2_x_dp2_trainer_matches_one_process[ddp_dp2]":81,"test_env_tp2_x_dp2_trainer_matches_one_process[fsdp2_dp2]":97,"test_env_tp_adamw_8bit_steps_local_shards[tp2]":92,"test_env_tp_adamw_8bit_steps_local_shards[tp2_fsdp2_dp2]":89,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2]":53,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2_adamw_8bit]":29,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2_ddp_dp2]":66,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2_fsdp2_dp2]":75,"test_env_tp_model_and_model_init_is_refused":30,"test_env_tp_model_init_is_refused[plain]":40,"test_env_tp_model_init_is_refused[unsloth_loaders]":41,"test_env_tp_model_init_is_refused_after_plain_import[plain]":32,"test_env_tp_model_init_is_refused_after_plain_import[unsloth_loaders]":27,"test_env_tp_x_accelerate_fsdp_is_refused":47},
++"tests/test_tp_env_gloo.py":{"*":2,"test_env_layout_parsing_and_refusals":23,"test_env_tp2_trainer_matches_one_process[full_load]":62,"test_env_tp2_trainer_matches_one_process[sharded_16bit]":67,"test_env_tp2_with_fsdp2_flag_and_no_dp_dimension":87,"test_env_tp2_x_dp2_trainer_matches_one_process[ddp_dp2]":81,"test_env_tp2_x_dp2_trainer_matches_one_process[fsdp2_dp2]":97,"test_env_tp_adamw_8bit_steps_local_shards[tp2]":92,"test_env_tp_adamw_8bit_steps_local_shards[tp2_fsdp2_dp2]":89},
++"tests/test_tp_env_refusals_gloo.py":{"*":2,"test_dp_average_caps_buckets_and_matches_per_tensor_mean":40,"test_dp_average_keeps_fp16_finite_and_bf16_fp32_unchanged":40,"test_dp_average_matches_ddp_for_gradients_on_some_replicas":39,"test_env_pp_model_init_is_refused[plain-patched]":33,"test_env_pp_model_init_is_refused[plain-plain_import]":31,"test_env_pp_model_init_is_refused[unsloth_loaders-patched]":39,"test_env_pp_model_init_is_refused[unsloth_loaders-plain_import]":34,"test_env_tp_model_and_model_init_is_refused":30,"test_env_tp_model_init_is_refused[plain]":40,"test_env_tp_model_init_is_refused[unsloth_loaders]":41,"test_env_tp_model_init_is_refused_after_plain_import[plain]":32,"test_env_tp_model_init_is_refused_after_plain_import[unsloth_loaders]":27,"test_env_tp_x_accelerate_fsdp_is_refused":47},
++"tests/test_tp_env_resume_gloo.py":{"*":2,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2]":53,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2_adamw_8bit]":29,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2_ddp_dp2]":66,"test_env_tp_checkpoint_resume_equals_uninterrupted[tp2_fsdp2_dp2]":75},
+ "tests/test_tp_eval_gloo.py":{"*":2,"test_cached_generate_through_a_wrapped_tp_forward_matches_one_process":64,"test_trainer_evaluates_a_tensor_parallel_model_like_one_process[1-2]":67,"test_trainer_evaluates_a_tensor_parallel_model_like_one_process[2-2]":82},
+ "tests/test_tp_full_finetune_gloo.py":{"*":2,"test_env_tp2_full_finetuning_trainer_matches_one_process":74,"test_env_tp2_x_fsdp2_full_finetuning_is_refused_before_training":45,"test_tp2_full_finetuning_matches_one_process[gemma2]":40,"test_tp2_full_finetuning_matches_one_process[llama]":38,"test_tp2_full_finetuning_matches_one_process[llama_bias]":38,"test_tp2_full_finetuning_matches_one_process[qwen3]":38,"test_tp2_qat_inexact_schemes_are_refused[int8_axis-per-row (PerAxis) scale spans the in_features]":31,"test_tp2_qat_inexact_schemes_are_refused[int8_int4-QAT fake quantization of activations]":38,"test_tp2_qat_weight_only_matches_one_process[int4-False-1]":35,"test_tp2_qat_weight_only_matches_one_process[int4-False-2]":42,"test_tp2_qat_weight_only_matches_one_process[int4-True-1]":40,"test_tp2_qat_weight_only_matches_one_process[int4-True-2]":38,"test_tp2_qat_weight_only_matches_one_process[int8_group-False-2]":43,"test_tp2_qat_weight_only_matches_one_process[int8_group-True-2]":41},
+ "tests/test_tp_gdn_gloo.py":{"*":1,"test_gdn_heads_sharded_4bit_matches_one_process[qwen3_5]":24,"test_gdn_heads_sharded_4bit_matches_one_process[qwen3_next]":26,"test_gdn_heads_sharded_matches_one_process[qwen3_5]":25,"test_gdn_heads_sharded_matches_one_process[qwen3_5_moe]":23,"test_gdn_heads_sharded_matches_one_process[qwen3_8]":28,"test_gdn_heads_sharded_matches_one_process[qwen3_next]":21,"test_gdn_heads_sharded_through_the_conv1d_module[qwen3_5]":24,"test_gdn_heads_sharded_through_the_conv1d_module[qwen3_next]":23},
+diff --git a/tests/pp_gloo_train.py b/tests/pp_gloo_train.py
+index bdc1438daa412ddc8b5f3eac0c308b5307d2b149..1eb3de330c802ea77bb048628c61c07ba78798cb 100644
+--- a/tests/pp_gloo_train.py
++++ b/tests/pp_gloo_train.py
+@@ -3,10 +3,15 @@
+ 
+ """One training script for one process or UNSLOTH_PARALLEL ranks, whose results tests compare."""
+ 
++import atexit
+ import json
+ import os
++import select
++import signal
+ import subprocess
+ import sys
++import tempfile
++import time
+ 
+ import torch
+ 
+@@ -32,7 +37,7 @@ DENSE = {
+     ),
+ }
+ 
+-RUN = r"""
++IMPORTS = r"""
+ import faulthandler, json, os, sys, time
+ # A run that hangs says where, in its log, before train() ends it.
+ faulthandler.enable()  # an abort shows its Python stack
+@@ -43,6 +48,37 @@ import unsloth
+ from unsloth import FastLanguageModel
+ from datasets import Dataset
+ from transformers import TrainerCallback
++"""
++
++# Importing Unsloth takes most of a tiny run. A server imports it once and forks a fresh process for every run,
++# which goes on below the loop as a process started by itself would.
++SERVE = r"""
++if sys.argv[2:]:  # as TRAIN does first
++    from unsloth.models import pp_driver
++faulthandler.cancel_dump_traceback_later()
++for line in sys.stdin:
++    job = json.loads(line)
++    pid = os.fork()
++    if pid == 0:
++        break
++    os.write(int(sys.argv[1]), b"%d\n" % pid)
++    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
++    os.write(int(sys.argv[1]), b"%d\n" % code)
++else:
++    sys.exit()
++os.close(int(sys.argv[1]))
++log = os.open(job["log"], os.O_WRONLY | os.O_APPEND)
++os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
++os.dup2(log, 1)
++os.dup2(log, 2)
++for name, value in job["env"].items():  # only a run's own: the import changed others
++    os.environ.pop(name, None) if value is None else os.environ.__setitem__(name, value)
++os.chdir(job["cwd"])
++sys.argv[1:] = job["args"]
++faulthandler.dump_traceback_later(float(os.environ.get("PP_TEST_STACKS_AFTER", "840")), exit = True)
++"""
++
++TRAIN = r"""
+ cfg = json.loads(sys.argv[1])
+ path, out, kind = cfg["path"], cfg["out"], cfg["trainer"]
+ if not cfg.get("whole_passes"):
+@@ -308,6 +344,102 @@ torch.save(
+ if torch.distributed.is_available() and torch.distributed.is_initialized():
+     torch.distributed.destroy_process_group()  # else a gloo thread still running at exit can abort the process
+ """
++RUN = IMPORTS + TRAIN
++
++
++_servers = {}  # what a run's environment sets at import -> its server, the last used one last
++
++
++class _Server:
++    def __init__(self, script, env, driver):
++        self.log = tempfile.NamedTemporaryFile("w+", suffix = ".log")
++        self.reply, theirs = os.pipe()
++        self.proc = subprocess.Popen(
++            [sys.executable, script, str(theirs), *driver],
++            env = env,
++            stdin = subprocess.PIPE,
++            stdout = self.log,
++            stderr = subprocess.STDOUT,
++            pass_fds = (theirs,),
++        )
++        os.close(theirs)
++
++    def close(self):
++        self.proc.kill()
++        self.proc.wait()
++        self.proc.stdin.close()
++        self.log.close()
++        os.close(self.reply)
++
++
++class _Run:
++    """A forked run, with the part of subprocess.Popen that train() uses."""
++
++    def __init__(self, server, job):
++        self.server, self.log, self.lines, self.code, self.text = server, job["log"], [], None, b""
++        try:
++            server.proc.stdin.write(json.dumps(job).encode() + b"\n")
++            server.proc.stdin.flush()
++        except BrokenPipeError:
++            pass  # it ended in the import: wait() shows its log
++
++    def _read(self, count, timeout):
++        end = time.monotonic() + timeout
++        while len(self.lines) < count:
++            if not select.select([self.server.reply], [], [], max(0, end - time.monotonic()))[0]:
++                raise subprocess.TimeoutExpired("run", timeout)
++            part = os.read(self.server.reply, 64)
++            if not part:
++                with open(self.server.log.name) as said, open(self.log, "a") as log:
++                    log.write(said.read())
++                self.lines = [0, self.server.proc.wait() or 1]
++                break
++            *whole, self.text = (self.text + part).split(b"\n")
++            self.lines += map(int, whole)
++
++    def wait(self, timeout = 60):
++        self._read(2, timeout)
++        self.code = self.lines[1]
++        return self.code
++
++    def poll(self):
++        try:
++            return self.wait(0)
++        except subprocess.TimeoutExpired:
++            return None
++
++    def kill(self):
++        try:
++            self._read(1, 0)
++        except subprocess.TimeoutExpired:  # still in the import
++            self.server.proc.kill()
++        if len(self.lines) == 1:
++            os.kill(self.lines[0], signal.SIGKILL)
++        self.wait()
++
++
++def _close_servers(keep = 0):
++    while len(_servers) > keep:
++        _servers.pop(next(iter(_servers))).close()
++
++
++atexit.register(_close_servers)
++
++
++def _fork(script, args, env, cwd, log):
++    of_one_run = ("MASTER_PORT", "PYTEST_CURRENT_TEST", "PP_TEST_STACKS_AFTER")  # not read by the import
++    driver = () if json.loads(args[0]).get("whole_passes") else ("driver",)
++    with open(script) as f:
++        key = (driver, f.read(), *sorted((k, v) for k, v in env.items() if k not in of_one_run))
++    server = _servers.pop(key, None)
++    if server is None or server.proc.poll() is not None:
++        if server is not None:
++            server.close()
++        _close_servers(4)  # four ranks and the run of one process: about 0.6 GB each
++        server = _Server(script, env, driver)
++    _servers[key] = server
++    own = {k: env.get(k) for k in of_one_run}
++    return _Run(server, dict(args = args, env = own, cwd = cwd, log = log))
+ 
+ 
+ def two_cards():
+@@ -417,8 +549,11 @@ def train(
+             LOCAL_WORLD_SIZE = str(world),
+         )
+     script, out = os.path.join(tmp, "run.py"), os.path.join(tmp, name)
++    text = RUN
++    if start is None and not gpus and sys.platform == "linux" and RUN.startswith(IMPORTS):
++        start, text = _fork, IMPORTS + SERVE + RUN[len(IMPORTS) :]
+     with open(script, "w") as f:
+-        f.write(RUN)
++        f.write(text)
+     asked_gc = cfg.get("gc") in (True, "unsloth")
+     cfg = json.dumps(
+         {
+@@ -537,3 +672,36 @@ def same_training(
+         allowed = limits[min(step, len(limits) - 1)]
+         close(merged(ranks, "grads", step), want, allowed, f"gradients of step {step}")
+     close(merged(ranks, "weights"), one["weights"], limits[-1], "weights")
++
++
++GRPO = dict(
++    num_generations = 4,
++    max_completion_length = 12,
++    max_prompt_length = 64,
++    temperature = 1.0,
++    learning_rate = 1e-2,
++    beta = 0.1,
++    router_aux_loss_coef = 0.0,  # Unsloth's GRPO forms none; its one-process CPU scorer would
++)
++
++
++def same_logs(
++    ranks,
++    one,
++    limit = 1e-3,
++):
++    import pytest
++
++    for res in ranks:
++        assert len(res["log"]) == len(one["log"])
++        for step, (got, want) in enumerate(zip(res["log"], one["log"])):
++            for key, value in want.items():
++                if step == 0 and key == "rewards/accuracies":
++                    continue  # before the first update every pair ties, up to rounding
++                # Only one-process GRPO logs entropy, through Unsloth's CPU scorer.
++                if (
++                    isinstance(value, float)
++                    and "time" not in key
++                    and (key in got or key != "entropy")
++                ):
++                    assert got[key] == pytest.approx(value, abs = limit, rel = limit), key
+diff --git a/tests/test_pp_driver_gloo.py b/tests/test_pp_driver_gloo.py
+index 1a909fe699533eec40f28e9667b32b9db6cfa236..3eb1befeb69dbc598ad6fa1b3530b13521d128ae 100644
+--- a/tests/test_pp_driver_gloo.py
++++ b/tests/test_pp_driver_gloo.py
+@@ -2,39 +2,7 @@
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+ import pytest
+-import torch
+-from tests.pp_gloo_train import MOE, MULTIMODAL, checkpoint, close, merged, same_training, train
+-
+-
+-GRPO = dict(
+-    num_generations = 4,
+-    max_completion_length = 12,
+-    max_prompt_length = 64,
+-    temperature = 1.0,
+-    learning_rate = 1e-2,
+-    beta = 0.1,
+-    router_aux_loss_coef = 0.0,  # Unsloth's GRPO forms none; its one-process CPU scorer would
+-)
+-
+-
+-def _same_logs(
+-    ranks,
+-    one,
+-    limit = 1e-3,
+-):
+-    for res in ranks:
+-        assert len(res["log"]) == len(one["log"])
+-        for step, (got, want) in enumerate(zip(res["log"], one["log"])):
+-            for key, value in want.items():
+-                if step == 0 and key == "rewards/accuracies":
+-                    continue  # before the first update every pair ties, up to rounding
+-                # Only one-process GRPO logs entropy, through Unsloth's CPU scorer.
+-                if (
+-                    isinstance(value, float)
+-                    and "time" not in key
+-                    and (key in got or key != "entropy")
+-                ):
+-                    assert got[key] == pytest.approx(value, abs = limit, rel = limit), key
++from tests.pp_gloo_train import GRPO, checkpoint, close, merged, same_logs, same_training, train
+ 
+ 
+ @pytest.mark.parametrize("family", ["llama", "qwen3", "gemma3_text"])
+@@ -51,7 +19,7 @@ def test_pp2_preference_trainers_match_one_process(trainer, family, tmp_path):
+         assert res["driver"]["steps"] >= 6, res["driver"]
+     assert two[1]["driver"]["microbatches"] > two[1]["driver"]["forwards"] > 0
+     same_training(two, one)
+-    _same_logs(two, one)
++    same_logs(two, one)
+ 
+ 
+ def test_pp2_small_batches_run_whole_unless_asked(tmp_path):
+@@ -79,38 +47,7 @@ def test_pp2_grpo_matches_one_process(family, tmp_path):
+     two = train(str(tmp_path), "two", path, "pp=2", 2, trainer = "grpo", args = GRPO)
+     assert two[1]["driver"]["decode_steps"] > 0, two[1]["driver"]
+     same_training(two, one, limit = 2e-4, loss = 1e-4)
+-    _same_logs(two, one)
+-
+-
+-@pytest.mark.parametrize(
+-    "trainer,family",
+-    [("kto", "qwen3_moe"), *(("dpo", f) for f in MOE)],
+-)
+-def test_pp2_moe_router_loss_of_preference_trainers_matches_one_process(trainer, family, tmp_path):
+-    pytest.importorskip("trl")
+-    checkpoint(family, str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    for aux in (0.5, 0.0):
+-        kw = dict(trainer = trainer, args = dict(router_aux_loss_coef = aux))
+-        [one] = train(str(tmp_path), f"one{aux}", path, **kw)
+-        two = train(str(tmp_path), f"two{aux}", path, "pp=2", 2, **kw)
+-        same_training(two, one)
+-        _same_logs(two, one)
+-
+-
+-def test_pp2_padding_free_moe_dpo_matches_one_process(tmp_path):
+-    pytest.importorskip("trl")
+-    checkpoint("qwen3_moe", str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    kw = dict(trainer = "dpo", args = dict(padding_free = True, router_aux_loss_coef = 0.5))
+-    [one] = train(str(tmp_path), "one", path, **kw)
+-    two = train(str(tmp_path), "two", path, "pp=2", 2, **kw)
+-    assert [res["padding_free"] for res in two] == [one["padding_free"]] * 2
+-    same_training(two, one)
+-    if not one["padding_free"]:
+-        pytest.skip(
+-            reason = "one process turns padding_free off with this TRL too: only padded rows compared"
+-        )
++    same_logs(two, one)
+ 
+ 
+ @pytest.mark.parametrize(
+@@ -160,30 +97,7 @@ def test_pp2_more_trainers_match_one_process(trainer, tmp_path):
+     [one] = train(str(tmp_path), "one", path, trainer = trainer, args = args)
+     two = train(str(tmp_path), "two", path, "pp=2", 2, trainer = trainer, args = args)
+     same_training(two, one, limit = 2e-4, loss = 1e-4)
+-    _same_logs(two, one)
+-
+-
+-@pytest.mark.parametrize("family", [f for f in MULTIMODAL if f != "gemma4_moe"])
+-@pytest.mark.parametrize("trainer", ["dpo", "grpo"])
+-def test_pp2_multimodal_checkpoints_train_on_text(trainer, family, tmp_path):
+-    # Gemma 4 E2B's per-layer inputs are looked up by every stage.
+-    pytest.importorskip("trl")
+-    pytest.importorskip("transformers.models." + family.replace("_e2b", ""))
+-    import transformers
+-
+-    if int(transformers.__version__.split(".")[0]) < 5:
+-        pytest.skip("4.x: TRL's DPO wants a processor, and the pipeline refuses these models' loss")
+-    checkpoint(family, str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    args = dict(GRPO, max_completion_length = 8) if trainer == "grpo" else {}
+-    # The tiny Gemma 4's norms amplify fp32 rounding, so it runs in fp64.
+-    kw = dict(trainer = trainer, args = args, double = family.startswith("gemma4"))
+-    [one] = train(str(tmp_path), "one", path, **kw)
+-    two = train(str(tmp_path), "two", path, "pp=2", 2, **kw)
+-    if kw["double"]:
+-        assert {g.dtype for g in one["grads"][1].values() if g is not None} == {torch.float64}
+-    assert trainer == "dpo" or two[1]["driver"]["decode_steps"] > 0, two[1]["driver"]
+-    same_training(two, one, limit = 1e-3 if family == "gemma4_unified" else 3e-4, loss = 1e-4)
++    same_logs(two, one)
+ 
+ 
+ @pytest.mark.parametrize("trainer", ["dpo", "kto"])
+@@ -198,43 +112,6 @@ def test_pp2_precomputed_reference_scores_match_one_process(trainer, tmp_path):
+     same_training(two, one, limit = 3e-5)
+ 
+ 
+-def test_pp2_x_ddp2_dpo_replicas_match_the_mean_of_two_batches(tmp_path):
+-    # DDP semantics: each replica's loss is over its own pairs, gradients are averaged.
+-    pytest.importorskip("trl")
+-    checkpoint("llama", str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    kw = dict(trainer = "dpo", args = dict(per_device_train_batch_size = 2))
+-    ddp = train(str(tmp_path), "ddp", path, "dp=2", 2, **kw)
+-    four = train(str(tmp_path), "four", path, "pp=2,dp=2", 4, **kw)
+-    stages = [[r for r in four if f"stage {k}" in r["stage"]] for k in range(2)]
+-    assert [len(s) for s in stages] == [2, 2]
+-    for pair in zip(*stages):
+-        same_training(pair, ddp[0])
+-        _same_logs(pair, ddp[0])
+-
+-
+-@pytest.mark.parametrize(
+-    "trainer,family",
+-    [
+-        ("dpo", "llama"),
+-        ("dpo", "qwen3"),
+-        ("kto", "gemma3_text"),
+-        ("grpo", "llama"),
+-        ("grpo", "gemma3_text"),
+-    ],
+-)
+-def test_pp2_x_tp2_matches_one_process(trainer, family, tmp_path):
+-    pytest.importorskip("trl")
+-    checkpoint(family, str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    args = GRPO if trainer == "grpo" else dict(gradient_accumulation_steps = 2)
+-    [one] = train(str(tmp_path), "one", path, trainer = trainer, args = args)
+-    four = train(str(tmp_path), "four", path, "pp=2,tp=2", 4, trainer = trainer, args = args)
+-    assert trainer != "grpo" or four[-1]["driver"]["decode_steps"] > 0, four[-1]["driver"]
+-    same_training(four, one, limit = 2e-4 if trainer == "grpo" else 3e-5, loss = 1e-4)
+-    _same_logs(four, one)
+-
+-
+ def test_pp2_dpo_resumes_a_checkpoint_and_saves_the_one_process_adapter(tmp_path):
+     pytest.importorskip("trl")
+     from safetensors.torch import load_file
+@@ -264,37 +141,6 @@ def test_pp2_dpo_resumes_a_checkpoint_and_saves_the_one_process_adapter(tmp_path
+     close(*adapters, 2e-5, "saved adapter")
+ 
+ 
+-def test_pp4_dpo_matches_one_process(tmp_path):
+-    pytest.importorskip("trl")
+-    checkpoint("qwen3", str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    [one] = train(str(tmp_path), "one", path, trainer = "dpo")
+-    four = train(str(tmp_path), "four", path, "pp=4", 4, trainer = "dpo")
+-    same_training(four, one)
+-    _same_logs(four, one)
+-
+-
+-def test_pp4_grpo_matches_one_process(tmp_path):
+-    pytest.importorskip("trl")
+-    checkpoint("llama", str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    [one] = train(str(tmp_path), "one", path, trainer = "grpo", args = GRPO)
+-    four = train(str(tmp_path), "four", path, "pp=4", 4, trainer = "grpo", args = GRPO)
+-    same_training(four, one, limit = 2e-4, loss = 1e-4)
+-
+-
+-@pytest.mark.parametrize("trainer", ["sft", "dpo"])
+-@pytest.mark.parametrize("family", MOE)
+-def test_pp4_moe_with_checkpointing_matches_one_process(family, trainer, tmp_path):
+-    pytest.importorskip("trl")
+-    checkpoint(family, str(tmp_path / "model"))
+-    path = str(tmp_path / "model")
+-    kw = dict(trainer = trainer, gc = True, args = dict(router_aux_loss_coef = 0.5))
+-    [one] = train(str(tmp_path), "one", path, **kw)
+-    four = train(str(tmp_path), "four", path, "pp=4", 4, **kw)
+-    same_training(four, one)
+-
+-
+ @pytest.mark.parametrize("where", ["forward", "backward"])
+ @pytest.mark.parametrize("trainer", ["dpo", "grpo"])
+ def test_an_error_on_the_last_stage_ends_the_run_and_is_shown(trainer, where, tmp_path):
+diff --git a/tests/test_pp_driver_layouts_gloo.py b/tests/test_pp_driver_layouts_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a094cb8059813bc6b732e7b414ffaa726c8d05e
+--- /dev/null
++++ b/tests/test_pp_driver_layouts_gloo.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import pytest
++import torch
++from tests.pp_gloo_train import GRPO, MULTIMODAL, checkpoint, same_logs, same_training, train
++
++
++@pytest.mark.parametrize("family", [f for f in MULTIMODAL if f != "gemma4_moe"])
++@pytest.mark.parametrize("trainer", ["dpo", "grpo"])
++def test_pp2_multimodal_checkpoints_train_on_text(trainer, family, tmp_path):
++    # Gemma 4 E2B's per-layer inputs are looked up by every stage.
++    pytest.importorskip("trl")
++    pytest.importorskip("transformers.models." + family.replace("_e2b", ""))
++    import transformers
++
++    if int(transformers.__version__.split(".")[0]) < 5:
++        pytest.skip("4.x: TRL's DPO wants a processor, and the pipeline refuses these models' loss")
++    checkpoint(family, str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    args = dict(GRPO, max_completion_length = 8) if trainer == "grpo" else {}
++    # The tiny Gemma 4's norms amplify fp32 rounding, so it runs in fp64.
++    kw = dict(trainer = trainer, args = args, double = family.startswith("gemma4"))
++    [one] = train(str(tmp_path), "one", path, **kw)
++    two = train(str(tmp_path), "two", path, "pp=2", 2, **kw)
++    if kw["double"]:
++        assert {g.dtype for g in one["grads"][1].values() if g is not None} == {torch.float64}
++    assert trainer == "dpo" or two[1]["driver"]["decode_steps"] > 0, two[1]["driver"]
++    same_training(two, one, limit = 1e-3 if family == "gemma4_unified" else 3e-4, loss = 1e-4)
++
++
++def test_pp2_x_ddp2_dpo_replicas_match_the_mean_of_two_batches(tmp_path):
++    # DDP semantics: each replica's loss is over its own pairs, gradients are averaged.
++    pytest.importorskip("trl")
++    checkpoint("llama", str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    kw = dict(trainer = "dpo", args = dict(per_device_train_batch_size = 2))
++    ddp = train(str(tmp_path), "ddp", path, "dp=2", 2, **kw)
++    four = train(str(tmp_path), "four", path, "pp=2,dp=2", 4, **kw)
++    stages = [[r for r in four if f"stage {k}" in r["stage"]] for k in range(2)]
++    assert [len(s) for s in stages] == [2, 2]
++    for pair in zip(*stages):
++        same_training(pair, ddp[0])
++        same_logs(pair, ddp[0])
++
++
++@pytest.mark.parametrize(
++    "trainer,family",
++    [
++        ("dpo", "llama"),
++        ("dpo", "qwen3"),
++        ("kto", "gemma3_text"),
++        ("grpo", "llama"),
++        ("grpo", "gemma3_text"),
++    ],
++)
++def test_pp2_x_tp2_matches_one_process(trainer, family, tmp_path):
++    pytest.importorskip("trl")
++    checkpoint(family, str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    args = GRPO if trainer == "grpo" else dict(gradient_accumulation_steps = 2)
++    [one] = train(str(tmp_path), "one", path, trainer = trainer, args = args)
++    four = train(str(tmp_path), "four", path, "pp=2,tp=2", 4, trainer = trainer, args = args)
++    assert trainer != "grpo" or four[-1]["driver"]["decode_steps"] > 0, four[-1]["driver"]
++    same_training(four, one, limit = 2e-4 if trainer == "grpo" else 3e-5, loss = 1e-4)
++    same_logs(four, one)
++
++
++def test_pp4_dpo_matches_one_process(tmp_path):
++    pytest.importorskip("trl")
++    checkpoint("qwen3", str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    [one] = train(str(tmp_path), "one", path, trainer = "dpo")
++    four = train(str(tmp_path), "four", path, "pp=4", 4, trainer = "dpo")
++    same_training(four, one)
++    same_logs(four, one)
++
++
++def test_pp4_grpo_matches_one_process(tmp_path):
++    pytest.importorskip("trl")
++    checkpoint("llama", str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    [one] = train(str(tmp_path), "one", path, trainer = "grpo", args = GRPO)
++    four = train(str(tmp_path), "four", path, "pp=4", 4, trainer = "grpo", args = GRPO)
++    same_training(four, one, limit = 2e-4, loss = 1e-4)
+diff --git a/tests/test_pp_driver_moe_gloo.py b/tests/test_pp_driver_moe_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..472c9c67bb715e9d44a7b3270aa2c498a9571146
+--- /dev/null
++++ b/tests/test_pp_driver_moe_gloo.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import pytest
++from tests.pp_gloo_train import MOE, checkpoint, same_logs, same_training, train
++
++
++@pytest.mark.parametrize(
++    "trainer,family",
++    [("kto", "qwen3_moe"), *(("dpo", f) for f in MOE)],
++)
++def test_pp2_moe_router_loss_of_preference_trainers_matches_one_process(trainer, family, tmp_path):
++    pytest.importorskip("trl")
++    checkpoint(family, str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    for aux in (0.5, 0.0):
++        kw = dict(trainer = trainer, args = dict(router_aux_loss_coef = aux))
++        [one] = train(str(tmp_path), f"one{aux}", path, **kw)
++        two = train(str(tmp_path), f"two{aux}", path, "pp=2", 2, **kw)
++        same_training(two, one)
++        same_logs(two, one)
++
++
++def test_pp2_padding_free_moe_dpo_matches_one_process(tmp_path):
++    pytest.importorskip("trl")
++    checkpoint("qwen3_moe", str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    kw = dict(trainer = "dpo", args = dict(padding_free = True, router_aux_loss_coef = 0.5))
++    [one] = train(str(tmp_path), "one", path, **kw)
++    two = train(str(tmp_path), "two", path, "pp=2", 2, **kw)
++    assert [res["padding_free"] for res in two] == [one["padding_free"]] * 2
++    same_training(two, one)
++    if not one["padding_free"]:
++        pytest.skip(
++            reason = "one process turns padding_free off with this TRL too: only padded rows compared"
++        )
++
++
++@pytest.mark.parametrize("trainer", ["sft", "dpo"])
++@pytest.mark.parametrize("family", MOE)
++def test_pp4_moe_with_checkpointing_matches_one_process(family, trainer, tmp_path):
++    pytest.importorskip("trl")
++    checkpoint(family, str(tmp_path / "model"))
++    path = str(tmp_path / "model")
++    kw = dict(trainer = trainer, gc = True, args = dict(router_aux_loss_coef = 0.5))
++    [one] = train(str(tmp_path), "one", path, **kw)
++    four = train(str(tmp_path), "four", path, "pp=4", 4, **kw)
++    same_training(four, one)
+diff --git a/tests/test_tp_env_gloo.py b/tests/test_tp_env_gloo.py
+index feaffffceffd1adc7e82dbd2fc45a22d113c237c..931df707f842e8491cf8544acb3812fe92a5a215 100644
+--- a/tests/test_tp_env_gloo.py
++++ b/tests/test_tp_env_gloo.py
+@@ -10,6 +10,8 @@ if multiprocessing.parent_process() is not None or getattr(
+     from real_accelerator import hide_accelerators
+     hide_accelerators()
+ 
++import functools  # noqa: E402
++import inspect  # noqa: E402
+ import sys  # noqa: E402
+ import tempfile  # noqa: E402
+ 
+@@ -334,303 +336,7 @@ def _case_env(
+     return res
+ 
+ 
+-def _case_dp_average(rank, world, tmp):
+-    error = _import_checkout_unsloth()
+-    if error is not None:
+-        return {"skip": error}
+-    import torch.distributed as dist
+-    from torch.distributed.device_mesh import init_device_mesh
+-
+-    from unsloth.models import tp_native
+-
+-    dist.init_process_group("gloo")
+-    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("dp",))
+-    one, both, none, frozen = (torch.nn.Parameter(torch.zeros(3)) for _ in range(4))
+-    frozen.requires_grad_(False)
+-    one.grad = torch.full((3,), 4.0) if rank == 0 else None
+-    both.grad = torch.full((3,), float(rank + 1))
+-    tp_native._dp_average([one, both, none, frozen], mesh["dp"])
+-    return {
+-        "one": one.grad.tolist(),
+-        "both": both.grad.tolist(),
+-        "none": none.grad,
+-        "frozen": frozen.grad,
+-    }
+-
+-
+-def _case_dp_average_dtypes(rank, world, tmp):
+-    error = _import_checkout_unsloth()
+-    if error is not None:
+-        return {"skip": error}
+-    import torch.distributed as dist
+-    from torch.distributed.device_mesh import init_device_mesh
+-
+-    from unsloth.models import tp_native
+-
+-    dist.init_process_group("gloo")
+-    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("dp",))
+-    torch.manual_seed(rank)
+-    out, params = {}, {}
+-    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+-        big = torch.nn.Parameter(torch.zeros(4, dtype = dtype))
+-        big.grad = torch.tensor([40000.0, 40000.0 if rank else 30000.0, 1e-3, -6e4], dtype = dtype)
+-        noise = torch.nn.Parameter(torch.zeros(64, dtype = dtype))
+-        noise.grad = (torch.randn(64) * 10.0 ** torch.randint(-6, 4, (64,))).to(dtype)
+-        params[dtype] = (big, noise)
+-        reference = []
+-        for p in (big, noise):
+-            g = p.grad.clone()
+-            dist.all_reduce(g)
+-            reference.append(g.div_(world))
+-        out[str(dtype)] = {"reference": reference}
+-    tp_native._dp_average([p for pair in params.values() for p in pair], mesh["dp"])
+-    for dtype, pair in params.items():
+-        out[str(dtype)]["got"] = [p.grad.clone() for p in pair]
+-        out[str(dtype)]["dtype"] = [p.grad.dtype for p in pair]
+-    return out
+-
+-
+-def _case_dp_average_buckets(rank, world, tmp):
+-    error = _import_checkout_unsloth()
+-    if error is not None:
+-        return {"skip": error}
+-    import torch.distributed as dist
+-    from torch.distributed.device_mesh import init_device_mesh
+-
+-    from unsloth.models import ep_native, tp_native
+-
+-    dist.init_process_group("gloo")
+-    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("dp",))
+-    torch.manual_seed(rank)
+-    params, reference = [], []
+-    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+-        for shape in ((3,), (5, 4), (40,), (7,), (2, 3)):
+-            p = torch.nn.Parameter(torch.zeros(shape, dtype = dtype))
+-            g = (torch.randn(shape[::-1]) * 2e4).to(dtype)
+-            p.grad = g.t() if g.dim() == 2 else g  # 2-D: a non-contiguous gradient
+-            params.append(p)
+-            want = p.grad.float() if dtype == torch.float16 else p.grad.clone()
+-            dist.all_reduce(want)
+-            reference.append(want.div_(world).to(dtype))
+-    calls = []
+-    all_reduce = dist.all_reduce
+-
+-    def counting(tensor, *args, **kwargs):
+-        calls.append(tensor.numel())
+-        return all_reduce(tensor, *args, **kwargs)
+-
+-    copies = []
+-    foreach_copy = torch._foreach_copy_
+-
+-    def counting_copy(dst, src, *args, **kwargs):
+-        copies.append(len(dst))
+-        return foreach_copy(dst, src, *args, **kwargs)
+-
+-    grads = [p.grad for p in params]
+-    ep_native._REPLICA_BUCKET_BYTES, dist.all_reduce = 64, counting
+-    torch._foreach_copy_ = counting_copy
+-    try:
+-        tp_native._dp_average(params, mesh["dp"])
+-    finally:
+-        dist.all_reduce, torch._foreach_copy_ = all_reduce, foreach_copy
+-    return {
+-        "foreach_copies": copies,
+-        "grads_kept": all(p.grad is g for p, g in zip(params, grads)),
+-        "equal": [torch.equal(p.grad, want) for p, want in zip(params, reference)],
+-        "dtypes": [p.grad.dtype == want.dtype for p, want in zip(params, reference)],
+-        "reduces": len(calls) - 1,  # the first one is the has-gradient vote
+-    }
+-
+-
+-def _case_accelerate_fsdp(rank, world, tmp, ckpt):
+-    error = _import_checkout_unsloth()
+-    if error is not None:
+-        return {"skip": error}
+-    import transformers
+-    from peft import LoraConfig, get_peft_model
+-    from transformers import AutoModelForCausalLM
+-
+-    from unsloth.models import tp_env
+-    from unsloth.models._utils import patch_gradient_accumulation_fix
+-
+-    patch_gradient_accumulation_fix(transformers.Trainer)
+-    model = tp_env.tensor_parallel_env_load(
+-        lambda name, load_in_4bit = True: AutoModelForCausalLM.from_pretrained(
+-            name, torch_dtype = torch.float32
+-        )
+-    )(ckpt, load_in_4bit = False)
+-    model = get_peft_model(model, LoraConfig(r = 4, target_modules = "all-linear"))
+-    data = _Rows([torch.arange(9)] * 8)
+-    return {
+-        "refused": _raised(
+-            lambda: transformers.Trainer(
+-                model = model, args = _trainer_args(tmp, 2), train_dataset = data
+-            )
+-        )
+-    }
+-
+-
+-def _case_model_init(
+-    rank,
+-    world,
+-    tmp,
+-    ckpt,
+-    hooked,
+-    with_model = False,
+-    import_only = False,
+-):
+-    error = _import_checkout_unsloth()
+-    if error is not None:
+-        return {"skip": error}
+-    import transformers
+-    from peft import LoraConfig, get_peft_model
+-    from transformers import AutoModelForCausalLM
+-
+-    from unsloth.models import tp_env, tp_native
+-    from unsloth.models._utils import patch_gradient_accumulation_fix
+-
+-    if not import_only:
+-        patch_gradient_accumulation_fix(transformers.Trainer)
+-
+-    def load(name, load_in_4bit = True):
+-        model = AutoModelForCausalLM.from_pretrained(name, torch_dtype = torch.float32)
+-        if (
+-            hooked and import_only
+-        ):  # FastLanguageModel.from_pretrained installs the wrapper after loading
+-            patch_gradient_accumulation_fix(transformers.Trainer)
+-        return model
+-
+-    def peft(model):
+-        return get_peft_model(model, LoraConfig(r = 4, target_modules = "all-linear"))
+-
+-    if hooked:
+-        load = tp_env.tensor_parallel_env_load(load)
+-        peft = tp_env.tensor_parallel_env_peft(peft)
+-    built = []
+-
+-    def model_init():
+-        model = peft(load(ckpt, load_in_4bit = False))
+-        built.append(tp_native.is_tensor_parallel(model))
+-        return model
+-
+-    data = _Rows([torch.arange(9)] * 8)
+-    trainer = []
+-    if import_only:
+-
+-        def run():
+-            trainer.append(
+-                transformers.Trainer(
+-                    model_init = model_init, args = _trainer_args(tmp, 2), train_dataset = data
+-                )
+-            )
+-            trainer[0].train()
+-
+-        refused = _raised(run)
+-    elif (
+-        with_model
+-    ):  # transformers 4.x accepts both (FutureWarning) and train() rebuilds from model_init
+-        model = peft(load(ckpt, load_in_4bit = False))
+-
+-        def run():
+-            trainer.append(
+-                transformers.Trainer(
+-                    model = model,
+-                    model_init = model_init,
+-                    args = _trainer_args(tmp, 2),
+-                    train_dataset = data,
+-                )
+-            )
+-            trainer[0].train()
+-
+-        refused = _raised(run)
+-    else:
+-        refused = _raised(
+-            lambda: trainer.append(
+-                transformers.Trainer(
+-                    model_init = model_init, args = _trainer_args(tmp, 2), train_dataset = data
+-                )
+-            )
+-        )
+-    return {
+-        "refused": refused,
+-        "built": built,
+-        "is_tp": bool(trainer) and tp_native.is_tensor_parallel(trainer[0].model),
+-    }
+-
+-
+-def _case_prebuilt_optimizer(
+-    rank,
+-    world,
+-    tmp,
+-    ckpt,
+-    kwargs_params = False,
+-):
+-    error = _import_checkout_unsloth()
+-    if error is not None:
+-        return {"skip": error}
+-    import transformers
+-    from peft import LoraConfig, get_peft_model
+-    from transformers import AutoModelForCausalLM
+-
+-    from unsloth.models import tp_native
+-    from unsloth.models._utils import patch_gradient_accumulation_fix
+-
+-    patch_gradient_accumulation_fix(transformers.Trainer)
+-    model = AutoModelForCausalLM.from_pretrained(ckpt, torch_dtype = torch.float32)
+-    torch.manual_seed(1)
+-    model = get_peft_model(
+-        model, LoraConfig(r = 4, target_modules = "all-linear", init_lora_weights = False)
+-    )
+-    params = [p for p in model.parameters() if p.requires_grad]
+-    extra = {}
+-    if kwargs_params is None:
+-        pass
+-    elif kwargs_params:
+-        extra["optimizer_cls_and_kwargs"] = (torch.optim.AdamW, {"params": params, "lr": 1e-2})
+-    else:
+-        extra["optimizers"] = (torch.optim.AdamW(params, lr = 1e-2), None)
+-    trainer = []
+-
+-    def run():
+-        trainer.append(
+-            transformers.Trainer(
+-                model = model,
+-                args = _trainer_args(tmp, 2, max_steps = 2),
+-                train_dataset = _Rows([torch.arange(9)] * 8),
+-                **extra,
+-            )
+-        )
+-        before = {
+-            n: (p.full_tensor() if hasattr(p, "full_tensor") else p).detach().clone()
+-            for n, p in trainer[0].model.named_parameters()
+-            if p.requires_grad
+-        }
+-        trainer[0].train()
+-        after = {
+-            n: (p.full_tensor() if hasattr(p, "full_tensor") else p).detach().clone()
+-            for n, p in trainer[0].model.named_parameters()
+-            if p.requires_grad
+-        }
+-        trainer.append(max((after[n] - before[n]).abs().max().item() for n in before))
+-
+-    refused = _raised(run)
+-    return {
+-        "refused": refused,
+-        "max_update": trainer[1] if len(trainer) > 1 else None,
+-        "is_tp": bool(trainer) and tp_native.is_tensor_parallel(trainer[0].model),
+-    }
+-
+-
+-CASES = {
+-    "units": _case_units,
+-    "env": _case_env,
+-    "dp_average": _case_dp_average,
+-    "dp_average_dtypes": _case_dp_average_dtypes,
+-    "dp_average_buckets": _case_dp_average_buckets,
+-    "accelerate_fsdp": _case_accelerate_fsdp,
+-    "model_init": _case_model_init,
+-    "prebuilt_optimizer": _case_prebuilt_optimizer,
+-}
++CASES = {"units": _case_units, "env": _case_env}
+ 
+ 
+ def _worker(rank, world, port, case, tmp, env, kwargs):
+@@ -649,7 +355,7 @@ def _worker(rank, world, port, case, tmp, env, kwargs):
+     import torch.distributed as dist
+ 
+     try:
+-        res = CASES[case](rank, world, tmp, **kwargs)
++        res = CASES.get(case, case)(rank, world, tmp, **kwargs)
+         torch.save(res, os.path.join(tmp, f"result_{rank}.pt"))
+         if dist.is_initialized():
+             dist.barrier()  # a refused case never talks: a rank that leaves first can cut off a joining peer
+@@ -667,7 +373,7 @@ def _spawn(
+     ctx = multiprocessing.get_context("spawn")
+     port = _free_port()
+     with tempfile.TemporaryDirectory() as tmp:
+-        if case in ("env", "accelerate_fsdp", "model_init", "prebuilt_optimizer"):
++        if "ckpt" in inspect.signature(CASES.get(case, case)).parameters:
+             kwargs["ckpt"] = _checkpoint(tmp)
+         procs = [
+             ctx.Process(target = _worker, args = (r, world, port, case, tmp, env or {}, kwargs))
+@@ -742,6 +448,7 @@ def test_env_layout_parsing_and_refusals():
+     assert all(res["hooked"].values()), res["hooked"]
+ 
+ 
++@functools.cache
+ def _ref(bs, **kwargs):
+     return _spawn("env", 1, bs = bs, **kwargs)[0]
+ 
+@@ -768,7 +475,7 @@ def test_env_tp2_trainer_matches_one_process(four_bit):
+ 
+ 
+ def test_env_tp2_with_fsdp2_flag_and_no_dp_dimension():
+-    ref = _ref(2)
++    ref = _ref(2, four_bit = False)
+     for res in _spawn("env", 2, {"UNSLOTH_TP_SIZE": "2", "UNSLOTH_FSDP2": "1"}, bs = 2):
+         assert res["layout"] == "tp 2" and res["is_tp"] and not res["native_fsdp2"], res
+         _close(res["a"], ref["a"])
+@@ -831,141 +538,3 @@ def test_env_tp_adamw_8bit_steps_local_shards(world, env, optim):
+         )
+         for key, value in ref["a"]["state"].items():
+             torch.testing.assert_close(res["a"]["state"][key], value, rtol = 0.05, atol = 2e-3, msg = key)
+-
+-
+-@pytest.mark.parametrize(
+-    "world,env,optim",
+-    [
+-        (2, {}, "adamw_torch"),
+-        (4, {"UNSLOTH_FSDP2": "1"}, "adamw_torch"),
+-        (4, {}, "adamw_torch"),
+-        (2, {}, "adamw_8bit"),
+-        (2, {}, "lion_8bit"),
+-    ],
+-    ids = ["tp2", "tp2_fsdp2_dp2", "tp2_ddp_dp2", "tp2_adamw_8bit", "tp2_lion_8bit"],
+-)
+-def test_env_tp_checkpoint_resume_equals_uninterrupted(world, env, optim):
+-    if optim.endswith("_8bit") and not _bnb_cpu():
+-        pytest.skip("bitsandbytes not installed")
+-    results = _spawn(
+-        "env",
+-        world,
+-        {"UNSLOTH_TP_SIZE": "2", **env},
+-        bs = 2,
+-        optim = optim,
+-        resume = True,
+-        bnb_8bit = optim.endswith("_8bit"),
+-    )
+-    for rank, res in enumerate(results):
+-        a, b = res["a"], dict(res["b"])
+-        # The resumed log history starts with steps 1-2 restored from trainer_state.json.
+-        assert a["steps"] == [1, 2, 3, 4] and b["steps"] == [1, 2, 3, 4], (a["steps"], b["steps"])
+-        b["losses"], b["grad_norms"] = b["losses"][2:], b["grad_norms"][2:]
+-        assert "adapter_model.safetensors" in res["ckpt_files"], res["ckpt_files"]
+-        assert f"rank{rank:05d}.pt" in res["ckpt_files"], res["ckpt_files"]
+-        assert b["losses"] == a["losses"][2:], (rank, b["losses"], a["losses"])
+-        assert b["grad_norms"] == a["grad_norms"][2:], (rank, b["grad_norms"], a["grad_norms"])
+-        for key, value in a["state"].items():
+-            assert torch.equal(b["state"][key], value), key
+-        if optim == "lion_8bit":
+-            assert "optimizer.pt" not in res["ckpt_files"], res["ckpt_files"]
+-            continue
+-        assert "written on another layout" in (res["bad_layout"] or ""), res["bad_layout"]
+-
+-
+-def test_dp_average_matches_ddp_for_gradients_on_some_replicas():
+-    for res in _spawn("dp_average", 2):
+-        assert res["one"] == [2.0] * 3 and res["both"] == [1.5] * 3, res
+-        assert res["none"] is None and res["frozen"] is None, res
+-
+-
+-def test_dp_average_caps_buckets_and_matches_per_tensor_mean():
+-    for res in _spawn("dp_average_buckets", 2):
+-        assert all(res["equal"]) and all(res["dtypes"]), res
+-        # An uncapped flatten makes one buffer per dtype (3 all-reduces); a 64-byte cap must split them.
+-        assert res["reduces"] > 3, res
+-        assert res["foreach_copies"] and min(res["foreach_copies"]) > 1 and res["grads_kept"], res
+-
+-
+-def test_dp_average_keeps_fp16_finite_and_bf16_fp32_unchanged():
+-    results = _spawn("dp_average_dtypes", 2)
+-    for res in results:
+-        fp16 = res[str(torch.float16)]
+-        big, noise = fp16["got"]
+-        assert fp16["dtype"] == [torch.float16] * 2
+-        assert torch.isfinite(big).all() and torch.isfinite(noise).all(), big
+-        assert big.tolist() == [40000.0, 35008.0, 0.0010004043579101562, -6e4], big.tolist()
+-        assert not torch.isfinite(fp16["reference"][0]).all()
+-        for dtype in (torch.bfloat16, torch.float32):
+-            entry = res[str(dtype)]
+-            assert entry["dtype"] == [dtype] * 2
+-            for got, want in zip(entry["got"], entry["reference"]):
+-                assert torch.equal(got, want), (dtype, got, want)
+-    for a, b in zip(results[0][str(torch.float16)]["got"], results[1][str(torch.float16)]["got"]):
+-        assert torch.equal(a, b)
+-
+-
+-def test_env_tp_x_accelerate_fsdp_is_refused():
+-    env = {"UNSLOTH_TP_SIZE": "2", "UNSLOTH_FSDP2": "1", "ACCELERATE_USE_FSDP": "true"}
+-    for res in _spawn("accelerate_fsdp", 4, env):
+-        assert "needs Unsloth's native FSDP2" in (res["refused"] or ""), res
+-
+-
+-@pytest.mark.parametrize("hooked", [False, True], ids = ["plain", "unsloth_loaders"])
+-def test_env_tp_model_init_is_refused(hooked):
+-    for res in _spawn("model_init", 2, {"UNSLOTH_TP_SIZE": "2"}, hooked = hooked):
+-        assert "UNSLOTH_TP_SIZE=2" in (res["refused"] or ""), res
+-        assert "model_init" in res["refused"] and res["built"] == [], res
+-
+-
+-def test_env_tp_model_and_model_init_is_refused():
+-    for res in _spawn("model_init", 2, {"UNSLOTH_TP_SIZE": "2"}, hooked = False, with_model = True):
+-        assert res["refused"] is not None and res["built"] == [], res
+-        assert "model_init" in res["refused"], res
+-
+-
+-def _pipelining_step_outputs():
+-    try:
+-        import inspect
+-
+-        from torch.distributed.pipelining import ScheduleGPipe
+-    except Exception:
+-        return False
+-    return "return_outputs" in inspect.signature(ScheduleGPipe.step).parameters
+-
+-
+-@pytest.mark.skipif(not _pipelining_step_outputs(), reason = "UNSLOTH_PP_SIZE needs torch >= 2.10")
+-@pytest.mark.parametrize("import_only", [False, True], ids = ["patched", "plain_import"])
+-@pytest.mark.parametrize("hooked", [False, True], ids = ["plain", "unsloth_loaders"])
+-def test_env_pp_model_init_is_refused(hooked, import_only):
+-    for res in _spawn(
+-        "model_init", 2, {"UNSLOTH_PP_SIZE": "2"}, hooked = hooked, import_only = import_only
+-    ):
+-        assert "UNSLOTH_PP_SIZE=2 (pipeline parallel)" in (res["refused"] or ""), res
+-        assert "unset UNSLOTH_PP_SIZE." in res["refused"], res
+-        assert "model_init" in res["refused"] and res["built"] == [], res
+-
+-
+-@pytest.mark.parametrize("hooked", [False, True], ids = ["plain", "unsloth_loaders"])
+-def test_env_tp_model_init_is_refused_after_plain_import(hooked):
+-    env = {"UNSLOTH_TP_SIZE": "2"}
+-    for res in _spawn("model_init", 2, env, hooked = hooked, import_only = True):
+-        assert "UNSLOTH_TP_SIZE=2" in (res["refused"] or ""), res
+-        assert "model_init" in res["refused"] and res["built"] == [], res
+-
+-
+-@pytest.mark.parametrize(
+-    "kwargs_params", [False, True], ids = ["optimizers", "optimizer_cls_and_kwargs"]
+-)
+-def test_env_tp_prebuilt_optimizer_on_an_unsharded_model_is_refused(kwargs_params):
+-    for res in _spawn(
+-        "prebuilt_optimizer", 2, {"UNSLOTH_TP_SIZE": "2"}, kwargs_params = kwargs_params
+-    ):
+-        assert "UNSLOTH_TP_SIZE=2" in (res["refused"] or ""), res
+-        assert "optimizers = (optimizer" in res["refused"], res
+-
+-
+-def test_env_tp_trainer_built_optimizer_on_an_unsharded_model_trains():
+-    for res in _spawn("prebuilt_optimizer", 2, {"UNSLOTH_TP_SIZE": "2"}, kwargs_params = None):
+-        assert res["refused"] is None and res["is_tp"], res
+-        assert res["max_update"] > 0, res
+diff --git a/tests/test_tp_env_refusals_gloo.py b/tests/test_tp_env_refusals_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c410ff5290be65a79d53dd7b9af6cb381018416d
+--- /dev/null
++++ b/tests/test_tp_env_refusals_gloo.py
+@@ -0,0 +1,405 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import multiprocessing
++import os
++
++if multiprocessing.parent_process() is not None or getattr(
++    multiprocessing.current_process(), "_inheriting", False
++):
++    from real_accelerator import hide_accelerators
++    hide_accelerators()
++
++import sys  # noqa: E402
++
++import pytest  # noqa: E402
++import torch  # noqa: E402
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_tp_env_gloo import _spawn  # noqa: E402
++from test_tp_native_gloo import _import_checkout_unsloth, _raised, _Rows, _trainer_args  # noqa: E402
++
++
++def _case_dp_average(rank, world, tmp):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import torch.distributed as dist
++    from torch.distributed.device_mesh import init_device_mesh
++
++    from unsloth.models import tp_native
++
++    dist.init_process_group("gloo")
++    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("dp",))
++    one, both, none, frozen = (torch.nn.Parameter(torch.zeros(3)) for _ in range(4))
++    frozen.requires_grad_(False)
++    one.grad = torch.full((3,), 4.0) if rank == 0 else None
++    both.grad = torch.full((3,), float(rank + 1))
++    tp_native._dp_average([one, both, none, frozen], mesh["dp"])
++    return {
++        "one": one.grad.tolist(),
++        "both": both.grad.tolist(),
++        "none": none.grad,
++        "frozen": frozen.grad,
++    }
++
++
++def _case_dp_average_dtypes(rank, world, tmp):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import torch.distributed as dist
++    from torch.distributed.device_mesh import init_device_mesh
++
++    from unsloth.models import tp_native
++
++    dist.init_process_group("gloo")
++    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("dp",))
++    torch.manual_seed(rank)
++    out, params = {}, {}
++    for dtype in (torch.float16, torch.bfloat16, torch.float32):
++        big = torch.nn.Parameter(torch.zeros(4, dtype = dtype))
++        big.grad = torch.tensor([40000.0, 40000.0 if rank else 30000.0, 1e-3, -6e4], dtype = dtype)
++        noise = torch.nn.Parameter(torch.zeros(64, dtype = dtype))
++        noise.grad = (torch.randn(64) * 10.0 ** torch.randint(-6, 4, (64,))).to(dtype)
++        params[dtype] = (big, noise)
++        reference = []
++        for p in (big, noise):
++            g = p.grad.clone()
++            dist.all_reduce(g)
++            reference.append(g.div_(world))
++        out[str(dtype)] = {"reference": reference}
++    tp_native._dp_average([p for pair in params.values() for p in pair], mesh["dp"])
++    for dtype, pair in params.items():
++        out[str(dtype)]["got"] = [p.grad.clone() for p in pair]
++        out[str(dtype)]["dtype"] = [p.grad.dtype for p in pair]
++    return out
++
++
++def _case_dp_average_buckets(rank, world, tmp):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import torch.distributed as dist
++    from torch.distributed.device_mesh import init_device_mesh
++
++    from unsloth.models import ep_native, tp_native
++
++    dist.init_process_group("gloo")
++    mesh = init_device_mesh("cpu", (world,), mesh_dim_names = ("dp",))
++    torch.manual_seed(rank)
++    params, reference = [], []
++    for dtype in (torch.float16, torch.bfloat16, torch.float32):
++        for shape in ((3,), (5, 4), (40,), (7,), (2, 3)):
++            p = torch.nn.Parameter(torch.zeros(shape, dtype = dtype))
++            g = (torch.randn(shape[::-1]) * 2e4).to(dtype)
++            p.grad = g.t() if g.dim() == 2 else g  # 2-D: a non-contiguous gradient
++            params.append(p)
++            want = p.grad.float() if dtype == torch.float16 else p.grad.clone()
++            dist.all_reduce(want)
++            reference.append(want.div_(world).to(dtype))
++    calls = []
++    all_reduce = dist.all_reduce
++
++    def counting(tensor, *args, **kwargs):
++        calls.append(tensor.numel())
++        return all_reduce(tensor, *args, **kwargs)
++
++    copies = []
++    foreach_copy = torch._foreach_copy_
++
++    def counting_copy(dst, src, *args, **kwargs):
++        copies.append(len(dst))
++        return foreach_copy(dst, src, *args, **kwargs)
++
++    grads = [p.grad for p in params]
++    ep_native._REPLICA_BUCKET_BYTES, dist.all_reduce = 64, counting
++    torch._foreach_copy_ = counting_copy
++    try:
++        tp_native._dp_average(params, mesh["dp"])
++    finally:
++        dist.all_reduce, torch._foreach_copy_ = all_reduce, foreach_copy
++    return {
++        "foreach_copies": copies,
++        "grads_kept": all(p.grad is g for p, g in zip(params, grads)),
++        "equal": [torch.equal(p.grad, want) for p, want in zip(params, reference)],
++        "dtypes": [p.grad.dtype == want.dtype for p, want in zip(params, reference)],
++        "reduces": len(calls) - 1,  # the first one is the has-gradient vote
++    }
++
++
++def _case_accelerate_fsdp(rank, world, tmp, ckpt):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import transformers
++    from peft import LoraConfig, get_peft_model
++    from transformers import AutoModelForCausalLM
++
++    from unsloth.models import tp_env
++    from unsloth.models._utils import patch_gradient_accumulation_fix
++
++    patch_gradient_accumulation_fix(transformers.Trainer)
++    model = tp_env.tensor_parallel_env_load(
++        lambda name, load_in_4bit = True: AutoModelForCausalLM.from_pretrained(
++            name, torch_dtype = torch.float32
++        )
++    )(ckpt, load_in_4bit = False)
++    model = get_peft_model(model, LoraConfig(r = 4, target_modules = "all-linear"))
++    data = _Rows([torch.arange(9)] * 8)
++    return {
++        "refused": _raised(
++            lambda: transformers.Trainer(
++                model = model, args = _trainer_args(tmp, 2), train_dataset = data
++            )
++        )
++    }
++
++
++def _case_model_init(
++    rank,
++    world,
++    tmp,
++    ckpt,
++    hooked,
++    with_model = False,
++    import_only = False,
++):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import transformers
++    from peft import LoraConfig, get_peft_model
++    from transformers import AutoModelForCausalLM
++
++    from unsloth.models import tp_env, tp_native
++    from unsloth.models._utils import patch_gradient_accumulation_fix
++
++    if not import_only:
++        patch_gradient_accumulation_fix(transformers.Trainer)
++
++    def load(name, load_in_4bit = True):
++        model = AutoModelForCausalLM.from_pretrained(name, torch_dtype = torch.float32)
++        if (
++            hooked and import_only
++        ):  # FastLanguageModel.from_pretrained installs the wrapper after loading
++            patch_gradient_accumulation_fix(transformers.Trainer)
++        return model
++
++    def peft(model):
++        return get_peft_model(model, LoraConfig(r = 4, target_modules = "all-linear"))
++
++    if hooked:
++        load = tp_env.tensor_parallel_env_load(load)
++        peft = tp_env.tensor_parallel_env_peft(peft)
++    built = []
++
++    def model_init():
++        model = peft(load(ckpt, load_in_4bit = False))
++        built.append(tp_native.is_tensor_parallel(model))
++        return model
++
++    data = _Rows([torch.arange(9)] * 8)
++    trainer = []
++    if import_only:
++
++        def run():
++            trainer.append(
++                transformers.Trainer(
++                    model_init = model_init, args = _trainer_args(tmp, 2), train_dataset = data
++                )
++            )
++            trainer[0].train()
++
++        refused = _raised(run)
++    elif (
++        with_model
++    ):  # transformers 4.x accepts both (FutureWarning) and train() rebuilds from model_init
++        model = peft(load(ckpt, load_in_4bit = False))
++
++        def run():
++            trainer.append(
++                transformers.Trainer(
++                    model = model,
++                    model_init = model_init,
++                    args = _trainer_args(tmp, 2),
++                    train_dataset = data,
++                )
++            )
++            trainer[0].train()
++
++        refused = _raised(run)
++    else:
++        refused = _raised(
++            lambda: trainer.append(
++                transformers.Trainer(
++                    model_init = model_init, args = _trainer_args(tmp, 2), train_dataset = data
++                )
++            )
++        )
++    return {
++        "refused": refused,
++        "built": built,
++        "is_tp": bool(trainer) and tp_native.is_tensor_parallel(trainer[0].model),
++    }
++
++
++def _case_prebuilt_optimizer(
++    rank,
++    world,
++    tmp,
++    ckpt,
++    kwargs_params = False,
++):
++    error = _import_checkout_unsloth()
++    if error is not None:
++        return {"skip": error}
++    import transformers
++    from peft import LoraConfig, get_peft_model
++    from transformers import AutoModelForCausalLM
++
++    from unsloth.models import tp_native
++    from unsloth.models._utils import patch_gradient_accumulation_fix
++
++    patch_gradient_accumulation_fix(transformers.Trainer)
++    model = AutoModelForCausalLM.from_pretrained(ckpt, torch_dtype = torch.float32)
++    torch.manual_seed(1)
++    model = get_peft_model(
++        model, LoraConfig(r = 4, target_modules = "all-linear", init_lora_weights = False)
++    )
++    params = [p for p in model.parameters() if p.requires_grad]
++    extra = {}
++    if kwargs_params is None:
++        pass
++    elif kwargs_params:
++        extra["optimizer_cls_and_kwargs"] = (torch.optim.AdamW, {"params": params, "lr": 1e-2})
++    else:
++        extra["optimizers"] = (torch.optim.AdamW(params, lr = 1e-2), None)
++    trainer = []
++
++    def run():
++        trainer.append(
++            transformers.Trainer(
++                model = model,
++                args = _trainer_args(tmp, 2, max_steps = 2),
++                train_dataset = _Rows([torch.arange(9)] * 8),
++                **extra,
++            )
++        )
++        before = {
++            n: (p.full_tensor() if hasattr(p, "full_tensor") else p).detach().clone()
++            for n, p in trainer[0].model.named_parameters()
++            if p.requires_grad
++        }
++        trainer[0].train()
++        after = {
++            n: (p.full_tensor() if hasattr(p, "full_tensor") else p).detach().clone()
++            for n, p in trainer[0].model.named_parameters()
++            if p.requires_grad
++        }
++        trainer.append(max((after[n] - before[n]).abs().max().item() for n in before))
++
++    refused = _raised(run)
++    return {
++        "refused": refused,
++        "max_update": trainer[1] if len(trainer) > 1 else None,
++        "is_tp": bool(trainer) and tp_native.is_tensor_parallel(trainer[0].model),
++    }
++
++
++def test_dp_average_matches_ddp_for_gradients_on_some_replicas():
++    for res in _spawn(_case_dp_average, 2):
++        assert res["one"] == [2.0] * 3 and res["both"] == [1.5] * 3, res
++        assert res["none"] is None and res["frozen"] is None, res
++
++
++def test_dp_average_caps_buckets_and_matches_per_tensor_mean():
++    for res in _spawn(_case_dp_average_buckets, 2):
++        assert all(res["equal"]) and all(res["dtypes"]), res
++        # An uncapped flatten makes one buffer per dtype (3 all-reduces); a 64-byte cap must split them.
++        assert res["reduces"] > 3, res
++        assert res["foreach_copies"] and min(res["foreach_copies"]) > 1 and res["grads_kept"], res
++
++
++def test_dp_average_keeps_fp16_finite_and_bf16_fp32_unchanged():
++    results = _spawn(_case_dp_average_dtypes, 2)
++    for res in results:
++        fp16 = res[str(torch.float16)]
++        big, noise = fp16["got"]
++        assert fp16["dtype"] == [torch.float16] * 2
++        assert torch.isfinite(big).all() and torch.isfinite(noise).all(), big
++        assert big.tolist() == [40000.0, 35008.0, 0.0010004043579101562, -6e4], big.tolist()
++        assert not torch.isfinite(fp16["reference"][0]).all()
++        for dtype in (torch.bfloat16, torch.float32):
++            entry = res[str(dtype)]
++            assert entry["dtype"] == [dtype] * 2
++            for got, want in zip(entry["got"], entry["reference"]):
++                assert torch.equal(got, want), (dtype, got, want)
++    for a, b in zip(results[0][str(torch.float16)]["got"], results[1][str(torch.float16)]["got"]):
++        assert torch.equal(a, b)
++
++
++def test_env_tp_x_accelerate_fsdp_is_refused():
++    env = {"UNSLOTH_TP_SIZE": "2", "UNSLOTH_FSDP2": "1", "ACCELERATE_USE_FSDP": "true"}
++    for res in _spawn(_case_accelerate_fsdp, 4, env):
++        assert "needs Unsloth's native FSDP2" in (res["refused"] or ""), res
++
++
++@pytest.mark.parametrize("hooked", [False, True], ids = ["plain", "unsloth_loaders"])
++def test_env_tp_model_init_is_refused(hooked):
++    for res in _spawn(_case_model_init, 2, {"UNSLOTH_TP_SIZE": "2"}, hooked = hooked):
++        assert "UNSLOTH_TP_SIZE=2" in (res["refused"] or ""), res
++        assert "model_init" in res["refused"] and res["built"] == [], res
++
++
++def test_env_tp_model_and_model_init_is_refused():
++    for res in _spawn(_case_model_init, 2, {"UNSLOTH_TP_SIZE": "2"}, hooked = False, with_model = True):
++        assert res["refused"] is not None and res["built"] == [], res
++        assert "model_init" in res["refused"], res
++
++
++def _pipelining_step_outputs():
++    try:
++        import inspect
++
++        from torch.distributed.pipelining import ScheduleGPipe
++    except Exception:
++        return False
++    return "return_outputs" in inspect.signature(ScheduleGPipe.step).parameters
++
++
++@pytest.mark.skipif(not _pipelining_step_outputs(), reason = "UNSLOTH_PP_SIZE needs torch >= 2.10")
++@pytest.mark.parametrize("import_only", [False, True], ids = ["patched", "plain_import"])
++@pytest.mark.parametrize("hooked", [False, True], ids = ["plain", "unsloth_loaders"])
++def test_env_pp_model_init_is_refused(hooked, import_only):
++    for res in _spawn(
++        _case_model_init, 2, {"UNSLOTH_PP_SIZE": "2"}, hooked = hooked, import_only = import_only
++    ):
++        assert "UNSLOTH_PP_SIZE=2 (pipeline parallel)" in (res["refused"] or ""), res
++        assert "unset UNSLOTH_PP_SIZE." in res["refused"], res
++        assert "model_init" in res["refused"] and res["built"] == [], res
++
++
++@pytest.mark.parametrize("hooked", [False, True], ids = ["plain", "unsloth_loaders"])
++def test_env_tp_model_init_is_refused_after_plain_import(hooked):
++    env = {"UNSLOTH_TP_SIZE": "2"}
++    for res in _spawn(_case_model_init, 2, env, hooked = hooked, import_only = True):
++        assert "UNSLOTH_TP_SIZE=2" in (res["refused"] or ""), res
++        assert "model_init" in res["refused"] and res["built"] == [], res
++
++
++@pytest.mark.parametrize(
++    "kwargs_params", [False, True], ids = ["optimizers", "optimizer_cls_and_kwargs"]
++)
++def test_env_tp_prebuilt_optimizer_on_an_unsharded_model_is_refused(kwargs_params):
++    for res in _spawn(
++        _case_prebuilt_optimizer, 2, {"UNSLOTH_TP_SIZE": "2"}, kwargs_params = kwargs_params
++    ):
++        assert "UNSLOTH_TP_SIZE=2" in (res["refused"] or ""), res
++        assert "optimizers = (optimizer" in res["refused"], res
++
++
++def test_env_tp_trainer_built_optimizer_on_an_unsharded_model_trains():
++    for res in _spawn(_case_prebuilt_optimizer, 2, {"UNSLOTH_TP_SIZE": "2"}, kwargs_params = None):
++        assert res["refused"] is None and res["is_tp"], res
++        assert res["max_update"] > 0, res
+diff --git a/tests/test_tp_env_resume_gloo.py b/tests/test_tp_env_resume_gloo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f615b7301631ce456ecf1a12cfb7f01052110f9c
+--- /dev/null
++++ b/tests/test_tp_env_resume_gloo.py
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import os
++import sys
++
++import pytest
++import torch
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_tp_env_gloo import _bnb_cpu, _spawn  # noqa: E402
++
++
++@pytest.mark.parametrize(
++    "world,env,optim",
++    [
++        (2, {}, "adamw_torch"),
++        (4, {"UNSLOTH_FSDP2": "1"}, "adamw_torch"),
++        (4, {}, "adamw_torch"),
++        (2, {}, "adamw_8bit"),
++        (2, {}, "lion_8bit"),
++    ],
++    ids = ["tp2", "tp2_fsdp2_dp2", "tp2_ddp_dp2", "tp2_adamw_8bit", "tp2_lion_8bit"],
++)
++def test_env_tp_checkpoint_resume_equals_uninterrupted(world, env, optim):
++    if optim.endswith("_8bit") and not _bnb_cpu():
++        pytest.skip("bitsandbytes not installed")
++    results = _spawn(
++        "env",
++        world,
++        {"UNSLOTH_TP_SIZE": "2", **env},
++        bs = 2,
++        optim = optim,
++        resume = True,
++        bnb_8bit = optim.endswith("_8bit"),
++    )
++    for rank, res in enumerate(results):
++        a, b = res["a"], dict(res["b"])
++        # The resumed log history starts with steps 1-2 restored from trainer_state.json.
++        assert a["steps"] == [1, 2, 3, 4] and b["steps"] == [1, 2, 3, 4], (a["steps"], b["steps"])
++        b["losses"], b["grad_norms"] = b["losses"][2:], b["grad_norms"][2:]
++        assert "adapter_model.safetensors" in res["ckpt_files"], res["ckpt_files"]
++        assert f"rank{rank:05d}.pt" in res["ckpt_files"], res["ckpt_files"]
++        assert b["losses"] == a["losses"][2:], (rank, b["losses"], a["losses"])
++        assert b["grad_norms"] == a["grad_norms"][2:], (rank, b["grad_norms"], a["grad_norms"])
++        for key, value in a["state"].items():
++            assert torch.equal(b["state"][key], value), key
++        if optim == "lion_8bit":
++            assert "optimizer.pt" not in res["ckpt_files"], res["ckpt_files"]
++            continue
++        assert "written on another layout" in (res["bad_layout"] or ""), res["bad_layout"]
+diff --git a/unsloth/parallel_capabilities.py b/unsloth/parallel_capabilities.py
+index 9c16b568a0b4ac72c6b44f3d1663d5796010a190..8a234780f43bc4096465e32d5cbd3924742397b6 100644
+--- a/unsloth/parallel_capabilities.py
++++ b/unsloth/parallel_capabilities.py
+@@ -1265,7 +1265,7 @@ _MOE_PP_BLOCK_COMPILE = {
+         "[1f1b|gpipe]"
+     ),
+ }
+-_PP4_MOE = "tests/test_pp_driver_gloo.py::test_pp4_moe_with_checkpointing_matches_one_process"
++_PP4_MOE = "tests/test_pp_driver_moe_gloo.py::test_pp4_moe_with_checkpointing_matches_one_process"
+ _MOE_PP2 = "tests/test_pp_moe_checkpoint_gloo.py::test_pp2_moe_trainer_matches_one_process"
+ _MOE_CP2 = "tests/test_cp_moe_trainer_gloo.py::test_cp2_moe_trainer_matches_one_process"
+ _MOE_CP2_GC = (
+@@ -1337,7 +1337,7 @@ def _ep_pp_proof(family, precision, split):
+ 
+ 
+ _PP_DRIVER_MOE = (
+-    "tests/test_pp_driver_gloo.py::"
++    "tests/test_pp_driver_moe_gloo.py::"
+     "test_pp2_moe_router_loss_of_preference_trainers_matches_one_process"
+ )
+ _KIMI_MOE = "tests/test_ulysses_kimi.py::test_kimi_moe_under_ulysses_matches_one_process"
+@@ -1801,7 +1801,7 @@ def _moe_cells():
+                         if precision != "qlora" and not more:
+                             four = {**two, "pp": (4,), "packing": (False,)}  # only padded rows ran
+                             rl = {"trainer": ("dpo", "grpo", "other_rl")}
+-                            one_moe = "KTO and GRPO: Qwen3-MoE only (tests/test_pp_driver_gloo.py)"
++                            one_moe = "KTO and GRPO: Qwen3-MoE only (tests/test_pp_driver_{,moe_}gloo.py)"
+                             rows += [
+                                 (
+                                     "two stages, preference and RL trainers",
+@@ -2032,7 +2032,7 @@ _PP_ENGAGED = "tests/test_pp_env_engagement_gloo.py::test_pp_env_composed_axis_e
+ _PP_API = "tests/test_pp_fsdp2_gloo.py::"
+ _TP_ENV = "tests/test_tp_env_gloo.py::"
+ _TP_PARITY = _TP_ENV + "test_env_tp2_x_dp2_trainer_matches_one_process"
+-_TP_RESUME = _TP_ENV + "test_env_tp_checkpoint_resume_equals_uninterrupted"
++_TP_RESUME = "tests/test_tp_env_resume_gloo.py::test_env_tp_checkpoint_resume_equals_uninterrupted"
+ _LEGACY_EAGER = "eager: no compiled region"
+ _LEGACY_NOTE = (
+     "not measured here: SFTTrainer / TRL trainers, other families, QLoRA, sdpa / flash attention, gradient "
