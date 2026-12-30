@@ -5,6 +5,9 @@ export type SandboxFile = {
   name: string;
   size: number | null;
   modified?: number;
+  version?: string;
+  otherPages?: Record<string, string | null>;
+  edited?: true;
 };
 
 const FILES_MARKER = "\n__FILES__:";
@@ -41,11 +44,13 @@ export const IMAGE_SENTINEL_TOOLS = new Set([
 
 function isSandboxFile(entry: unknown): entry is SandboxFile {
   if (typeof entry !== "object" || entry === null) return false;
-  const { name, size } = entry as { name?: unknown; size?: unknown };
+  const { name, size, version, edited } = entry as { [key in keyof SandboxFile]?: unknown };
   return (
     typeof name === "string" &&
     name.length > 0 &&
-    (size === null || size === undefined || typeof size === "number")
+    (size === null || size === undefined || typeof size === "number") &&
+    (version === undefined || typeof version === "string") &&
+    (edited === undefined || edited === true)
   );
 }
 
@@ -123,11 +128,15 @@ export function isSandboxToolResult(
   );
 }
 
+export function createdFiles(files: readonly SandboxFile[]): SandboxFile[] {
+  return files.filter(({ edited }) => !edited);
+}
+
 export function hasCreatedFiles(toolName: unknown, result: unknown): boolean {
   if (typeof toolName !== "string" || !SANDBOX_FILE_TOOLS.has(toolName)) return false;
   if (!isSandboxToolResult(result)) return false;
-  const { files } = result as { files?: unknown[] | null };
-  return Array.isArray(files) && files.length > 0;
+  const { files } = result as { files?: SandboxFile[] | null };
+  return Array.isArray(files) && createdFiles(files).length > 0;
 }
 
 function withoutMoveNumber(name: string): string {
@@ -162,7 +171,10 @@ export function withRowAfterMove<T extends RanIn & { text: string; files: Sandbo
       }
     }
   }
-  return last === here ? result : { ...result, files: [{ name, size: null }] };
+  if (last === here) return result;
+  const file = { name, size: null, ...result.files.find((item) => item.name === name) };
+  delete file.edited;
+  return { ...result, files: [file] };
 }
 
 /** ASGI decodes %2F before it matches a route. */

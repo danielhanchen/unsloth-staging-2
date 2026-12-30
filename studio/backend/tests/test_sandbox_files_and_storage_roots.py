@@ -638,6 +638,33 @@ def test_deeper_files_take_no_row_from_nearer_ones(tmp_path, monkeypatch):
     assert _offered(tools, workdir, before) == sorted(near)[: tools._MAX_REPORTED_FILES]
 
 
+@pytest.mark.parametrize("page", ["site/index.html", "app/apps/web/dist/index.html"])
+def test_a_page_keeps_its_row_among_many_files(tmp_path, monkeypatch, page):
+    tools = _shared_setup_1(monkeypatch, tmp_path)
+    workdir = Path(tools.get_sandbox_workdir("__LOCALID_page1"))
+    before = tools._snapshot_workdir_files(str(workdir))
+    _write(workdir, page, *(f"data{n:02}.csv" for n in range(30)))
+    offered = _offered(tools, workdir, before)
+    assert offered[0] == page
+    assert len(offered) == tools._MAX_REPORTED_FILES
+
+
+def test_built_docs_leave_rows_for_the_sources(tmp_path, monkeypatch):
+    tools = _shared_setup_1(monkeypatch, tmp_path)
+    workdir = Path(tools.get_sandbox_workdir("__LOCALID_docs1"))
+    before = tools._snapshot_workdir_files(str(workdir))
+    sources = ["analysis.csv", *(f"src/m{n:02}.py" for n in range(10))]
+    _write(
+        workdir,
+        *sources,
+        *(f"build/docs/api/v1/c{n:02}.html" for n in range(40)),
+        *(f"reports/{n}.html" for n in range(30)),
+    )
+    offered = _offered(tools, workdir, before)
+    assert set(sources) <= set(offered)
+    assert len(offered) == tools._MAX_REPORTED_FILES
+
+
 @pytest.mark.parametrize("cap", ["_MAX_SNAPSHOT_FILES", "_MAX_SNAPSHOT_DIRS"])
 def test_old_deep_files_a_capped_walk_reaches_later_are_not_offered(tmp_path, monkeypatch, cap):
     tools = _shared_setup_1(monkeypatch, tmp_path)
@@ -857,6 +884,96 @@ def test_a_tool_printing_the_files_marker_keeps_its_output():
 
     real = 'output\n__FILES__:[{"name": "a.csv", "size": 3}]'
     assert strip_result_for_model(real) == "output"
+
+
+def _page_client(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from core.inference import file_history
+    from routes import inference
+
+    tools = _shared_setup_1(monkeypatch, tmp_path)
+    history = file_history.FileHistory(str(tmp_path / "file_history"))
+    monkeypatch.setattr(file_history, "store", lambda: history)
+    monkeypatch.setattr(inference, "_authenticate_header_or_query", _noop_async)
+
+    async def no_remote(*args, **kwargs):
+        raise AssertionError("a connected machine was asked")
+
+    monkeypatch.setattr(inference.remote_unsloth, "fetch_remote_sandbox_file", no_remote)
+    app = FastAPI()
+    app.include_router(inference.studio_router)
+    return tools, TestClient(app)
+
+
+def test_an_overwritten_temporary_page_never_shows_the_new_answer_in_an_old_reply(
+    tmp_path, monkeypatch
+):
+    tools, client = _page_client(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools.file_history, "current_turn", lambda: None)
+    session = "__LOCALID_temporary"
+    workdir = tools.get_sandbox_workdir(session)
+    page = Path(workdir) / "calc.html"
+    page.write_bytes(b"<p>1</p>")
+    output = tools._created_file_sentinels(workdir, {})
+    entry = json.loads(output.partition("__FILES__:")[2])[0]
+    query = {"session_id": session, "filename": page.name, "version": entry["version"]}
+    assert client.get("/sandbox-page", params = query).content == b"<p>1</p>"
+    page.write_bytes(b"<p>2</p>")
+    assert client.get("/sandbox-page", params = query).status_code == 404
+    edited = tools._edit_file_sentinel(str(page), workdir, edited = True)
+    query["version"] = json.loads(edited.partition("__FILES__:")[2])[0]["version"]
+    assert client.get("/sandbox-page", params = query).content == b"<p>2</p>"
+
+
+def test_only_pages_inside_the_folder_and_up_to_8_mb_come_from_the_page_route(
+    tmp_path, monkeypatch
+):
+    tools, client = _page_client(tmp_path, monkeypatch)
+    session = "__LOCALID_pagelimits"
+    workdir = Path(tools.get_sandbox_workdir(session))
+    (tmp_path / "secret.html").write_text("TOPSECRET")
+    (workdir / "data.csv").write_text("a,b")
+    (workdir / "folder.html").mkdir()
+    limit = 8 * 1024 * 1024
+    (workdir / "fits.HTM").write_bytes(b"x" * limit)
+    (workdir / "large.html").write_bytes(b"x" * (limit + 1))
+    output = tools._created_file_sentinels(str(workdir), {})
+    files = json.loads(output.partition("__FILES__:")[2])
+    assert next(f for f in files if f["name"] == "large.html")["version"] == "too-large"
+
+    def status(filename, version = None):
+        params = {"session_id": session, "filename": filename}
+        response = client.get(
+            "/sandbox-page", params = params | ({"version": version} if version else {})
+        )
+        assert "TOPSECRET" not in response.text
+        return response.status_code
+
+    assert status("fits.HTM") == 200
+    assert status("large.html") == status("large.html", "0" * 64) == 413
+    outside = os.path.relpath(tmp_path / "secret.html", workdir)
+    for name in ("data.csv", "folder.html", "missing.html", outside, str(tmp_path / "secret.html")):
+        assert status(name) == 404, name
+
+
+def test_page_route_does_not_follow_symlinks(tmp_path, monkeypatch):
+    tools, client = _page_client(tmp_path, monkeypatch)
+    session = "__LOCALID_pagelinks"
+    workdir = Path(tools.get_sandbox_workdir(session))
+    (tmp_path / "secret.html").write_text("outside", encoding = "utf-8")
+    (workdir / "fits.HTM").write_text("inside", encoding = "utf-8")
+    try:
+        (workdir / "link.html").symlink_to(tmp_path / "secret.html")
+        (workdir / "inner.html").symlink_to(workdir / "fits.HTM")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip(reason = "Windows requires Developer Mode or permission to create symlinks")
+    for name, expected in (("link.html", 403), ("inner.html", 404)):
+        response = client.get("/sandbox-page", params = {"session_id": session, "filename": name})
+        assert response.status_code == expected
 
 
 def test_clearing_all_chats_cleans_up_their_sandboxes(tmp_path, monkeypatch):

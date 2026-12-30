@@ -284,6 +284,8 @@ import {
   isGeminiApiProviderType,
 } from "./external-providers";
 import { compareModelDisplayName } from "./lib/external-model-label";
+import { LiveRepliesMenuItem, LiveRepliesPill } from "./live/lazy-composer-toggle";
+import { shareMessageBox } from "./live/message-box";
 import { useExternalProvidersStore } from "./stores/external-providers-store";
 import { useComposerPillFit } from "@/hooks/use-composer-pill-fit";
 import { useComposerMaxRows } from "@/hooks/use-composer-rows";
@@ -1083,6 +1085,17 @@ export function SharedComposer({
     start: startDictationSession,
     stop: stopDictation,
   } = useDictation(setCurrentText);
+  useEffect(
+    () =>
+      shareMessageBox({
+        getState: () => ({
+          text: textRef.current,
+          dictation: isDictating || isDictationFinalizing || undefined,
+        }),
+        setText: setCurrentText,
+      }),
+    [isDictating, isDictationFinalizing, setCurrentText],
+  );
   const chatActive = useChatActive();
   const compareUploadInstanceId = useId();
   const audioUploadOwner = `${compareUploadInstanceId}:${model1?.id ?? ""}:${model2?.id ?? ""}`;
@@ -2571,6 +2584,7 @@ export function SharedComposer({
     assistants: null,
     enhancePrompt: null,
     createImage: <CreateImageMenuItem />,
+    liveReplies: <LiveRepliesMenuItem compare={true} />,
     browserUse: <BrowserAgentMenuItem />,
     computerUse: <ComputerUseMenuItem />,
     chatWithFiles: (
@@ -3108,6 +3122,7 @@ export function SharedComposer({
               <span>{t("settings.chat.menu.tools")}</span>
             </button>
             <CreateImagePill />
+            <LiveRepliesPill compare={true} glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
             <BrowserAgentPill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
             <ComputerUsePill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
             {showRagPill && <KnowledgeBaseComposerButton side="top" hasFilesPanel={false} />}
