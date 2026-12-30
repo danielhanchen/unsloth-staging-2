@@ -1456,6 +1456,11 @@ def _mtp_head_tensor_names(model):
 
 
 def _is_main_rank():
+    import sys
+
+    # this process writes for all, under DDP whichever came first
+    if getattr(sys.modules.get("unsloth.models.tp_replica"), "_ACTIVE", None):
+        return True
     try:
         import torch.distributed as dist
         return not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0
@@ -5990,6 +5995,37 @@ def _assert_merge_has_adapter_layers(model):
                 )
 
 
+# Calls that differ in these write different files, so one never stands for the other.
+_EXPORT_OPTIONS = ("save_method", "quantization_method", "quantization_type", "outtype")
+
+
+def _ddp_export_once(method):
+    """Plain DDP: rank 0 alone uploads and nobody waits; one process writes a local folder for all that ask for it."""
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            # merged_4bit merges into the live model, so every replica must run it.
+            if _holds_whole_replica(self) and _is_in_place_merge(fn, (self, *args), kwargs) is None:
+                arguments = _fsdp2_save_arguments(fn, self, args, kwargs)
+                if method.startswith("push_to_hub") or arguments.get("push_to_hub"):
+                    from .models.tp_replica import tp_world_push
+                    return tp_world_push(method, lambda: fn(self, *args, **kwargs))
+                target = arguments.get("save_directory")
+                # is_main_process = False returns without files, so that call must not stand for the others.
+                if target is not None and arguments.get("is_main_process", True):
+                    from .models.ddp_export import export_once
+                    options = [arguments.get(name) for name in _EXPORT_OPTIONS]
+                    return export_once(
+                        target, method, lambda: fn(self, *args, **kwargs), self, options
+                    )
+            return fn(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
 def _fsdp2_export_on_rank0(
     method,
     adapter_only = None,
@@ -6081,6 +6117,7 @@ _GGUF_PACKED_STATE_DICT_REFUSAL = (
 
 
 @_model_parallel_refuses_save("save_pretrained_gguf")
+@_ddp_export_once("save_pretrained_gguf")
 @_fsdp2_export_on_rank0("save_pretrained_gguf", adapter_only = _gguf_lora_only)
 @_normalize_tied_weights_keys_for_save
 @_adapter_returns_if_no_weights_were_saved
@@ -7187,28 +7224,8 @@ def _defer_to_main_process(is_main_process, model = None):
     return not fsdp2_gather_active()
 
 
-def _ddp_push_on_rank0(method):
-    """Plain DDP Hub upload: rank 0 alone merges and uploads; the others return None without waiting."""
-
-    def decorate(fn):
-        @functools.wraps(fn)
-        def wrapper(self, *args, **kwargs):
-            # merged_4bit merges into the live model, so every replica must run it.
-            if (
-                _plain_data_parallel_push(self, method, fn, args, kwargs)
-                and _is_in_place_merge(fn, (self, *args), kwargs) is None
-            ):
-                from .models.tp_replica import tp_world_push
-                return tp_world_push(method, lambda: fn(self, *args, **kwargs))
-            return fn(self, *args, **kwargs)
-
-        return wrapper
-
-    return decorate
-
-
 @_model_parallel_refuses_save("push_to_hub_gguf")
-@_ddp_push_on_rank0("push_to_hub")
+@_ddp_export_once("push_to_hub_gguf")
 @_fsdp2_export_on_rank0("push_to_hub_gguf", adapter_only = _gguf_lora_only)
 def unsloth_push_to_hub_gguf(
     self,
@@ -8661,6 +8678,7 @@ def _unsloth_save_lora_gguf(
 
 
 @_model_parallel_refuses_save("push_to_hub_ggml")
+@_ddp_export_once("push_to_hub_ggml")
 @_fsdp2_export_on_rank0("push_to_hub_ggml", adapter_only = lambda model, arguments: True)
 def unsloth_convert_lora_to_ggml_and_push_to_hub(
     self,
@@ -8693,6 +8711,7 @@ def unsloth_convert_lora_to_ggml_and_push_to_hub(
 
 
 @_model_parallel_refuses_save("save_pretrained_ggml")
+@_ddp_export_once("save_pretrained_ggml")
 @_fsdp2_export_on_rank0("save_pretrained_ggml", adapter_only = lambda model, arguments: True)
 def unsloth_convert_lora_to_ggml_and_save_locally(
     self,
@@ -10381,8 +10400,8 @@ def _fsdp2_world():
     return dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
 
 
-def _plain_data_parallel_push(model, method, fn, args, kwargs):
-    """Plain DDP Hub upload: weights are identical on every rank, so rank 0 alone uploads."""
+def _holds_whole_replica(model):
+    """Plain DDP / context parallel: this process holds the whole model, as every other one does."""
     import torch.distributed as dist
 
     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
@@ -10391,12 +10410,14 @@ def _plain_data_parallel_push(model, method, fn, args, kwargs):
         return False
     from .models.fsdp2_save import fsdp2_units
 
-    if fsdp2_units(model):
-        return False
-    if _is_fsdp1(model):
-        return False
-    return method == "push_to_hub" or bool(
-        _fsdp2_save_arguments(fn, model, args, kwargs).get("push_to_hub")
+    return not fsdp2_units(model) and not _is_fsdp1(model)
+
+
+def _plain_data_parallel_push(model, method, fn, args, kwargs):
+    """Plain DDP Hub upload: weights are identical on every rank, so rank 0 alone uploads."""
+    return _holds_whole_replica(model) and (
+        method == "push_to_hub"
+        or bool(_fsdp2_save_arguments(fn, model, args, kwargs).get("push_to_hub"))
     )
 
 
@@ -10444,7 +10465,7 @@ def _fsdp2_merged_gather_options(model, args, kwargs):
 
 
 @_model_parallel_refuses_save("save_pretrained_merged")
-@_ddp_push_on_rank0("save_pretrained")
+@_ddp_export_once("save_pretrained_merged")
 @_fsdp2_collective_save(
     lambda self, args, kwargs: isinstance(self, PeftModel)
     and _is_adapter_save_method(_merged_save_method(args, kwargs)),
@@ -10623,7 +10644,7 @@ def unsloth_generic_save_pretrained_merged(
 
 # Every rank must call it; rank 0 gathers, merges and uploads.
 @_model_parallel_refuses_save("push_to_hub_merged")
-@_ddp_push_on_rank0("push_to_hub")
+@_ddp_export_once("push_to_hub_merged")
 @_fsdp2_collective_save(
     lambda self, args, kwargs: isinstance(self, PeftModel)
     and _is_adapter_save_method(_merged_save_method(args, kwargs)),
@@ -12240,6 +12261,7 @@ def _write_executorch_export_config(
 
 
 @_model_parallel_refuses_save("save_pretrained_torchao")
+@_ddp_export_once("save_pretrained_torchao")
 @_fsdp2_export_on_rank0("save_pretrained_torchao", gather_options = _torchao_gather_options)
 def unsloth_save_pretrained_torchao(
     self,
@@ -12584,6 +12606,7 @@ def _unsloth_save_openvino(
 
 
 @_model_parallel_refuses_save("save_pretrained_openvino")
+@_ddp_export_once("save_pretrained_openvino")
 @_fsdp2_export_on_rank0("save_pretrained_openvino")
 def unsloth_save_pretrained_openvino(
     self,
@@ -12612,6 +12635,7 @@ def unsloth_save_pretrained_openvino(
 
 
 @_model_parallel_refuses_save("push_to_hub_openvino")
+@_ddp_export_once("push_to_hub_openvino")
 @_fsdp2_export_on_rank0("push_to_hub_openvino")
 def unsloth_push_to_hub_openvino(
     self,
