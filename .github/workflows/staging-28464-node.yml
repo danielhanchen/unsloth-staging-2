@@ -1,0 +1,30 @@
+name: "node pin A/B 28464 more repeats"
+on:
+  pull_request:
+concurrency:
+  group: node-ab-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  UNSLOTH_SKIP_AUTOSTART: '1'
+  PYTHONUTF8: '1'
+  PYTHONUNBUFFERED: '1'
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  bench:
+    name: "timing / ${{ matrix.os }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, args: '--installs 1 --cis 15 --builds 12 --starts 5' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with: { python-version: '3.12' }
+      - run: python .nodeab/node_ab.py bench --base .nodeab/base_pins.json --pins studio/node_prebuilt_pins.json ${{ matrix.args }}
