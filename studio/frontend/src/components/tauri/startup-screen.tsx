@@ -5,6 +5,11 @@ import { DiagnosticsCopyActions } from "@/components/tauri/diagnostics-copy-acti
 import InstallLocation from "@/components/tauri/install-location";
 import { LogDetails } from "@/components/tauri/log-details";
 import {
+  type SetupDownload,
+  downloadSize,
+  setupDownloadProgress,
+} from "@/components/tauri/setup-downloads";
+import {
   installProgressMessage,
   startupWaitingMessage,
   STATUS_MESSAGE_ROTATION_MS,
@@ -35,6 +40,7 @@ interface StartupScreenProps {
   diskFull: boolean;
   currentStepIndex: number;
   progressDetail: string | null;
+  downloads: SetupDownload[];
   startupMessage: StartupMessage;
   elevationPackages: string[];
   upgradingToFull?: boolean;
@@ -245,14 +251,75 @@ function useRotatingMessageIndex(): number {
   return messageIndex;
 }
 
+function useElapsed(): string {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const began = Date.now();
+    const interval = window.setInterval(
+      () => setSeconds(Math.floor((Date.now() - began) / 1000)),
+      1_000,
+    );
+    return () => window.clearInterval(interval);
+  }, []);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** The bar grows with the finished files; a pale light runs through the rest. */
+function SetupDownloads({ downloads }: { downloads: SetupDownload[] }) {
+  const t = useT();
+  const elapsed = useElapsed();
+  const { total, done, largest } = setupDownloadProgress(downloads);
+  const share = (bytes: number) => `${total ? (100 * bytes) / total : 0}%`;
+  const size = t("desktopStartup.downloads.size", downloadSize(done, total));
+
+  return (
+    <div className="mt-1 flex w-full max-w-sm flex-col gap-2">
+      <div
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={total ? Math.round((100 * done) / total) : undefined}
+        aria-valuetext={total ? size : undefined}
+        className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted"
+      >
+        {total ? (
+          <>
+            <div
+              className={`h-full bg-primary transition-[width] duration-500${largest ? "" : " animate-pulse"}`}
+              style={{ width: share(done) }}
+            />
+            <div className="h-full flex-1 overflow-hidden">
+              <div className="loading-bar-slide h-full w-1/3 rounded-full bg-primary/35" />
+            </div>
+          </>
+        ) : (
+          <div className="loading-bar-slide h-full w-1/3 rounded-full bg-primary" />
+        )}
+      </div>
+      <div className="flex justify-between gap-3 text-xs text-muted-foreground tabular-nums">
+        <span className="truncate">
+          {total === 0
+            ? t("desktopStartup.downloads.preparing")
+            : largest
+              ? t("desktopStartup.downloads.now", { name: largest.name })
+              : t("desktopStartup.downloads.installing")}
+        </span>
+        <span className="shrink-0">{total ? `${size} · ${elapsed}` : elapsed}</span>
+      </div>
+    </div>
+  );
+}
+
 function InstallingContent({
   logs,
   currentStepIndex,
   progressDetail,
+  downloads,
 }: {
   logs: string[];
   currentStepIndex: number;
   progressDetail: string | null;
+  downloads: SetupDownload[];
 }) {
   const t = useT();
   const messageIndex = useRotatingMessageIndex();
@@ -267,11 +334,11 @@ function InstallingContent({
         <Logo />
       </div>
       <div className="mb-10 flex w-full flex-col items-center gap-2">
-        <Spinner className="size-6 text-primary" />
         <p className="text-sm font-bold text-foreground" aria-live="polite">
           {t(message.title)}
         </p>
         <p className="text-sm text-muted-foreground">{t(message.subtitle)}</p>
+        <SetupDownloads downloads={downloads} />
         <LogDetails
           showLabel={t("desktopStartup.details.showInstall")}
           hideLabel={t("desktopStartup.details.hideInstall")}
@@ -285,10 +352,12 @@ function InstallingContent({
 function RepairingContent({
   logs,
   progressDetail,
+  downloads,
   upgradingToFull,
 }: {
   logs: string[];
   progressDetail: string | null;
+  downloads: SetupDownload[];
   upgradingToFull: boolean;
 }) {
   const t = useT();
@@ -302,7 +371,6 @@ function RepairingContent({
         <Logo />
       </div>
       <div className="mb-10 flex w-full flex-col items-center gap-2">
-        <Spinner className="size-6 text-primary" />
         <p className="text-sm font-bold text-foreground">
           {upgradingToFull
             ? t("desktopStartup.repair.upgrading")
@@ -313,6 +381,7 @@ function RepairingContent({
             ? t("desktopStartup.repair.upgradingDetail")
             : t("desktopStartup.repair.wontTakeLong")}
         </p>
+        <SetupDownloads downloads={downloads} />
         <LogDetails
           showLabel={t("desktopStartup.details.showSetup")}
           hideLabel={t("desktopStartup.details.hideSetup")}
@@ -522,6 +591,7 @@ export function StartupScreen({
   diskFull,
   currentStepIndex,
   progressDetail,
+  downloads,
   startupMessage,
   elevationPackages,
   upgradingToFull = false,
@@ -545,6 +615,7 @@ export function StartupScreen({
             logs={logs}
             currentStepIndex={currentStepIndex}
             progressDetail={progressDetail}
+            downloads={downloads}
           />
         );
       case "install-error":
@@ -561,6 +632,7 @@ export function StartupScreen({
           <RepairingContent
             logs={logs}
             progressDetail={progressDetail}
+            downloads={downloads}
             upgradingToFull={upgradingToFull}
           />
         );

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { readSetupDownload, type SetupDownload } from "@/components/tauri/setup-downloads";
 import {
   type SetStateAction,
   useEffect,
@@ -147,6 +148,7 @@ export function useTauriBackend(shellReady = false) {
   const [currentStepIndex, setCurrentStepIndex] = useState(-1);
   const [elevationPackages, setElevationPackages] = useState<string[]>([]);
   const [progressDetail, setProgressDetail] = useState<string | null>(null);
+  const [downloads, setDownloads] = useState<SetupDownload[]>([]);
   const [startupMessage, setStartupMessageState] = useState<StartupMessage>(
     INITIAL_STARTUP_MESSAGE,
   );
@@ -507,6 +509,7 @@ export function useTauriBackend(shellReady = false) {
     setCurrentStepIndex(-1);
     setProgressDetail(null);
     seenStepsRef.current.clear();
+    setDownloads([]);
     startingRef.current = false;
     portRef.current = null;
     setExternalServerPort(null);
@@ -632,6 +635,7 @@ export function useTauriBackend(shellReady = false) {
     setCurrentStepIndex(-1);
     setProgressDetail(null);
     seenStepsRef.current.clear();
+    setDownloads([]);
     setBackendStatus("installing");
     setLogs([]);
     clearBackendError();
@@ -672,6 +676,7 @@ export function useTauriBackend(shellReady = false) {
     stopExternalServerPoll();
     stopManagedEnvironmentWait();
     seenStepsRef.current.clear();
+    setDownloads([]);
     if (resumeForcedRepair) {
       void startRepair({ forceInstaller: true, fullInstall: fullInstallRef.current });
       return;
@@ -818,6 +823,10 @@ export function useTauriBackend(shellReady = false) {
         setBackendError(e.payload.message, "install-error", e.payload.diskFull);
       });
 
+      register<string>("install-download", (e) => {
+        setDownloads((list) => readSetupDownload(list, e.payload));
+      });
+
       register<string>("repair-progress", (e) => {
         queueLogLine(e.payload, false);
       });
@@ -924,7 +933,7 @@ export function useTauriBackend(shellReady = false) {
   return {
     status, logs, error, installDiskFull, isExternalServer, closing,
     externalServerPort,
-    currentStepIndex, progressDetail, startupMessage, elevationPackages,
+    currentStepIndex, progressDetail, downloads, startupMessage, elevationPackages,
     startServer, stopServer, startInstall, stopAttachedServerAndUpdate, takeUpdateIntent,
     retry, keepCurrentInstall, retryInstall, approveElevation, copyDiagnostics,
     startRepair,
