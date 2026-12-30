@@ -1,0 +1,119 @@
+diff --git a/tests/test_block_swap_changed_weights.py b/tests/test_block_swap_changed_weights.py
+index 4725ed9e939659e85c60e64c26810441b32d0fe1..a5548b0bfd45d654e6cc4b51607a67d507d596d7 100644
+--- a/tests/test_block_swap_changed_weights.py
++++ b/tests/test_block_swap_changed_weights.py
+@@ -10,6 +10,7 @@ import weakref
+ import pytest
+ import torch
+ import torch.nn as nn
++import torch.utils.checkpoint
+ 
+ _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ _spec = importlib.util.spec_from_file_location(
+@@ -195,3 +196,38 @@ def test_merge_and_unload_moves_the_layers_back_then_merges(monkeypatch):
+     assert not _mod._swapped_blocks_of(merged.parameters())
+     with torch.no_grad():
+         assert torch.equal(merged(input_ids = ids).logits, ref)
++
++
++def test_a_follower_sees_the_weights_of_its_layer_at_every_visit():
++    seen, on_card = [], set()
++
++    class Follower:
++        def __init__(self, k, layer, want):
++            self.k, self.layer, self.want = k, layer, want
++
++        def arrived(self):
++            seen.append(self.k)
++            assert torch.equal(self.layer.w.weight, self.want)
++            on_card.add(self.k)
++
++        def left(self):
++            assert self.layer.w.weight.numel() == D * D   # told before the weights go
++            on_card.discard(self.k)
++
++    layers = _layers().train()
++    wants = [layer.w.weight.detach().clone() for layer in layers]
++    sw = _swap(layers)
++    followers = [Follower(k, layer, want) for k, (layer, want) in enumerate(zip(layers, wants))]
++    for k, f in enumerate(followers):
++        assert sw.follow(k, f) == torch.device("cpu")
++    assert sw.follow(N, followers[0]) is None
++    h = torch.randn(3, D, requires_grad = True)
++    for layer in layers:
++        h = torch.utils.checkpoint.checkpoint(layer, h, use_reentrant = False)
++    h.sum().backward()
++    assert seen == [*range(N), *reversed(range(N))]
++    assert all(layer.w.weight.numel() == D * D for k, layer in enumerate(layers) if k in on_card)
++    sw.follow(0, None)
++    sw.enter(0)
++    sw.enter(1)
++    assert seen[-1] == 1 and seen.count(0) == 2
+diff --git a/unsloth_zoo/block_swap.py b/unsloth_zoo/block_swap.py
+index e409494f970cbd7666af43d07851d23e1b45387e..e7ff703c5e14b28b41c976986a115285d3981bd9 100644
+--- a/unsloth_zoo/block_swap.py
++++ b/unsloth_zoo/block_swap.py
+@@ -1092,7 +1092,7 @@ class _Block:
+                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
+                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
+                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
+-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt")
++                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt", "follower")
+ 
+     def __init__(self, layer, streams, device, shared = ()):
+         self.params, self.host, self.devices = [], [], []
+@@ -1141,6 +1141,7 @@ class _Block:
+         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
+         self.fences = None
+         self.ram_copy = None
++        self.follower = None
+         if any(r is not None for r in refs):
+             # The load-time spill keeps small 1-D weights in RAM; any other missing ref is a partly spilled layer.
+             if any(r is None and (p.device.type == "meta" or not _stays_in_ram(p)) for p, r in zip(self.params, refs)):
+@@ -1572,6 +1573,8 @@ class _Block:
+             return
+         if self.disk_state:
+             self.tier.cancel(self)
++        if self.follower is not None:
++            self.follower.left()
+         for p, e in zip(self.params, self.empties):
+             p.data = e
+         self.resident = False
+@@ -3418,6 +3421,19 @@ class BlockSwap:
+                 self._unencode_host_blocks()
+             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
+ 
++    def follow(self, idx, follower):
++        """Tensors made on the card from layer `idx`'s weights: `follower.arrived()` runs on the compute stream at each
++        layer call, once the weights are there, and `left()` before they go. None removes it. Returns the layer's card,
++        or None if the layer is not swapped."""
++        i = self.pos.get(idx, -1)
++        if not 0 <= i < len(self.blocks):
++            return None
++        b = self.blocks[i]
++        if b.follower is not None and b.follower is not follower:
++            b.follower.left()
++        b.follower = follower
++        return b.home
++
+     def unhold(self, idx):
+         """Stop holding layer `idx`; a release requested while it was held happens now."""
+         i = self.pos.get(idx, -1)
+@@ -3676,6 +3692,8 @@ class BlockSwap:
+             b.wait()
+         if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
+             _rebuild_nf4_tables((b,))
++        if getattr(b, "follower", None) is not None:
++            b.follower.arrived()
+         # Weights kept for backward = recompute sweep, which walks layers in reverse.
+         cut = self._backward_cut
+         if i >= cut and _autograd_keeps_weights():
+@@ -4050,6 +4068,8 @@ class BlockSwap:
+             self._fetch(b, steal = True)
+             b.wait()
+             _rebuild_nf4_tables((b,))
++            if getattr(b, "follower", None) is not None:
++                b.follower.arrived()
+             if i + self.depth < len(self.blocks):
+                 self._fetch(self.blocks[i + self.depth])
+ 
