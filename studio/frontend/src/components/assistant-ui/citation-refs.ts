@@ -179,21 +179,41 @@ const indexSentences = (passage: string): IndexedSentence[] =>
 export const supportingSentence = (
   claim: string,
   passage: string,
-): string | null => bestSentence(new Set(terms(claim)), indexSentences(passage));
+): string | null =>
+  bestSentence(new Set(terms(claim)), indexSentences(passage))?.sentence ?? null;
 
 function bestSentence(
-  wanted: ReadonlySet<string>,
+  wanted: Iterable<string>,
   sentences: readonly IndexedSentence[],
-): string | null {
-  let best: string | null = null;
+  singleNumber?: string,
+) {
+  let best: IndexedSentence | undefined;
   let most = 1;
-  for (const { sentence, found } of sentences) {
+  let conflict = 0;
+  for (const entry of sentences) {
+    const { found } = entry;
     let shared = 0;
     for (const term of wanted)
       if (found.has(term)) shared += HAS_NUMBER.test(term) ? 2 : 1;
-    if (shared > most) [best, most] = [sentence.trim(), shared];
+    if (shared > most) {
+      best = entry;
+      most = shared;
+    }
+    if (
+      singleNumber && shared > conflict &&
+      !found.has(singleNumber) && HAS_NUMBER.test(entry.sentence)
+    )
+      conflict = shared;
   }
-  return best;
+  if (!best) return null;
+  if (singleNumber) {
+    if (best.found.has(singleNumber)) {
+      // A price for another plan must not outweigh a closer match on words.
+      if (conflict > most - 2) return null;
+      most--;
+    } else if (HAS_NUMBER.test(best.sentence)) return null;
+  }
+  return { sentence: best.sentence.trim(), support: most };
 }
 
 const NEGATION =
@@ -212,18 +232,6 @@ function indexPassage({ number, text }: NumberedPassage): IndexedPassage {
     terms: new Set(terms(text)),
     sentences: () => (sentences ??= indexSentences(text)),
   };
-}
-
-/** Shared words alone would let "is not covered" or "99 months" cite a passage that says otherwise. */
-function contradicts(
-  sentence: string,
-  wanted: readonly string[],
-  passage: IndexedPassage,
-): boolean {
-  if (wanted.some((term) => HAS_NUMBER.test(term) && !passage.terms.has(term)))
-    return true;
-  const support = bestSentence(new Set(wanted), passage.sentences()) ?? "";
-  return NEGATION.test(sentence) !== NEGATION.test(support);
 }
 
 const MIN_TERMS = 3;
@@ -247,14 +255,32 @@ function passageMatcher(
     const total = weights.reduce((sum, w) => sum + w, 0);
     let best: IndexedPassage | undefined;
     let most = MIN_SHARE;
+    const numbers = wanted.filter((term) => HAS_NUMBER.test(term));
+    const single = numbers.length === 1 ? numbers[0] : undefined;
+    let bestSupport = 0;
+    let highlight = "";
     for (const passage of indexed) {
-      const held = weights.filter((_, i) => passage.terms.has(wanted[i]!));
-      const share = held.reduce((sum, w) => sum + w, 0) / total;
-      const wins =
-        share === most ? !(best && best.number < passage.number) : share > most;
-      if (wins) [best, most] = [passage, share];
+      let held = 0;
+      for (let i = 0; i < wanted.length; i++)
+        if (passage.terms.has(wanted[i]!)) held += weights[i]!;
+      const share = held / total;
+      if (share < most || (single && !passage.terms.has(single))) continue;
+      const match = single ? bestSentence(wanted, passage.sentences(), single) : null;
+      if (single && !match) continue;
+      const support = match?.support ?? 0;
+      if (share === most && best) {
+        if (support < bestSupport || (support === bestSupport && best.number < passage.number))
+          continue;
+      }
+      highlight = match?.sentence ?? "";
+      [best, most, bestSupport] = [passage, share, support];
     }
-    return best && !contradicts(sentence, wanted, best) ? best.number : null;
+    if (!best) return null;
+    if (!single) {
+      if (numbers.some((term) => !best.terms.has(term))) return null;
+      highlight = bestSentence(wanted, best.sentences())?.sentence ?? "";
+    }
+    return NEGATION.test(sentence) === NEGATION.test(highlight) ? best.number : null;
   };
 }
 
