@@ -1,0 +1,187 @@
+diff --git a/tests/test_kept_outputs_gguf_train.py b/tests/test_kept_outputs_gguf_train.py
+index 55832ebb085e397a444dff2ded3629dcb4f2c049..b0f0e19816f53b74fe763bf3277bbaded8601acd 100644
+--- a/tests/test_kept_outputs_gguf_train.py
++++ b/tests/test_kept_outputs_gguf_train.py
+@@ -247,15 +247,21 @@ def test_only_training_steps_of_offloaded_or_packed_models_keep(fresh_state, mon
+     assert train(_Swap()) == {False}
+ 
+ 
++@pytest.mark.parametrize("offloaded", [False, True])
+ @pytest.mark.parametrize("faster", [True, False])
+-def test_the_trial_decides_for_a_chain_of_packed_layers(monkeypatch, faster):
++def test_the_trial_decides_for_a_chain_of_packed_layers(monkeypatch, faster, offloaded):
+     if not dequant_cache.GGUF_OPS_SYMBOLIC:
+         pytest.skip("needs the packed product as an op")
+     from unsloth.kernels import gguf_reference as ref
+ 
+     monkeypatch.setattr(KO, "_DEVICE", _Host())
+     monkeypatch.setattr(KO, "LINEAR_MIN_INPUTS", 1)
+-    monkeypatch.setattr(KO, "LINEARS", [False])
++    monkeypatch.setattr(KO, "LINEARS", [offloaded])
++    if offloaded:
++        from unsloth.models import _decode_promote
++        swap = _Swap()
++        monkeypatch.setattr(_decode_promote, "_live_swap", lambda model: swap)
++    monkeypatch.setattr(_utils, "_KEPT_OUTPUTS_KIND", {"windows": False, "others": []})
+     monkeypatch.setattr(KO, "_swap_used", lambda: 0)
+     monkeypatch.setattr(KO, "measured_platform", lambda: True)
+     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+@@ -302,12 +308,19 @@ def test_the_trial_decides_for_a_chain_of_packed_layers(monkeypatch, faster):
+     n = len(model.layers)
+     assert step() == (0, 2 * n)
+     trainer = types.SimpleNamespace(model = model, args = None)
++    counted = 0
+     for _ in range(40):
+         dequant_cache.KEEPING[0] = _utils._kept_outputs_step(
+             trainer, {"input_ids": torch.zeros(1, 8)}
+         )
+-        ran = step()
++        ran, phase = step(), KO._STATE.phase
++        if phase in ("warmup", "plain", "off"):
++            # As without the feature, but for the untimed first steps, which count the outputs.
++            assert dequant_cache.KEEPING[0] == (phase == "warmup")
++            assert ran == ((0, 3 * n) if phase == "warmup" else (0, 2 * n))
++            counted += phase == "warmup"
+         now[0] += 1.0 if not ran[0] else 0.8 if faster else 1.2
++    assert counted == 2 and len(KO._STATE.plain_s) == 3
+     assert KO._STATE.phase == ("on" if faster else "off")
+     assert dequant_cache.KEEPING == [faster]
+     assert ran == ((n, 2 * n) if faster else (0, 2 * n))
+@@ -324,3 +337,34 @@ def test_other_calls_keep_their_path(monkeypatch):
+     assert gp._keeps_output(module, packed)
+     module.training = False
+     assert not gp._keeps_output(module, packed)
++
++
++@pytest.mark.parametrize("offloaded", [False, True])
++def test_a_trial_with_nothing_to_keep_leaves_the_page_locked_ram(monkeypatch, offloaded):
++    # As with an int8 base, whose linears decode no weight.
++    from unsloth.models import _decode_promote
++
++    freed, now, begin = [], [0.0], KO.step_begin
++    swap = _Swap() if offloaded else None
++    monkeypatch.setattr(_decode_promote, "_live_swap", lambda model: swap)
++    monkeypatch.setattr(KO, "LINEARS", [offloaded])
++    monkeypatch.setattr(KO, "_free_pool", lambda: freed.append(1))
++    monkeypatch.setattr(KO, "measured_platform", lambda: True)
++    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
++    monkeypatch.setattr(KO, "step_begin", lambda tokens: begin(tokens, clock = lambda: now[0]))
++    monkeypatch.setattr(_utils, "_KEPT_OUTPUTS_KIND", {"windows": False, "others": []})
++    monkeypatch.setattr(_utils, "_KEPT_OUTPUTS_SWAP", [lambda: None])
++    KO.reset_kept_outputs()
++    model = torch.nn.Linear(2, 2)
++    model.__dict__["_unsloth_trains_packed_gguf"] = not offloaded
++    trainer, phases, keeps = types.SimpleNamespace(model = model, args = None), [], []
++    for i in range(12):
++        keeps.append(_utils._kept_outputs_step(trainer, {"input_ids": torch.zeros(1, 8)}))
++        phases.append(KO._STATE.phase)
++        # The one linear that decodes is in a layer that is no longer replayed from step 2 on.
++        KO._STATE.recount = i == 1
++        KO._STATE.layer = KO.collections.Counter(linear = 100 * (i < 2))
++        now[0] += 1.0
++    assert "plain" in phases and phases[-1] == "off" and "fill" not in phases and not freed
++    assert offloaded or keeps == [True] * 3 + [False] * 9
++    KO.reset_kept_outputs()
+diff --git a/unsloth/kernels/dequant_cache.py b/unsloth/kernels/dequant_cache.py
+index dd483ed3345a15ac29aba1319553a74fb77859ed..c0ae99c3f254637e6b1d191f8cfdb2f3b1d2355a 100644
+--- a/unsloth/kernels/dequant_cache.py
++++ b/unsloth/kernels/dequant_cache.py
+@@ -1030,6 +1030,8 @@ except Exception:
+ 
+ # Not unsloth_zoo's LINEARS, which stays set after any offloaded load.
+ KEEPING = [False]
++# Whether a layer-major window of this training step may reuse decoded weights, which needs KEEPING.
++WINDOWS_MAY_KEEP = [False]
+ 
+ 
+ def keeps_linear(inputs):
+diff --git a/unsloth/models/_layer_major_ga.py b/unsloth/models/_layer_major_ga.py
+index 357233a542e1a4a4f9015706801f94d95f7b9f61..49e77027ab01d71789dc9d7d8c62245b88864a23 100644
+--- a/unsloth/models/_layer_major_ga.py
++++ b/unsloth/models/_layer_major_ga.py
+@@ -1648,13 +1648,14 @@ def _layer_major_step(trainer, model, inputs, num_items_in_batch, args, kwargs):
+                 if (
+                     peak
+                     and len(peak) == 1
+-                    and dequant_cache.KEEPING[0]
++                    and (dequant_cache.KEEPING[0] or dequant_cache.WINDOWS_MAY_KEEP[0])
+                     and dequant_cache._WINDOW_GGUF_ENABLED
+                 ):
+                     device, transient = next(iter(peak.items()))
+                     room = int(0.9 * _usable_cuda_bytes(device)) - transient - need - (256 << 20)
+                     if room > 0:
+                         vote["provider"] = dequant_cache._WindowGGUF(device, room)
++                        dequant_cache.KEEPING[0] = True  # until this training step ends
+             part, why = run_layer_major(
+                 layers, fns[start:end], swapper = swapper, model = inner, **vote
+             )
+diff --git a/unsloth/models/_utils.py b/unsloth/models/_utils.py
+index c91bc449c9043d8b8037575f64a4d10141d8e48c..f998436c1e7a6906c928a6e07619f8ba2989edaa 100644
+--- a/unsloth/models/_utils.py
++++ b/unsloth/models/_utils.py
+@@ -8626,6 +8626,7 @@ def _kept_outputs_tokens(trainer, inputs):
+ 
+ def _kept_outputs_step(trainer, inputs):
+     kept = _dequant_cache._KEPT
++    _dequant_cache.WINDOWS_MAY_KEEP[0] = False
+     if kept is None:
+         return False
+     try:
+@@ -8650,7 +8651,7 @@ def _kept_outputs_step(trainer, inputs):
+                 int(getattr(args, "gradient_accumulation_steps", 1) or 1), 1
+             )
+         state = kept._STATE
+-        steps = state.steps
++        steps, phase = state.steps, state.phase
+         kept.step_begin(_kept_outputs_tokens(trainer, inputs))
+         _KEPT_OUTPUTS_BEFORE[0] = (
+             state,
+@@ -8661,14 +8662,44 @@ def _kept_outputs_step(trainer, inputs):
+                 "sized_for": state.sized_for,
+             },
+         )
+-        if packed:
+-            # Once the trial has rejected it, replays reuse their decoded weights for the backward again.
+-            return state.phase != "off" and kept._setting() != "off"
+-        return kept.LINEARS[0]
++        on = kept._setting() != "off" and (packed or kept.LINEARS[0])
++        _dequant_cache.WINDOWS_MAY_KEEP[0] = on
++        if on and not _KEPT_OUTPUTS_KIND["windows"] and _trains_packed_gguf(trainer.model):
++            on = _packed_step_keeps(kept, state, phase)
++        if phase == "plain" and state.phase == "fill" and not any(state.layer.values()):
++            # Nothing to keep, as with an int8 base: over, before the trial frees the page-locked RAM others use.
++            state.phase, on = "off", False
++        return on
+     except Exception:
+         return False
+ 
+ 
++# What the trial learns from the steps that run with the switch on, and needs to choose what to keep.
++_KEPT_OUTPUTS_COUNTS = ("used", "layer", "unread", "recount")
++
++
++def _packed_step_keeps(kept, state, before):
++    """Whether this step of a packed model may keep outputs. With the switch on a replay decodes a linear's weight
++    again for the backward instead of reusing it, so the steps the trial times without kept outputs run with it off,
++    and so do all that follow a rejection. Such steps count no outputs: the untimed ones before them do."""
++    own = state.__dict__
++    if state.phase == "plain":
++        state.sized_for = max(state.sized_for, state.tokens)
++        if before == "plain" and "_unsloth_counts" in own:
++            return False
++        if own.get("recount"):
++            return True  # the last step left out outputs that no replay reads: one more counts the rest
++        own["_unsloth_counts"] = {
++            k: copy.copy(own[k]) if k in ("layer", "unread") else own[k]
++            for k in _KEPT_OUTPUTS_COUNTS
++            if k in own
++        }
++        return False
++    if before == "plain":
++        own.update(own.pop("_unsloth_counts", {}))
++    return state.phase != "off" or kept._setting() == "on"
++
++
+ def _trains_packed_gguf(model):
+     if model is None:
+         return False
