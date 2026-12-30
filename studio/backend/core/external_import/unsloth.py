@@ -5,12 +5,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
+import re
+import shutil
 import sqlite3
 import threading
 from contextlib import closing
 from functools import partial
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional
+from urllib.parse import unquote
 
 from pydantic import ValidationError
 
@@ -105,6 +111,7 @@ def list_projects(home: Path) -> list[SourceProject]:
                 row["id"],
                 str(row["name"] or "Project"),
                 [],
+                studio_db = db,
                 instructions = row["instructions"] or "",
                 archived = bool(row["archived"]),
                 memory_mode = row["memory_mode"]
@@ -118,7 +125,7 @@ def list_projects(home: Path) -> list[SourceProject]:
         recents = SourceProject(None, "", [])
         for row in conn.execute("SELECT id, project_id FROM chat_threads ORDER BY created_at, id"):
             projects.get(row["project_id"], recents).sessions.append(db / row["id"])
-    return [p for p in (recents, *projects.values()) if p.sessions]
+    return ([recents] if recents.sessions else []) + list(projects.values())
 
 
 def count_sessions(home: Path) -> int:
@@ -300,6 +307,24 @@ def _document_here(scope: str, document: dict) -> Optional[str]:
         return None
 
 
+def _copy_memory(db: Path, slug: str, project_id: str, summary: ImportSummary) -> None:
+    from core import chat_memory
+    try:
+        with read_only_db(db) as conn:
+            if "learned_memory" not in table_names(conn):
+                return
+            row = conn.execute(
+                "SELECT entries FROM learned_memory WHERE scope=? AND project_id=?",
+                ("project:" + slug, slug),
+            ).fetchone()
+        if row:
+            chat_memory.import_project(
+                project_id, json.loads(row["entries"]), lambda old: thread_id_for(SOURCE, old)
+            )
+    except (OSError, ValueError, TypeError, RecursionError):
+        summary.warnings.append("Could not import the saved memories of a project.")
+
+
 def copy_documents(
     project: SourceProject,
     new_project: bool,
@@ -309,7 +334,10 @@ def copy_documents(
 ) -> None:
     from core.rag import ingestion, store
 
-    rag = next(iter(chats)).parent.parent / "rag"
+    db = project.studio_db or next(iter(chats)).parent
+    if new_project and project.slug is not None:
+        _copy_memory(db, project.slug, project_id_for(SOURCE, project.slug), summary)
+    rag = db.parent / "rag"
     if not (rag / "rag.db").is_file():
         return
     threads = {path: thread_id_for(SOURCE, path.name) for path in chats}
@@ -368,6 +396,322 @@ def copy_documents(
         studio_db.remap_chat_thread_document_ids(thread_id, copies)
 
 
+def _reply_links(message):
+    from core.backup.contents import is_plain_name
+    from markdown_it import MarkdownIt
+    for part in message["content"] or []:
+        if not isinstance(part, dict) or part.get("type") != "text":
+            continue
+        text = part.get("text")
+        if not isinstance(text, str) or "]" not in text:
+            continue
+        for token in MarkdownIt().parse(text):
+            for child in token.children or ():
+                if child.type not in ("link_open", "image"):
+                    continue
+                href = child.attrGet("href" if child.type == "link_open" else "src") or ""
+                path = href.partition("?")[0].partition("#")[0].removeprefix("./")
+                if ":" in path or path.startswith(("/", "www.")) or "%2f" in path.lower():
+                    continue
+                name = unquote(path)
+                if is_plain_name(name) and "." in name.rsplit("/", 1)[-1]:
+                    yield name
+
+
+def _retained_project(db, project_id):
+    from core import library
+    from core.inference import tools
+
+    record = (
+        db.parent.resolve() / "orphaned-projects" / tools._orphan_record_name("project", project_id)
+    )
+    try:
+        with library._open_regular(str(record)) as handle:
+            kept = json.loads(handle.read(4096))
+        if kept["id"] == project_id and not kept["chat"] and isinstance(kept["rootPath"], str):
+            return {
+                "rootPath": kept["rootPath"],
+                "unmarkedFolder": 0,
+                "folders": [{"workingFolder": None}],
+            }
+    except (OSError, LookupError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _file_refs(message):
+    metadata = message.get("metadata")
+    if isinstance(metadata, dict) and isinstance(metadata.get("custom"), dict):
+        metadata = metadata["custom"]
+    details = metadata.get("responseDetails") if isinstance(metadata, dict) else None
+    fallback = details.get("folder") if isinstance(details, dict) else None
+    if isinstance(details, dict) and isinstance(details.get("sessionId"), str):
+        yield (
+            None,
+            details,
+            set(_reply_links(message)) if message.get("role") == "assistant" else set(),
+            fallback,
+        )
+    for index, part in enumerate(message["content"] or []):
+        if isinstance(part, dict) and part.get("type") == "tool-call":
+            result = part.get("result")
+            if (
+                isinstance(result, dict)
+                and isinstance(result.get("sessionId"), str)
+                and isinstance(result.get("files"), list)
+            ):
+                names = {
+                    file["name"]
+                    for file in result["files"]
+                    if isinstance(file, dict) and isinstance(file.get("name"), str)
+                }
+                if part.get("toolName") == "edit_file" and isinstance(result.get("text"), str):
+                    receipt = re.match(
+                        r"Edited \./([^\r\n]+) \([1-9]\d* replacements?\)(?:\n|$)", result["text"]
+                    )
+                    if receipt:
+                        names.add(receipt[1])
+                yield index, result, names, fallback
+
+
+def _copy_chat_files(
+    db: Path,
+    original: list[dict],
+    session_id: str,
+    thread_id: str,
+    messages: list[dict],
+    stored: list[dict],
+    summary: ImportSummary,
+) -> None:
+    from core.inference import tools
+    from routes.inference import _sandbox_listing_names
+
+    projects = {}
+    prefix = tools.project_session_id("")
+    files: dict[str, set[str]] = {}
+    refs: dict[str, list[dict]] = {}
+
+    previous = {}
+    used = {}
+    local_refs = set()
+    if stored:
+        by_id = {message["id"]: message for message in stored}
+        for message in original:
+            saved = by_id.get(message["id"])
+            if not saved:
+                continue
+            local = {}
+            for i, ref, _, _ in _file_refs(saved):
+                local[i] = ref["sessionId"]
+                local_refs.add(id(ref))
+            for i, result, names, _ in _file_refs(message):
+                if (
+                    names
+                    and i in local
+                    and studio_db.split_import_session(local[i])[0] == thread_id
+                ):
+                    previous[result["sessionId"]] = local[i]
+                    used.setdefault(result["sessionId"], set()).update(names)
+
+    def destination(old):
+        if old in previous:
+            return previous[old]
+        owner, workspace = studio_db.split_import_session(old)
+        if owner == session_id:
+            return thread_id + (f"@{workspace}" if workspace else "")
+        # Subdirectories keep the chat's downloads together for Library and backups.
+        return f"{thread_id}@{stable_id('workspace', old)}"
+
+    def remap(record: dict, fallback = None) -> Optional[str]:
+        old = record.get("sessionId")
+        if not isinstance(old, str):
+            return None
+        # A deleted intermediate fork drops out of the lineage, not out of the saved cards.
+        if not old.startswith(prefix) or old == session_id:
+            refs.setdefault(old, []).append(record)
+            record.pop("folder", None)
+            return old
+        if old not in projects:
+            with read_only_db(db) as conn:
+                row = conn.execute(
+                    "SELECT * FROM chat_projects WHERE id=?", (old[len(prefix) :],)
+                ).fetchone()
+            projects[old] = (
+                studio_db._chat_project_from_row(row)
+                if row
+                else _retained_project(db, old[len(prefix) :])
+            )
+        project = projects[old]
+        slot = record.pop("folder", fallback)
+        if project:
+            if slot is None:
+                slot = project["unmarkedFolder"]
+            folders = project["folders"]
+            entry = folders[slot] if type(slot) is int and 0 <= slot < len(folders) else None
+            if entry and not entry.get("unsure") and not entry.get("workingFolder"):
+                refs.setdefault(old, []).append(record)
+                return old
+        record.pop("sessionId")
+        return None
+
+    for message in messages:
+        for index, result, names, fallback in _file_refs(message):
+            # Late tool results share completed cards and metadata with the stored row.
+            if id(result) in local_refs:
+                continue
+            old = remap(result, fallback)
+            if old:
+                if index is None:
+                    names -= used.get(old, set())
+                files.setdefault(old, set()).update(names)
+            elif "sessionId" not in result:
+                summary.missing_documents.extend(sorted(names))
+    for old, records in refs.items():
+        downloads = files.get(old, set())
+        target = destination(old)
+        carry = {}
+        if stored and downloads:
+            folder = Path(tools.reply_workdir(target))
+            present = set(_sandbox_listing_names(str(folder)))
+            if downloads & present:
+                while Path(tools.reply_workdir(target)).exists():
+                    target = f"{thread_id}@{stable_id('workspace', target, messages[0]['id'])}"
+                carry = {name: folder for name in (used.get(old, set()) & present) - downloads}
+        for record in records:
+            record["sessionId"] = target
+        if downloads:
+            _copy_downloads(
+                db, old, projects.get(old), session_id, target, downloads, carry, summary
+            )
+
+
+def _saved_versions(home: Path, folder: Path, project, chat: str, files: set[str]) -> dict:
+    from core.inference.file_history import FileHistory
+
+    index = home / "file_history" / "index.sqlite"
+    if not project or not index.is_file():
+        return {}
+    if index.resolve() != index:
+        raise OSError("Linked history")
+    root = project["rootPath"]
+    workdir = str(folder)
+    if root:
+        path = PurePosixPath(root) if root.startswith("/") else PureWindowsPath(root)
+        workdir = str(path / "sandbox")
+    versions = {}
+    with read_only_db(index) as conn:
+        for name in files:
+            wrote = FileHistory.last_write(conn, workdir, name, chat)
+            if not wrote:
+                continue
+            checkpoint, digest = wrote
+            if digest is None and not FileHistory.later_write(conn, workdir, name, checkpoint):
+                state = conn.execute(
+                    "SELECT mtime_ns, size FROM workdir_state WHERE workdir=? AND rel_path=?",
+                    (workdir, name),
+                ).fetchone()
+                if state:
+                    versions[name] = tuple(state)
+                    continue
+            versions[name] = digest
+    return versions
+
+
+def _download_source(home: Path, folder: Path, versions: dict, name: str):
+    from core import library
+    from core.inference.file_history import FileHistory, MAX_FILE_BYTES
+
+    if name not in versions:
+        return library._open_regular(str(folder / name))
+    digest = versions[name]
+    if isinstance(digest, tuple):
+        info = (folder / name).stat()
+        if digest == (info.st_mtime_ns, info.st_size):
+            return library._open_regular(str(folder / name))
+        raise OSError("The live file changed")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise OSError("No saved copy")
+    blob = home / "file_history" / "objects" / digest[:2] / digest[2:]
+    try:
+        with library._open_regular(str(blob)) as handle:
+            payload = handle.read(MAX_FILE_BYTES + (1 << 20))
+        return io.BytesIO(FileHistory.unpack(digest, payload, MAX_FILE_BYTES))
+    except (OSError, LookupError):
+        with library._open_regular(str(folder / name)) as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES or hashlib.sha256(data).hexdigest() != digest:
+            raise OSError("No matching live copy")
+        return io.BytesIO(data)
+
+
+def _copy_downloads(
+    db: Path,
+    session_id: str,
+    project: Optional[dict],
+    chat: str,
+    thread_id: str,
+    files: set[str],
+    carry: dict[str, Path],
+    summary: ImportSummary,
+) -> None:
+    from core.backup import contents, restore
+    from core.inference import tools
+    from core.inference.os_sandbox import TOOL_TEMP_DIRNAME
+    from routes.inference import _sandbox_listing_names
+
+    try:
+        home = db.parent.resolve()
+        owner, workspace = studio_db.split_import_session(session_id)
+        folder = home / contents.CHAT_FILES / tools._sandbox_name(owner) / workspace
+        if project:
+            # A copied install may include Projects. Never follow paths supplied by its database.
+            root = project["rootPath"]
+            leaf = PureWindowsPath(root).name if isinstance(root, str) else ""
+            if contents.is_plain_name(leaf):
+                managed = home / "Projects" / leaf / "sandbox"
+                if managed.is_dir():
+                    folder = managed
+        if folder.resolve() != folder:
+            raise OSError("Linked chat directory")
+        versions = _saved_versions(home, folder, project, chat, files)
+        names = {name for name, digest in versions.items() if isinstance(digest, str)}
+        if files - names:
+            names.update(_sandbox_listing_names(str(folder)))
+        include = contents.chat_file_filter(include_media = False)
+        owner, workspace = studio_db.split_import_session(thread_id)
+        destination = restore._chat_folder(owner) / workspace
+    except (OSError, RuntimeError):
+        summary.missing_documents.extend(sorted(files))
+        return
+    summary.missing_documents.extend(sorted(files - names))
+    for name in sorted((files & names) | carry.keys()):
+        source_folder = carry.get(name, folder)
+        if (
+            name.startswith((f"{TOOL_TEMP_DIRNAME}/", "Library/Caches/"))
+            or Path(name).name.startswith(".")
+            or not include(source_folder, name)
+        ):
+            continue
+        target = destination / name
+        try:
+            if target.parent.resolve() != target.parent:
+                raise OSError("Missing or linked file")
+            target.parent.mkdir(parents = True, exist_ok = True)
+            with _download_source(home, source_folder, versions, name) as source:
+                try:
+                    output = target.open("xb")
+                except FileExistsError:
+                    continue
+                try:
+                    with output:
+                        shutil.copyfileobj(source, output)
+                except OSError:
+                    target.unlink(missing_ok = True)
+                    raise
+        except (OSError, RuntimeError, LookupError):
+            summary.missing_documents.append(name)
+
+
 def read_transcript(path: Path, thread_id: str, session_id: str) -> Transcript:
     db = path.parent
     with read_only_db(db) as conn:
@@ -412,6 +756,7 @@ def read_transcript(path: Path, thread_id: str, session_id: str) -> Transcript:
         thread = _thread_fields(thread, tools_off = scene is not None),
         by_time = True,
         on_new = partial(_save_scene, db, thread_id, scene) if scene else None,
+        on_messages = partial(_copy_chat_files, db, messages, session_id, thread_id),
     )
 
 

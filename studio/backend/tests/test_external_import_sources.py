@@ -719,6 +719,16 @@ def _indexed_documents(scope):
     raise AssertionError("indexing did not finish in time")
 
 
+def test_import_can_index_while_another_worker_loads_numpy(monkeypatch):
+    import struct
+    import sys
+    from types import ModuleType
+    from core.rag import store
+
+    monkeypatch.setitem(sys.modules, "numpy", ModuleType("numpy"))
+    assert store._f32([0.5]) == struct.pack("f", 0.5)
+
+
 def test_unsloth_import_keeps_project_and_chat_documents(
     other, monkeypatch, client, stub_embeddings
 ):
@@ -1350,3 +1360,442 @@ def test_setup_leaves_mcp_servers_out_while_local_commands_are_paused(
     assert (body["instructions_added"], body["mcp_servers_added"]) == (True, 0)
     assert "haiku" in agents_md.read_memory()
     assert mcp_servers_db.list_servers() == []
+
+
+def test_unsloth_keeps_project_sources_before_the_first_chat(other, monkeypatch, stub_embeddings):
+    from core.rag import store
+
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        studio_db.upsert_chat_project(
+            {
+                "id": "p2",
+                "name": "Plans",
+                "instructions": "Check dates",
+                "createdAt": 1,
+                "updatedAt": 1,
+            }
+        )
+        _add_source_documents(other, [("dates.txt", "May 12", {"project_id": "p2"})])
+    result = run_import(unsloth.SOURCE, home = other)
+    assert (result.projects, result.new_chats) == (2, 2)
+    project = project_id_for(unsloth.SOURCE, "p2")
+    assert studio_db.get_chat_project(project)["instructions"] == "Check dates"
+    assert _indexed_documents(store.project_scope(project))["dates.txt"]["text"] == "May 12"
+    studio_db.update_chat_project(project, {"instructions": ""})
+    assert run_import(unsloth.SOURCE, home = other).indexing_documents == {}
+    assert studio_db.get_chat_project(project)["instructions"] == ""
+
+
+def test_unsloth_keeps_new_project_memory_only_once(other, monkeypatch):
+    from core import chat_memory
+
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        chat_memory.update(None, "personal", "Private", 0)
+        chat_memory.update("p1", "manual", "One", 0)
+        chat_memory.update("p1", "linked", "Two", 1, "t1")
+        chat_memory.update("p1", "unrelated", "Three", 2, "t2")
+        initial = chat_memory.read("p1")["entries"]
+    run_import(unsloth.SOURCE, home = other)
+    thread = _thread(unsloth.SOURCE, "t1")
+    project = thread["projectId"]
+    initial["linked"]["source_thread_id"] = thread["id"]
+    initial["unrelated"]["source_thread_id"] = None
+    assert chat_memory.read(project)["entries"] == initial
+    assert not chat_memory.read()["entries"]
+    assert not chat_memory.enabled()
+    chat_memory.update(project, "manual", "Local edit", 1)
+    chat_memory.update(project, "linked", None, 2)
+    run_import(unsloth.SOURCE, home = other)
+    saved = chat_memory.read(project)["entries"]
+    assert saved["manual"]["value"] == "Local edit"
+    assert "linked" not in saved
+
+
+@pytest.mark.parametrize("reimport", [False, True])
+def test_unsloth_import_keeps_chat_downloads(other, monkeypatch, reimport):
+    from core import library
+    from core.inference import tools
+
+    if reimport:
+        run_import(unsloth.SOURCE, home = other)
+    originals = {
+        "March.csv": b"name\nAsha",
+        "notes/March.txt": b"First host is Asha",
+        "plan.txt": b"keep",
+    }
+    folder = other / "sandbox" / "t2"
+    for name, data in originals.items():
+        path = folder / name
+        path.parent.mkdir(parents = True, exist_ok = True)
+        path.write_bytes(data)
+    (folder / ".hidden").write_bytes(b"ignore")
+    (folder / "studio_exec_12345678.py").write_bytes(b"ignore")
+    files = [*originals, "studio_exec_12345678.py", ".hidden", "missing.txt"]
+    result = {"sessionId": "t2", "files": [{"name": name} for name in files]}
+    call = {
+        "type": "tool-call",
+        "toolCallId": "x",
+        "toolName": "python",
+        "args": {},
+        "result": result,
+    }
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        details = {"sessionId": "t2", "folder": 0, "tokens": 12}
+        message = _msg("t2", 3, "t2-m2", "assistant", [call], metadata = {"responseDetails": details})
+        studio_db.sync_chat_messages("t2", [message], prune_missing = False)
+        if not reimport:
+            ids = iter(["fork-1", "fork-2", "fork-3"])
+            studio_db.fork_chat_thread("t2", "t2-m3", "fork", 40, lambda: next(ids))
+    summary = run_import(unsloth.SOURCE, home = other)
+    assert set(summary.missing_documents) == {"missing.txt"}
+    tid = _thread(unsloth.SOURCE, "t2")["id"]
+    listed = set()
+    for sid in ["t2"] if reimport else ["fork", "t2"]:
+        saved = studio_db.list_chat_messages(thread_id_for(unsloth.SOURCE, sid))[-1]
+        session = saved["content"][0]["result"]["sessionId"]
+        owner, workspace = studio_db.split_import_session(session)
+        assert owner == thread_id_for(unsloth.SOURCE, sid)
+        assert saved["metadata"]["responseDetails"] == {"sessionId": session, "tokens": 12}
+        listed.update(
+            f"sandbox:{owner}:{(Path(workspace) / name).as_posix()}" for name in originals
+        )
+    local = Path(tools.managed_workdir(tid))
+    assert {item["id"] for item in library._sandbox_items()} == listed
+    for name, data in originals.items():
+        assert (local / name).read_bytes() == data
+    (local / "March.csv").write_bytes(b"Edited")
+    (local / "notes/March.txt").unlink()
+    run_import(unsloth.SOURCE, home = other)
+    assert (local / "March.csv").read_bytes() == b"Edited"
+    assert not (local / "notes/March.txt").exists()
+    assert (folder / "March.csv").read_bytes() == originals["March.csv"]
+    (folder / "March.csv").write_bytes(b"New version")
+    if reimport:
+        call["toolName"] = "edit_file"
+        result.update(text = "Edited ./March.csv (1 replacement)", files = [], images = [])
+    else:
+        result["files"] = [{"name": "March.csv"}]
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        new = _msg("t2", 4, "t2-m3", "assistant", [call], metadata = {"responseDetails": details})
+        studio_db.sync_chat_messages("t2", [new], prune_missing = False)
+    run_import(unsloth.SOURCE, home = other)
+    reply = studio_db.list_chat_messages(tid)[-1]
+    session = reply["content"][0]["result"]["sessionId"]
+    assert reply["metadata"]["responseDetails"]["sessionId"] == session
+    assert (Path(tools.reply_workdir(session)) / "March.csv").read_bytes() == b"New version"
+    assert (Path(tools.reply_workdir(session)) / "plan.txt").read_bytes() == b"keep"
+    assert not (Path(tools.reply_workdir(session)) / "notes/March.txt").exists()
+    assert (local / "March.csv").read_bytes() == b"Edited"
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        link = _msg(
+            "t2",
+            5,
+            "t2-m4",
+            "assistant",
+            _text("[report](March.csv)"),
+            metadata = {"responseDetails": details},
+        )
+        studio_db.sync_chat_messages("t2", [link], prune_missing = False)
+    run_import(unsloth.SOURCE, home = other)
+    assert (
+        studio_db.list_chat_messages(tid)[-1]["metadata"]["responseDetails"]["sessionId"] == session
+    )
+
+
+def test_unsloth_import_keeps_a_link_without_its_original_tool_call(other, monkeypatch):
+    from core.inference import tools
+
+    folder = other / "sandbox" / "t1"
+    folder.mkdir(parents = True)
+    (folder / "my report.csv").write_bytes(b"kept")
+    (folder / "unrelated.csv").write_bytes(b"ignore")
+    _add_source_reply(
+        other,
+        monkeypatch,
+        "t1-m2",
+        _text("[report](my%20report.csv)"),
+        metadata = {"responseDetails": {"sessionId": "t1"}},
+    )
+    run_import(unsloth.SOURCE, home = other)
+    tid = thread_id_for(unsloth.SOURCE, "t1")
+    session = studio_db.list_chat_messages(tid)[-1]["metadata"]["responseDetails"]["sessionId"]
+    copied = Path(tools.reply_workdir(session))
+    assert (copied / "my report.csv").read_bytes() == b"kept"
+    assert not (copied / "unrelated.csv").exists()
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        link = _msg(
+            "t1",
+            4,
+            "t1-m3",
+            "assistant",
+            _text("[same](my%20report.csv)"),
+            metadata = {"responseDetails": {"sessionId": "t1"}},
+        )
+        studio_db.sync_chat_messages("t1", [link], prune_missing = False)
+    run_import(unsloth.SOURCE, home = other)
+    assert (
+        studio_db.list_chat_messages(tid)[-1]["metadata"]["responseDetails"]["sessionId"] == session
+    )
+    ids = iter(f"local-{i}" for i in range(4))
+    studio_db.fork_chat_thread(tid, None, "local-copy", 45, lambda: next(ids))
+    studio_db.delete_chat_threads([tid])
+    assert studio_db.sandbox_is_referenced_elsewhere(tid)
+
+
+def test_unsloth_sync_separates_a_local_file_of_the_same_name(other, monkeypatch):
+    from core.inference import tools
+
+    run_import(unsloth.SOURCE, home = other)
+    tid = thread_id_for(unsloth.SOURCE, "t2")
+    local = Path(tools.get_sandbox_workdir(tid)) / "report.csv"
+    local.write_bytes(b"local")
+    source = other / "sandbox" / "t2" / local.name
+    source.parent.mkdir(parents = True, exist_ok = True)
+    source.write_bytes(b"remote")
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        result = {"sessionId": "t2", "files": [{"name": local.name}]}
+        call = {"type": "tool-call", "toolName": "python", "toolCallId": "a", "result": result}
+        late = {"type": "tool-call", "toolName": "python", "toolCallId": "b"}
+        message = _msg("t2", 3, "t2-m2", "assistant", [call, late])
+        studio_db.sync_chat_messages("t2", [message], prune_missing = False)
+    run_import(unsloth.SOURCE, home = other)
+    saved = studio_db.list_chat_messages(tid)[-1]["content"][0]["result"]
+    assert (Path(tools.reply_workdir(saved["sessionId"])) / local.name).read_bytes() == b"remote"
+    assert local.read_bytes() == b"local"
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        source.write_bytes(b"late")
+        late["result"] = result
+        studio_db.sync_chat_messages("t2", [message], prune_missing = False)
+    summary = run_import(unsloth.SOURCE, home = other)
+    first, second = studio_db.list_chat_messages(tid)[-1]["content"]
+    assert first["result"] == saved
+    assert not summary.missing_documents
+    assert (Path(tools.reply_workdir(saved["sessionId"])) / local.name).read_bytes() == b"remote"
+    assert (
+        Path(tools.reply_workdir(second["result"]["sessionId"])) / local.name
+    ).read_bytes() == b"late"
+
+
+@pytest.mark.parametrize(
+    "case", ["compare", "move", "fork", "orphan", "no_blob", "middle", "deep", "removed"]
+)
+def test_unsloth_keeps_each_project_result_version(other, monkeypatch, case):
+    from core.backup import contents
+    from core.inference import file_history, tools
+    from routes.inference import _contained_sandbox_path
+
+    moved = case not in ("compare", "no_blob")
+    fork = case in ("fork", "orphan", "middle")
+    name = "a/" * 15 + "report.csv" if case == "deep" else "report.csv"
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        m.setenv("UNSLOTH_STUDIO_PROJECTS_HOME", str(other / "Projects"))
+        history = file_history.store()
+        if case == "middle":
+            studio_db.update_chat_thread("t1", {"forkedFromThreadId": "t2"})
+        for n, data in enumerate((b"first" * 1000, b"second")):
+            if n and case == "no_blob":
+                m.setattr(file_history, "MAX_FILE_BYTES", 1)
+            tid = "t1" if moved or not n else "t2"
+            pid = "p4" if moved and n else "p3"
+            if (fork or case == "removed") and n:
+                pid = None
+            elif not n or moved:
+                studio_db.upsert_chat_project(
+                    {"id": pid, "name": pid, "createdAt": 1, "updatedAt": 1}
+                )
+            studio_db.update_chat_thread(tid, {"projectId": pid})
+            session = tools.project_session_id(pid) if pid else tid
+            workdir = tools.get_sandbox_workdir(session)
+            token = history.begin(tid, workdir, "u", tools._history_walk(workdir)[0])
+            (Path(workdir) / name).parent.mkdir(parents = True, exist_ok = True)
+            (Path(workdir) / name).write_bytes(data)
+            history.end(token, tools._history_walk(workdir)[0])
+            result = {"sessionId": session, "folder": 0, "files": [{"name": name}]}
+            call = {
+                "type": "tool-call",
+                "toolCallId": str(n),
+                "toolName": "python",
+                "result": result,
+            }
+            k = 3 + n if moved else 3
+            message = _msg(tid, k, f"{tid}-m{k-1}", "assistant", [call])
+            studio_db.sync_chat_messages(tid, [message], prune_missing = False)
+        file_history.close_store(history.root)
+        if case == "removed":
+            project = studio_db.get_chat_project("p3")
+            studio_db.delete_chat_project("p3")
+            tools.record_orphaned_project(
+                "p3", project["sandboxPath"], root_path = project["rootPath"]
+            )
+            assert Path(tools.reply_workdir("project-p3@0")) == Path(project["sandboxPath"])
+        if case == "move":
+            (Path(workdir) / "report.csv").unlink()
+        if fork:
+            ids = iter(f"copy-{i}" for i in range(4))
+            studio_db.fork_chat_thread("t1", "t1-m4", "fork", 40, lambda: next(ids))
+            if case in ("orphan", "middle"):
+                studio_db.delete_chat_threads(["t1"])
+            if case == "middle":
+                assert studio_db.get_chat_thread("fork")["forkedFromThreadId"] == "t2"
+    summary = run_import(unsloth.SOURCE, home = other)
+    assert not summary.warnings and not summary.missing_documents
+    for n, data in enumerate((b"first" * 1000, b"second")):
+        tid = "t1" if moved or not n else "t2"
+        if fork:
+            tid = "fork"
+        message = studio_db.list_chat_messages(thread_id_for(unsloth.SOURCE, tid))[
+            2 + n if moved else 2
+        ]
+        saved = message["content"][0]["result"]
+        _, path = _contained_sandbox_path(saved["sessionId"], saved["files"][0]["name"])
+        assert Path(path).read_bytes() == data
+    assert {item.path.read_bytes() for item in contents._chat_files("", False)} == {
+        b"first" * 1000,
+        b"second",
+    }
+
+
+@pytest.mark.parametrize("included,linked", [(True, False), (False, False), (True, True)])
+def test_unsloth_project_downloads_only_from_the_selected_install(
+    other, monkeypatch, included, linked
+):
+    from core.inference import tools
+
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        if included:
+            m.setenv("UNSLOTH_STUDIO_PROJECTS_HOME", str(other / "Projects"))
+        project = studio_db.upsert_chat_project(
+            {"id": "p3", "name": "Plans", "createdAt": 1, "updatedAt": 1}
+        )
+        studio_db.update_chat_thread("t1", {"projectId": "p3"})
+        session = tools.project_session_id("p3")
+        folder = Path(tools.managed_workdir(session))
+        assert folder == Path(project["sandboxPath"])
+        (folder / "plan.csv").write_bytes(b"one")
+        chosen = other.parent / "chosen"
+        chosen.mkdir()
+        (chosen / "plan.csv").write_bytes(b"two")
+        stat = chosen.stat()
+        current = studio_db.set_chat_project_working_folder(
+            "p3", str(chosen), (stat.st_dev, stat.st_ino)
+        )
+        result = {
+            "sessionId": session,
+            "folder": current["folder"] if linked else 0,
+            "files": [{"name": "plan.csv"}],
+        }
+        call = {"type": "tool-call", "toolCallId": "a", "toolName": "python", "result": result}
+        _add_source_reply(other, monkeypatch, "t1-m2", [call])
+    summary = run_import(unsloth.SOURCE, home = other)
+    assert summary.missing_documents == ([] if included and not linked else ["plan.csv"])
+    tid = _thread(unsloth.SOURCE, "t1")["id"]
+    saved = studio_db.list_chat_messages(tid)[-1]["content"][0]["result"]
+    assert "folder" not in saved
+    if linked:
+        assert "sessionId" not in saved
+        assert not list(Path(tools.managed_workdir(tid)).rglob("plan.csv"))
+        return
+    assert studio_db.split_import_session(saved["sessionId"])[0] == tid
+    local = Path(tools.reply_workdir(saved["sessionId"])) / "plan.csv"
+    if included and not linked:
+        assert local.read_bytes() == b"one"
+        ids = iter(["local-1", "local-2", "local-3"])
+        studio_db.fork_chat_thread(
+            tid, studio_db.list_chat_messages(tid)[-1]["id"], "copy", 50, lambda: next(ids)
+        )
+        studio_db.delete_chat_threads([tid])
+        assert studio_db.sandbox_is_referenced_elsewhere(tid)
+    else:
+        assert not local.exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"value": "Fact"}, {"value": "", "updated_at": 1}, {"value": "x" * 17000, "updated_at": 1}],
+)
+def test_unsloth_skips_invalid_project_memory_atomically(other, bad):
+    from core import chat_memory
+
+    facts = {"valid": {"value": "OK", "updated_at": 1}, "bad": bad}
+    with sqlite3.connect(other / "studio.db") as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS learned_memory(scope, project_id, revision, entries)"
+        )
+        conn.execute(
+            "INSERT INTO learned_memory VALUES ('project:p1', 'p1', 1, ?)", (json.dumps(facts),)
+        )
+    result = run_import(unsloth.SOURCE, home = other)
+    assert result.warnings and result.new_chats == 2
+    assert not chat_memory.read(_thread(unsloth.SOURCE, "t1")["projectId"])["entries"]
+
+
+def test_unsloth_leaves_a_deleted_empty_project_deleted(other, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        for project in ("p2", "p3"):
+            studio_db.upsert_chat_project(
+                {"id": project, "name": project, "instructions": "", "createdAt": 1, "updatedAt": 1}
+            )
+    run_import(unsloth.SOURCE, home = other)
+    deleted, kept = (project_id_for(unsloth.SOURCE, p) for p in ("p2", "p3"))
+    studio_db.delete_chat_project(deleted)
+    for automatic in (False, True):
+        run_import(
+            unsloth.SOURCE, home = other, lift_tombstones = not automatic, skip_unchanged = automatic
+        )
+        assert studio_db.get_chat_project(deleted) is None
+        assert studio_db.get_chat_project(kept)
+
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        studio_db.upsert_chat_thread(
+            {"id": "new", "projectId": "p2", "title": "First", "modelType": "base", "createdAt": 1}
+        )
+        studio_db.sync_chat_messages("new", [_msg("new", 1, None, "user", _text("hello"))])
+    run_import(unsloth.SOURCE, home = other, lift_tombstones = False)
+    assert studio_db.get_chat_project(deleted) is None
+    assert not _thread(unsloth.SOURCE, "new")
+
+    for thread in studio_db.list_chat_threads():
+        studio_db.delete_chat_threads([thread["id"]])
+    run_import(unsloth.SOURCE, home = other, lift_tombstones = False)
+    assert studio_db.get_chat_project(deleted) is None
+    run_import(unsloth.SOURCE, home = other)
+    assert studio_db.get_chat_project(deleted)
+
+
+def test_unsloth_keeps_syncing_a_chat_moved_out_of_a_deleted_project(other, monkeypatch):
+    run_import(unsloth.SOURCE, home = other)
+    chat = _thread(unsloth.SOURCE, "t1")
+    studio_db.update_chat_thread(chat["id"], {"projectId": None})
+    studio_db.delete_chat_project(chat["projectId"])
+    _add_source_reply(other, monkeypatch, "t1-m2", _text("new reply"))
+    run_import(unsloth.SOURCE, home = other, lift_tombstones = False, skip_unchanged = True)
+    assert studio_db.list_chat_messages(chat["id"])[-1]["content"] == _text("new reply")
+    assert not studio_db.get_chat_project(chat["projectId"])
+
+
+def test_unsloth_leaves_a_deleted_project_deleted_after_its_source_loses_its_chats(
+    other, monkeypatch
+):
+    run_import(unsloth.SOURCE, home = other)
+    project = _thread(unsloth.SOURCE, "t1")["projectId"]
+    studio_db.delete_chat_project(project)
+    with sqlite3.connect(other / "studio.db") as conn:
+        conn.execute("DELETE FROM chat_threads WHERE id = 't1'")
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_STUDIO_HOME", str(other))
+        studio_db.upsert_chat_project({"id": "p2", "name": "New", "createdAt": 1, "updatedAt": 1})
+    run_import(unsloth.SOURCE, home = other)
+    assert studio_db.get_chat_project(project_id_for(unsloth.SOURCE, "p2"))
+    assert studio_db.get_chat_project(project) is None
