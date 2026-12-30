@@ -1,0 +1,20 @@
+name: Agent page
+on: push
+env: { SHA: 495d036aed58f049018740618d28c372c2f7b1d6 }
+jobs:
+  page:
+    name: page ${{ matrix.arm }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy: { fail-fast: false, matrix: { arm: [main, head] } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "24" }
+      - run: |
+          git init -q src; cd src; git remote add origin https://github.com/unslothai/unsloth; git fetch -q --depth 1 origin $SHA; git checkout -q FETCH_HEAD; [ "${{ matrix.arm }}" = head ] && zcat ../pr.patch.gz | git apply --whitespace=nowarn
+          cd studio/frontend; npm ci --no-audit --no-fund > /dev/null; npm run typecheck 2>&1 | tail -8; npm run build 2>&1 | tail -2; ls; cat package.json | grep '"test'
+          mkdir -p ../../../logs; node --test --experimental-strip-types tests/*.test.ts tests/**/*.test.ts > ../../../logs/page.txt 2>&1 || true; grep -E '^. (tests|pass|fail) ' ../../../logs/page.txt; grep -E '^✖' ../../../logs/page.txt | sort -u | head -60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "page-${{ matrix.arm }}", path: logs }
