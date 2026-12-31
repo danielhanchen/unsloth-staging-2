@@ -1,0 +1,44 @@
+name: b
+on:
+  push:
+    branches: [ws49-mall]
+permissions:
+  contents: read
+concurrency: {group: ws49-mall, cancel-in-progress: true}
+env: {CARGO_TERM_PROGRESS_WHEN: never, CARGO_INCREMENTAL: "0"}
+defaults:
+  run: {shell: bash}
+jobs:
+  test:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, macos-15, windows-latest], side: [new]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          set +e; cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.txt" | grep -E 'FAILED|failed|panicked|test result|^error' | tail -80
+          grep -q 'test result' "$RUNNER_TEMP/test.txt"
+        working-directory: b/${{ matrix.side }}/mimir
+      - if: matrix.os == 'ubuntu-22.04' && matrix.side == 'new'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::doc_markdown && cargo fmt --all --check
+        working-directory: b/new/mimir
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "test-${{ matrix.os }}-${{ matrix.side }}", path: "${{ runner.temp }}/test.txt", retention-days: 3}
+  build:
+    strategy: {matrix: {side: [new]}}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          pip install -q ziglang cargo-zigbuild
+          mkdir -p ~/zb; printf '#!/bin/sh\nexec %s -m ziglang "$@"\n' "$(which python3)" > ~/zb/zig; chmod +x ~/zb/zig; export PATH=~/zb:$PATH
+          rustup target add x86_64-unknown-linux-gnu
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.31 -p mimir-cli --bin mimir
+          cp target/x86_64-unknown-linux-gnu/release/mimir "$RUNNER_TEMP/mimir_${{ matrix.side }}"; "$RUNNER_TEMP/mimir_${{ matrix.side }}" --version
+        working-directory: b/${{ matrix.side }}/mimir
+      - uses: actions/upload-artifact@v4
+        with: {name: "bin-${{ matrix.side }}", path: "${{ runner.temp }}/mimir_${{ matrix.side }}", retention-days: 7}
