@@ -172,7 +172,7 @@ import { LoadedModelDetails } from "./loaded-model-details";
 import { JoinBeforeMenuItem } from "./join-clips-menu-item";
 import { useConnectedVideoModels } from "./use-connected-video-models";
 import { CloudVideoPicker, ConnectedVideoChips, ConnectedVideoFields, VideoRunOn, askForCloudVideo } from "./video-run-on";
-import { type MoreClip, clipUnknown, runSeeds, watchForLoss } from "./more-clips";
+import { type MoreClip, clipUnknown, isNewerClip, runSeeds, watchForLoss } from "./more-clips";
 import { useMoreClips } from "./use-more-clips";
 import { useSetAside } from "./use-set-aside";
 import { galleryVideoFrame } from "./video-frame-api";
@@ -412,6 +412,7 @@ import {
 } from "@/lib/native-files";
 import { createMediaLoadToast } from "@/lib/media-load-toast";
 import { type RunProgress, createRunProgress, useRunProgress } from "@/lib/run-progress";
+import { remainingSeed } from "@/lib/remaining-seed";
 import { showSlowerNotice } from "@/lib/slower-notice-toast";
 import { toast } from "@/lib/toast";
 import { ejectWithToast } from "@/lib/media-eject";
@@ -2382,7 +2383,7 @@ function VideoGenerator({
   const loadSavedSeed = useCallback(async () => {
     try {
       const { videos } = await getVideoGallery(0, 20);
-      const newest = videos.reduce<GalleryVideo | null>((a, b) => (a && a.created_at >= b.created_at ? a : b), null);
+      const newest = videos.reduce<GalleryVideo | null>((a, b) => (isNewerClip(b, a) ? b : a), null);
       setSavedSeed(typeof newest?.seed === "number" ? newest.seed : null);
     } catch {
     }
@@ -2805,8 +2806,13 @@ function VideoGenerator({
     }
   }, []);
 
+  // After a pause of the tab the clips report in any order.
+  const newestClip = useRef<GalleryVideo | null>(null);
   const showNewClip = useCallback((clip: GalleryVideo) => {
-    if (typeof clip.seed === "number") setSessionSeed(clip.seed);
+    if (typeof clip.seed === "number" && isNewerClip(clip, newestClip.current)) {
+      newestClip.current = clip;
+      setSessionSeed(clip.seed);
+    }
     notifyGalleryChanged("videos");
   }, []);
   const { clips: moreClips, add: addMoreClip, keepLate: keepLateClip, takeNext: takeNextClip, cancel: cancelMoreClip, cancelAll: cancelAllMoreClips, tryAgain: tryClipAgain } = useMoreClips({
@@ -4483,7 +4489,10 @@ function VideoGenerator({
     if (!adding) runsStopped.current = false;
     const showRefusal = (err: unknown, taken = 0) => {
       const rest = partlyTaken(runs, taken);
-      if (rest) setRuns(runs - taken);
+      if (rest) {
+        setRuns(runs - taken);
+        if (!hosted || hosted.supports_seed) setSeed((now) => remainingSeed(now, seed, seeds[taken]));
+      }
       if (isUnanswered(err)) {
         toast.error("Studio did not answer, so this clip may or may not have started", {
           description: [
