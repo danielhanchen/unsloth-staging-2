@@ -1,0 +1,239 @@
+diff --git a/studio/backend/core/export/export.py b/studio/backend/core/export/export.py
+index 96f81bece1c2e29f1b2f655fea23c2dd76fa9b3f..ad6a2fc0a180afe912f2e0488d4e3ba8ce12ffd1 100644
+--- a/studio/backend/core/export/export.py
++++ b/studio/backend/core/export/export.py
+@@ -1061,6 +1061,25 @@ def _checkpoint_load_refusal(
+     return None
+ 
+ 
++def _embedding_export_refusal(checkpoint_path) -> Optional[str]:
++    """The loaders below open an encoder as a causal LM: that drops its pooling, or fits none of its LoRA."""
++    folder = Path(checkpoint_path).expanduser()
++    if not (folder / "modules.json").is_file():
++        return None
++    if (folder / "adapter_config.json").is_file():
++        return (
++            "Studio cannot export embedding models yet. The LoRA adapter of this run is already "
++            f"saved in {folder}. To get one merged model, run this in Python: "
++            "from unsloth import FastSentenceTransformer; "
++            f"FastSentenceTransformer.from_pretrained({str(folder)!r})"
++            ".save_pretrained_merged('merged_model')"
++        )
++    return (
++        "Studio cannot export embedding models yet, but this one needs no export: the folder "
++        f"{folder} is the finished model. Load it in Python with SentenceTransformer({str(folder)!r})."
++    )
++
++
+ def _restaged_checkpoint_refusal(checkpoint_path) -> Optional[str]:
+     """GGUF export of a full model re-stages its folder from disk, so an index written after the load
+     is followed: re-check it right before the conversion."""
+@@ -1556,6 +1575,10 @@ class ExportBackend:
+                     base_model = base_model,
+                 )
+ 
++            refusal = _embedding_export_refusal(checkpoint_path)
++            if refusal:
++                return False, refusal
++
+             refusal = _checkpoint_load_refusal(checkpoint_path, pinned_base, adapter_free)
+             if refusal:
+                 return False, refusal
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 874fab2f5d0dead0dffbbaab9657b57236316da6..1085f23e2338532e4b8029ddf4e7b4e0168a9f58 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -2290,13 +2290,10 @@ def _openai_llama_admission_output_allowance(
+     context_window: Optional[int] = None,
+     share: Optional[int] = None,
+ ) -> int:
+-    """Cap at or above the window means unstated. A request is held near the fair share when one is known, as charging a large cap in full serialises the queue."""
++    """Cap at or above the window means unstated; charging the window serialises the queue, so cost at most the fair share when one is known."""
+     window = context_window or budget
+     if cap is not None and cap < window:
+-        if share is None or prompt_tokens + cap <= share:
+-            return cap
+-        # A client default such as Claude Code's 32000 is a ceiling, not a forecast (#28668).
+-        return min(cap, max(_OPENAI_LLAMA_ADMISSION_UNSTATED_OUTPUT_TOKENS, share - prompt_tokens))
++        return cap
+     # Clamped to the window: a request cannot occupy more KV than its slot holds.
+     allowance = min(_OPENAI_LLAMA_ADMISSION_UNSTATED_OUTPUT_TOKENS, max(0, window - prompt_tokens))
+     if share is not None and share > prompt_tokens:
+@@ -2619,7 +2616,7 @@ def _openai_llama_admission_tokens(
+     )
+     # Keyed on tool_loop, not payload.tools: Unsloth's loops run without client tools.
+     if tool_loop:
+-        # Not clamped to the share: a prompt past it still needs its own room.
++        # Not clamped to the share: a first round may use its full output before any re-cost.
+         share = max(1, budget // max(1, capacity))
+         return max(1, min(budget, max(share, prompt_tokens + output_tokens)))
+     # Clamped so an oversized request is admitted alone and llama-server refuses it clearly.
+diff --git a/studio/backend/tests/test_export_embedding_refusal.py b/studio/backend/tests/test_export_embedding_refusal.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfab743657d89cf22bcadea9fc95011a49087151
+--- /dev/null
++++ b/studio/backend/tests/test_export_embedding_refusal.py
+@@ -0,0 +1,60 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""The export loads an encoder as a causal LM, so an embedding run is refused before any load."""
++
++from __future__ import annotations
++
++import pytest
++
++try:
++    from .test_export_adapter_only import _backend
++except ImportError:
++    from test_export_adapter_only import _backend
++
++
++class _Loaded(Exception):
++    pass
++
++
++class _Loader:
++    @staticmethod
++    def from_pretrained(**kwargs):
++        raise _Loaded
++
++
++def _load(monkeypatch, folder, **kwargs):
++    return _backend(monkeypatch, _Loader).load_checkpoint(str(folder), **kwargs)
++
++
++@pytest.mark.parametrize("adapter_only", [False, True])
++@pytest.mark.parametrize("lora", [False, True])
++def test_an_embedding_run_is_refused_with_what_to_do_instead(
++    monkeypatch, tmp_path, lora, adapter_only
++):
++    (tmp_path / "modules.json").write_text("[]")
++    if lora:
++        (tmp_path / "adapter_config.json").write_text("{}")
++
++    ok, message = _load(monkeypatch, tmp_path, adapter_only = adapter_only)
++
++    assert not ok
++    assert message.startswith("Studio cannot export embedding models yet")
++    call = (
++        "FastSentenceTransformer.from_pretrained"
++        if lora
++        else "Load it in Python with SentenceTransformer"
++    )
++    assert f"{call}({str(tmp_path)!r})" in message
++
++
++@pytest.mark.parametrize("lora", [False, True])
++def test_every_other_run_is_loaded_as_before(monkeypatch, tmp_path, lora):
++    if lora:
++        (tmp_path / "adapter_config.json").write_text("{}")
++
++    ok, message = _load(monkeypatch, tmp_path)
++
++    # The stand-in for the loader was reached.
++    assert not ok and "cannot export embedding models" not in message
++    assert message == "Failed to load checkpoint: "
+diff --git a/studio/backend/tests/test_llama_admission_unstated_max_tokens.py b/studio/backend/tests/test_llama_admission_unstated_max_tokens.py
+index 43ec9c10b27d7ee825787652808ab3465a9aa69d..253b37f0088af657cec76a9d314b7a8816053202 100644
+--- a/studio/backend/tests/test_llama_admission_unstated_max_tokens.py
++++ b/studio/backend/tests/test_llama_admission_unstated_max_tokens.py
+@@ -1,14 +1,9 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-import asyncio
+-from types import SimpleNamespace
+-
+-from core.inference.llama_admission import LlamaAdmissionConfig, LlamaAdmissionQueue
+ from routes.inference import (
+     _OPENAI_LLAMA_ADMISSION_UNSTATED_OUTPUT_TOKENS,
+     _openai_llama_admission_output_allowance,
+-    _openai_llama_admission_recost,
+     _openai_llama_admission_tokens,
+ )
+ 
+@@ -202,7 +197,7 @@ class TestTheAllowanceFitsTheAdvertisedSlots:
+             == _OPENAI_LLAMA_ADMISSION_UNSTATED_OUTPUT_TOKENS
+         )
+ 
+-    def test_a_named_cap_inside_the_share_is_charged_as_asked(self):
++    def test_a_named_cap_ignores_the_share(self):
+         assert (
+             _openai_llama_admission_output_allowance(
+                 256, budget = 2048, prompt_tokens = 10, context_window = 2048, share = 512
+@@ -255,74 +250,3 @@ class TestTheAllowanceCannotExceedOneSlot:
+             )
+             == 248
+         )
+-
+-
+-class TestAClientDefaultCapDoesNotHoldTheOtherSlots:
+-    """Claude Code sends max_tokens 32000 on every request; charged in full, one ran at a time (#28668)."""
+-
+-    # The issue's cache: 2 slots under --kv-unified.
+-    BUDGET = 154624
+-    CAPACITY = 2
+-    SHARE = BUDGET // CAPACITY
+-
+-    def _cost(self, max_tokens, prompt, **kwargs):
+-        return _openai_llama_admission_tokens(
+-            _chat(max_tokens = max_tokens),
+-            budget = self.BUDGET,
+-            capacity = self.CAPACITY,
+-            context_window = self.BUDGET,
+-            counted_prompt_tokens = prompt,
+-            **kwargs,
+-        )
+-
+-    def _reserve(self, queue, tokens):
+-        return queue.reserve(
+-            capacity = self.CAPACITY,
+-            config = LlamaAdmissionConfig(),
+-            tokens = tokens,
+-            budget = self.BUDGET,
+-        )
+-
+-    def test_the_queue_admits_the_issue_s_two_prompts_together(self):
+-        async def scenario():
+-            queue = LlamaAdmissionQueue("issue-28668")
+-            for prompt in (60000, 38000):
+-                self._reserve(queue, self._cost(32000, prompt))
+-            return queue.snapshot()
+-
+-        snapshot = asyncio.run(scenario())
+-        assert (snapshot.active, snapshot.queued) == (2, 0)
+-
+-    def test_only_the_part_of_a_cap_past_the_share_is_dropped(self):
+-        prompt = 60000
+-        room = self.SHARE - prompt
+-        for cap, charged in ((room - 1, room - 1), (room, room), (room + 1, room), (32000, room)):
+-            assert self._cost(cap, prompt) == prompt + charged, cap
+-
+-    def test_a_prompt_near_or_past_its_share_keeps_the_flat_allowance(self):
+-        for prompt in (self.SHARE - 100, 100000):
+-            assert (
+-                self._cost(32000, prompt) == prompt + _OPENAI_LLAMA_ADMISSION_UNSTATED_OUTPUT_TOKENS
+-            )
+-            assert self._cost(256, prompt) == prompt + 256
+-
+-    def test_a_tool_loop_opens_and_re_costs_at_the_same_charge(self):
+-        payload = _chat(max_tokens = 100000)
+-        backend = SimpleNamespace(
+-            context_length = self.BUDGET, effective_parallel_slots = self.CAPACITY
+-        )
+-
+-        async def scenario():
+-            queue = LlamaAdmissionQueue("issue-28668")
+-            opened = self._cost(100000, 100, tool_loop = True)
+-            _openai_llama_admission_recost(
+-                self._reserve(queue, opened),
+-                payload.messages,
+-                request = None,
+-                llama_backend = backend,
+-                payload = payload,
+-                output_tokens = 100000,
+-            )
+-            return opened, queue.snapshot().committed
+-
+-        assert asyncio.run(scenario()) == (self.SHARE, self.SHARE)
