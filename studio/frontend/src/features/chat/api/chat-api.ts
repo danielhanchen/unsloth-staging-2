@@ -799,6 +799,7 @@ export interface CachedGgufRepo {
    *  transport is per quant, so the repo cannot answer for all of them. */
   partial_resumable?: boolean;
   capabilities?: CachedRepoCapabilities | null;
+  format_variant?: string | null;
 }
 
 export interface CachedRepoCapabilities {
@@ -945,6 +946,7 @@ export interface CachedModelRepo {
   size_bytes: number;
   total_size_bytes?: number | null;
   model_format?: string | null;
+  format_variant?: string | null;
   opaque?: boolean;
   last_modified?: number;
   task?: string | null;
