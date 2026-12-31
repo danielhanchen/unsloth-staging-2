@@ -405,7 +405,7 @@ async fn one_call_repeated_without_end_is_named_once_and_then_ends_the_run() {
     let limit = crate::runner::stop::SAME_CALL_LIMIT;
     let answered = || reply(vec![answer("Nothing was found.")], StopReason::EndTurn);
     let told = |request: &CompletionRequest| {
-        crate::runner::retained_context::text(request).contains("calling it again returns it again")
+        crate::runner::retained_context::text(request).contains("calling them again returns them again")
     };
     let last = |request: &CompletionRequest| {
         request.options.tool_choice == mimir_provider::ToolChoice::None

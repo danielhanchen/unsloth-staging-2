@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:state@3.0.0;
+
+/// Private transactional state isolated by durable plugin identity and explicit scope.
+interface plugin-state {
+    enum state-scope {
+        /// Survives plugin revision, disappears when the owning session or process runtime closes.
+        memory,
+        trusted-project,
+        global,
+    }
+    record entry {
+        key: list<u8>,
+        revision: u64,
+        value: list<u8>,
+    }
+    record revision-conflict {
+        operation: u32,
+        current: option<u64>,
+    }
+    variant state-error {
+        invalid-key,
+        revision-conflict(revision-conflict),
+        unavailable(string),
+    }
+    record put-mutation {
+        key: list<u8>,
+        expected-revision: option<u64>,
+        value: list<u8>,
+    }
+    record delete-mutation {
+        key: list<u8>,
+        expected-revision: u64,
+    }
+    variant mutation {
+        put(put-mutation),
+        delete(delete-mutation),
+    }
+    variant mutation-result {
+        put(u64),
+        deleted,
+    }
+    /// A consistent snapshot taken when `scan` starts; later writes are not visible.
+    resource cursor {
+        /// Empty once the scan is exhausted.
+        next: func(limit: u32) -> list<entry>;
+    }
+    get: func(scope: state-scope, key: list<u8>) -> result<option<entry>, state-error>;
+    put: func(scope: state-scope, key: list<u8>, expected-revision: option<u64>, value: list<u8>) -> result<u64, state-error>;
+    delete: func(scope: state-scope, key: list<u8>, expected-revision: u64) -> result<_, state-error>;
+    batch: func(scope: state-scope, mutations: list<mutation>) -> result<list<mutation-result>, state-error>;
+    scan: func(scope: state-scope, prefix: list<u8>) -> result<cursor, state-error>;
+}
