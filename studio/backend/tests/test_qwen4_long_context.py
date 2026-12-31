@@ -348,7 +348,11 @@ Q4 = "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 FIXED = b"LLAMA_KV_LEND\0%s: KV lend: a MoE cache of %.2f MiB leaves only\0"
 
 
-def test_iq3_keeps_its_expert_cache_while_the_kv_cache_grows(tmp_path):
+@pytest.mark.parametrize("system", ["linux", "win32"])
+def test_iq3_keeps_its_expert_cache_while_the_kv_cache_grows(tmp_path, monkeypatch, system):
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.delenv("UNSLOTH_QWEN4_LONG_CONTEXT_Q8", raising = False)
+
     def keep(
         ctx = 131072,
         spec = MTP,
@@ -362,19 +366,24 @@ def test_iq3_keeps_its_expert_cache_while_the_kv_cache_grows(tmp_path):
         cmd = _cmd(ctx, *spec, *more, "-m", f"/m/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
         return lc._qwen4_keep_env(cmd, env, tmp_path)
 
-    assert keep() == {
+    kept = {
         "LLAMA_SHARE_COMPUTE_BUFFERS": "0",
         "LLAMA_KV_LEND_KEEP": "2",
         "LLAMA_KV_LEND_SHRINK": "1",
         "LLAMA_KV_LEND_SHRINK_FIRST": "1",
         "LLAMA_KV_LEND_STEP": "8192",
     }
+    assert keep() == kept
     assert not keep(body = b"MoE cache kept (LLAMA_KV_LEND_KEEP)")
     assert not keep(quant = "UD-Q4_K_XL") and not keep(ctx = 98304) and not keep(body = b"")
     assert not keep(spec = ("--spec-type", "none")) and not keep(more = ("--ubatch-size", "1024"))
-    assert not keep(more = ("--ubatch-size", "1536", "--cache-type-k", "q8_0"))
     assert not keep(env = {"LLAMA_KV_LEND_KEEP": "0"})
     assert not keep(env = {"LLAMA_KV_LEND_STEP": "4096"})
+    # Windows also keeps it with a chosen q8_0 cache (#28448).
+    q8 = ("--ubatch-size", "1536", "--cache-type-k", "q8_0")
+    assert keep(more = q8) == (kept if system == "win32" else {})
+    monkeypatch.setenv("UNSLOTH_QWEN4_LONG_CONTEXT_Q8", "0")
+    assert keep(more = q8) == {}
 
 
 def test_q4_leaves_room_beside_its_prompt_groups(tmp_path, monkeypatch):
@@ -700,7 +709,9 @@ def test_a_32gb_windows_pc_gets_the_prompt_switches_without_the_longer_context(t
         argv, was = on[cell][2], off[cell][2]
         new = dict(on[cell][0]["env_added"].items() - off[cell][0]["env_added"].items())
         if cell not in (iq3 + "w50", iq3 + "own", iq3 + "own_batch"):
-            assert (argv, new) == (was, {}), cell
+            # One chat at micro-batch 1536, no drafter: the file stays mapped, only the prompt switches come (#28895).
+            mapped = {"LLAMA_MOE_PROMPT_CHAIN": "1", "LLAMA_MOE_PROMPT_CHAIN_MAPPED": "1"}
+            assert (argv, new) == (was, mapped if cell in (q4 + "own", q4 + "target") else {}), cell
             if cell == iq3 + "saved_batch":
                 assert _flag(argv, "--ubatch-size") == "1536", cell
             continue
