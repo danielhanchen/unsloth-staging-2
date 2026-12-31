@@ -67,6 +67,8 @@ export interface DiffusionStatus {
   cpu_offload: boolean;
   // Engaged runtime build, not the request; null = GGUF ran as-is.
   transformer_quant?: string | null;
+  transformer_stored_precision?: string | null;
+  text_encoder_stored_precision?: string | null;
   transformer_quant_backend?: string | null;
   transformer_quant_backend_reason?: string | null;
   text_encoder_quant?: string | null;
@@ -145,6 +147,7 @@ export interface DiffusionConditioning {
   unified_edit: boolean;
   multi_image_edit?: boolean;
   localized_edit_modes: LocalizedEditMode[];
+  restores_unchanged_areas?: boolean;
   notes?: string[];
 }
 
@@ -241,6 +244,7 @@ export interface DiffusionGenerateRequest {
   prompt: string;
   saved_prompt?: string;
   source_image?: string;
+  init_has_marks?: boolean;
   temporary_chat?: string;
   unfinished?: string;
   live_preview?: boolean;
