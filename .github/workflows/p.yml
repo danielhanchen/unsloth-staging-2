@@ -1,6 +1,6 @@
 name: Agent page
 on: push
-env: { SHA: 52ead974e2a3774a92819f6a0b55937b1c1160ac }
+env: { SHA: e51843284e89b20cbd0415dc3c2e7f7aac38ad7c }
 jobs:
   page:
     name: page ${{ matrix.arm }}
