@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+# Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+[workspace]
+resolver = "2"
+default-members = [
+    "crates/mimir-types",
+    "crates/mimir-provider",
+    "crates/mimir-tools",
+    "crates/mimir-agent",
+    "crates/mimir-memory",
+    "crates/mimir-hooks",
+    "crates/mimir-runtime",
+    "crates/mimir-plugin",
+    "crates/mimir-plugin-sdk",
+    "crates/mimir-cli",
+]
+members = [
+    "crates/mimir-types",
+    "crates/mimir-provider",
+    "crates/mimir-tools",
+    "crates/mimir-agent",
+    "crates/mimir-memory",
+    "crates/mimir-hooks",
+    "crates/mimir-runtime",
+    "crates/mimir-plugin",
+    "crates/mimir-plugin-sdk",
+    "crates/mimir-cli",
+    "crates/mimir-test-support",
+    "crates/mimir-plugin/testdata/agent-interceptor-guest",
+    "crates/mimir-plugin/testdata/agent-runtime-guest",
+    "crates/mimir-plugin/testdata/bus-consumer-guest",
+    "crates/mimir-plugin/testdata/bus-provider-guest",
+    "crates/mimir-plugin/testdata/composer-guest",
+    "crates/mimir-plugin/testdata/hello-tool-guest",
+    "crates/mimir-plugin/testdata/host-system-process-guest",
+    "crates/mimir-plugin/testdata/human-command-guest",
+    "crates/mimir-plugin/testdata/issue-31-policy",
+    "crates/mimir-plugin/testdata/issue-31-workflow",
+    "crates/mimir-plugin/testdata/mcp-runtime-guest",
+    "crates/mimir-plugin/testdata/model-runtime-guest",
+    "crates/mimir-plugin/testdata/prompt-context-guest",
+    "crates/mimir-plugin/testdata/provider-contribution-guest",
+    "crates/mimir-plugin/testdata/sdk-lifecycle-guest",
+    "crates/mimir-plugin/testdata/session-control-guest",
+    "crates/mimir-plugin/testdata/session-mcp-guest",
+    "crates/mimir-plugin/testdata/session-observer-guest",
+    "crates/mimir-plugin/testdata/shell-launch-guest",
+    "crates/mimir-plugin/testdata/tool-catalog-guest",
+    "crates/mimir-plugin/testdata/tui-input-guest",
+]
+
+[workspace.package]
+version = "0.2.55"
+edition = "2024"
+authors = ["Wasim Said"]
+license = "AGPL-3.0-only"
+description = "Mimir-owned Rust runtime crates for coding-agent sessions"
+keywords = ["ai", "agent", "coding", "llm", "tools"]
+categories = ["development-tools", "command-line-utilities"]
+
+[workspace.dependencies]
+
+tokio = { version = "1.52", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+sse-stream = "0.2.5"
+async-trait = "0.1"
+
+reqwest = { version = "0.13", features = ["json", "query", "stream", "rustls"], default-features = false }
+
+tokio-tungstenite = { version = "0.28", features = ["connect", "rustls-tls-webpki-roots"], default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+
+semver = "1"
+toml = "0.8"
+schemars = "1.2"
+
+jsonschema = { version = "0.52.1", default-features = false }
+
+rand = "0.9"
+
+anyhow = "1"
+thiserror = "2"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std"] }
+
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+gif = "0.14"
+
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+zstd = "0.13"
+ignore = "0.4.23"
+globset = "0.4"
+notify = "8"
+tempfile = "3"
+dirs = "6"
+which = "8"
+parking_lot = "0.12"
+dashmap = "6"
+crossbeam-channel = "0.5.15"
+base64 = "0.22"
+sha2 = "0.11"
+
+wasmtime = { version = "49.0.0", default-features = false, features = ["anyhow", "cache", "component-model", "component-model-async", "cranelift", "parallel-compilation", "runtime", "std"] }
+wasmtime-wasi = { version = "49.0.0", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "49.0.0", default-features = false, features = ["default-send-request", "p2", "p3"] }
+wat = "1"
+
+fs2 = "0.4"
+
+cap-std = "4"
+cap-fs-ext = "4"
+
+urlencoding = "2.1"
+url = "2"
+shlex = "1.3.0"
+nucleo = { git = "https://github.com/helix-editor/nucleo.git", rev = "4253de9faabb4e5c6d81d946a5e35a90f87347ee" }
+
+similar = "3"
+
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+
+htmd = "0.5"
+
+nix = { version = "0.31", features = ["process", "signal"] }
+
+
+mimir-runtime = { path = "crates/mimir-runtime", version = "0.2.8" }
+mimir-plugin = { path = "crates/mimir-plugin", version = "0.2.8" }
+mimir-types = { path = "crates/mimir-types", version = "0.2.8" }
+mimir-provider = { path = "crates/mimir-provider", version = "0.2.8" }
+mimir-tools = { path = "crates/mimir-tools", version = "0.2.8" }
+mimir-agent = { path = "crates/mimir-agent", version = "0.2.8" }
+mimir-memory = { path = "crates/mimir-memory", version = "0.2.8" }
+mimir-hooks = { path = "crates/mimir-hooks", version = "0.2.8" }
+mimir-test-support = { path = "crates/mimir-test-support" }
+
+# Cold plugin installs run this compiler in the CLI, the SDK checks and Studio.
+# Keep the host debuggable and build one copy of the compiler for all three.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+debug-assertions = false
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "z"
+[profile.guest]
+# Wasm test guests (`cargo guests`): keep function names for readable traps.
+inherits = "release"
+strip = "debuginfo"
+lto = false
+
+[profile.performance]
+inherits = "release"
+opt-level = 3
