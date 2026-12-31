@@ -1,0 +1,37 @@
+name: Release smoke new parts
+'on':
+  push:
+    branches:
+    - release-smoke-prt-1230202758
+permissions:
+  contents: read
+jobs:
+  prt-mac:
+    name: prt-mac
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ''
+      PYTHONUTF8: '1'
+      UNSLOTH_SKIP_AUTOSTART: '1'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - shell: bash
+      run: 'python -m http.server 18978 --bind 127.0.0.1 --directory wheels > http.log 2>&1 &
+
+        sleep 2; set +e; set -o pipefail; R=$RUNNER_TEMP; export UNSLOTH_HOME=$R/ul; curl -fsSL -o new.sh https://raw.githubusercontent.com/unslothai/unsloth/9c933fc782bafe2627972c1e3c5c5b85d248944f/install.sh; UV_FIND_LINKS=http://127.0.0.1:18978/ UNSLOTH_NO_TORCH=1 sh new.sh > inst.log 2>&1 < /dev/null; echo "INSTALL $?"
+
+        P=$R/ul/studio/unsloth_studio/bin/python; $P -c "import importlib.metadata as m; print(''CACHE installed'', m.version(''unsloth''))"; $P -u prt.py $R/ul $R/w 2>&1 | tee api.log; a=$?; cp $R/w/*.log . ; exit $a'
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: prt-mac
+        path: '*.log
+
+          shots'
+        retention-days: 3
