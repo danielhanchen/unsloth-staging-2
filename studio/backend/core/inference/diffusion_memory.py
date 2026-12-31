@@ -2089,7 +2089,9 @@ def _cuda_memory_reading(
         # Not torch.cuda.mem_get_info: ROCm over-reports free memory on Linux and Windows.
         from utils.hardware import rocm_windows_apu_own_memory, trusted_mem_get_info
 
-        free, total = trusted_mem_get_info() if ordinal is None else trusted_mem_get_info(ordinal)
+        from .diffusion_device import planned_mem_get_info
+
+        free, total = planned_mem_get_info(trusted_mem_get_info, ordinal)
         own = rocm_windows_apu_own_memory(None if ordinal is None else f"cuda:{ordinal}")
         if own is not None:
             free, total = min(free, own[0]), own[1]
@@ -2232,7 +2234,10 @@ def credit_page_cache(
 
 def cuda_mem_get_info(device: Any = None) -> tuple[int, int]:
     import torch
-    free, total = torch.cuda.mem_get_info() if device is None else torch.cuda.mem_get_info(device)
+
+    from .diffusion_device import planned_mem_get_info
+
+    free, total = planned_mem_get_info(torch.cuda.mem_get_info, device)
     return credit_page_cache(free, total, device)
 
 
