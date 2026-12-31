@@ -1,10 +1,10 @@
 name: b
 on:
   push:
-    branches: [ws49-mall]
+    branches: [ws49-mall2]
 permissions:
   contents: read
-concurrency: {group: ws49-mall, cancel-in-progress: true}
+concurrency: {group: ws49-mall2, cancel-in-progress: true}
 env: {CARGO_TERM_PROGRESS_WHEN: never, CARGO_INCREMENTAL: "0"}
 defaults:
   run: {shell: bash}
