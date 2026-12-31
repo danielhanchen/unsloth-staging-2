@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+interface session-observation {
+    use mimir:agent/agent-types@8.0.0.{message, usage, thinking-kind, tool-outcome};
+    use mimir:presentation/types@4.0.0.{tool-presentation, tool-row-style, display-content, tool-output-profile};
+
+    record question-option {
+        label: string,
+        description: string,
+    }
+    record question {
+        id: string,
+        prompt: string,
+        allow-multiple: bool,
+        options: list<question-option>,
+    }
+    record user-request {
+        id: string,
+        questions: list<question>,
+    }
+    record user-request-ready {
+        tool-call-id: string,
+        request: user-request,
+    }
+
+    record source {
+        session-id: string,
+        run-id: string,
+        agent-id: string,
+        parent-agent-id: option<string>,
+        turn: option<u32>,
+        model-attempt: option<u32>,
+        tool-call-id: option<string>,
+    }
+
+    record indexed-value { index: u64, value: string }
+    record indexed { index: u64 }
+    record thinking-delta { index: u64, value: string, kind: thinking-kind }
+    record content-block-start {
+        index: u64,
+        block-type: string,
+        id: option<string>,
+        name: option<string>,
+        presentation: option<tool-presentation>,
+        provider-data-json: string,
+    }
+    /// `target-path` is relative to the agent's working directory; absent without a single target inside it.
+    record tool-started { name: string, id: string, invocation-id: string, input-json: string, presentation: tool-presentation, target-path: option<string> }
+    record approval-choice { label: string, description: string }
+    record approval-question { id: string, prompt: string, choices: list<approval-choice> }
+    record tool-approval { id: string, name: string, questions: list<approval-question> }
+    record tool-finished {
+        name: string,
+        id: string,
+        input-json: string,
+        output: string,
+        model-output: string,
+        outcome: tool-outcome,
+        details-json: string,
+        output-profile: tool-output-profile,
+        presentation: tool-presentation,
+        invocation-id: string,
+        display-content: list<display-content>,
+        duration-ms: u64,
+    }
+    record tool-status { id: string, is-error: bool }
+    record tool-output { tool-call-id: string, output-stream: string, bytes: list<u8> }
+    record tool-progress { id: string, text: string }
+    /// `id` is the tool call ID.
+    record tool-styled { id: string, style: tool-row-style }
+    record tool-compaction {
+        stage: string,
+        reduction-kind: string,
+        tool-call-id: option<string>,
+        tool-name: string,
+        original-bytes: u64,
+        compacted-bytes: u64,
+        strategy: string,
+        detail: string,
+        profile-kind: string,
+        artifact-path: option<string>,
+        artifact-strategy: option<string>,
+    }
+    record plan-section { title: string, body: string }
+    /// Parsed from Markdown: `#` is the name, `##` a section, `###` under Delivery a stage.
+    record plan {
+        id: string,
+        session-id: string,
+        name: string,
+        markdown: string,
+        sections: list<plan-section>,
+        stages: list<plan-section>,
+    }
+    enum mode { build, plan }
+    record mode-selected { mode: mode, previous-mode: option<mode> }
+
+    record input-accepted { text: string }
+    record turn-started { turn: u32 }
+    record prompt-token-usage {
+        used-prompt-tokens: u64,
+        confirmed-prompt-tokens: u64,
+        estimated-tail-tokens: s64,
+        provider-confirmed: bool,
+    }
+    record turn-completed { turn: u32, stop-reason: string, usage: usage }
+    record model-request-started {
+        turn: u32,
+        message-count: u64,
+        token-estimate: u64,
+        system-prompt-tokens: u64,
+        tool-definitions-tokens: u64,
+        conversation-history-tokens: u64,
+        tool-results-tokens: u64,
+        attachments-tokens: u64,
+        request-local-guidance: list<string>,
+        acceptance-pack-ids: list<string>,
+        workspace-revision: u64,
+        current-validation-count: u64,
+        stale-validation-count: u64,
+        stable-instructions-hash: string,
+        tool-schema-hash: string,
+        prompt-cache-key-hash: option<string>,
+        provider-session-id-hash: option<string>,
+    }
+    record model-response-started { turn: u32, model: string }
+    record tool-result-stats { tool-name: string, count: u64, chars: u64 }
+
+    record context-snapshot {
+        turn: u32,
+        message-count: u64,
+        used-prompt-tokens: u64,
+        confirmed-prompt-tokens: u64,
+        estimated-tail-tokens: s64,
+        provider-confirmed: bool,
+        system-prompt-tokens: u64,
+        tool-definitions-tokens: u64,
+        conversation-history-tokens: u64,
+        tool-results-tokens: u64,
+        attachments-tokens: u64,
+        context-window: u64,
+        tool-result-chars: u64,
+        tool-results-by-tool: list<tool-result-stats>,
+
+    }
+    enum execution-budget-source { interactive-unbounded, configured-root, subagent-allocation }
+    enum execution-terminal-cause { completed, user-cancelled, parent-cancelled, deadline, provider-failure, error }
+    record execution-snapshot {
+        elapsed-ms: u64,
+        remaining-ms: option<u64>,
+        hard-deadline-reached: bool,
+        model-calls: u32,
+        tool-calls: u32,
+        budget-source: execution-budget-source,
+        finalization-reserve-active: bool,
+    }
+    record execution-summary {
+        budget-source: execution-budget-source,
+        budget-limit-ms: option<u64>,
+        started-at: string,
+        deadline-at: option<string>,
+        consumed-ms: u64,
+        terminal-cause: execution-terminal-cause,
+        model-calls: u32,
+        tool-calls: u32,
+    }
+    record checkpoint {
+        trigger: string,
+        phase: string,
+        reason: option<string>,
+        duration-ms: option<u64>,
+        execution: option<execution-snapshot>,
+    }
+    record checkpoint-measurement {
+        trigger: string,
+        cause: string,
+        before-request-tokens: u64,
+        after-request-tokens: u64,
+        execution: execution-snapshot,
+    }
+    record projection-snapshot {
+        session-id: string,
+        generation: u64,
+        active-leaf: string,
+        projected-entry-count: u64,
+        model-messages: list<message>,
+        display-item-count: u64,
+        mode: option<mode>,
+        cumulative-usage: usage,
+    }
+    record context-projection {
+        projection: projection-snapshot,
+        context-window: u64,
+        prompt-usage: prompt-token-usage,
+    }
+    record token-warning { pct-used: f64, state: string }
+    record tree-navigation { outcome: string, projection: option<projection-snapshot>, editor-text: option<string>, error: option<string> }
+    record cumulative-usage { request: usage, cumulative: usage }
+    record cache-decision { decision: string }
+    record session-loaded { session-id: string, message-count: u64 }
+    record session-saved { session-id: string }
+    record status { text: string }
+    record model-attempt-reset { turn: u32 }
+    record model-retry { attempt: u32, max-attempts: u32, delay-ms: u64, retry-after-ms: option<u64>, reason: string }
+    record run-error { message: string }
+    record goal-requirement { requirement: string, evidence: string }
+    /// The checklist an independent review accepted when the goal completed.
+    record goal-completion {
+        checklist: list<goal-requirement>,
+        limitations: option<string>,
+        completed-at: string,
+    }
+    record run-complete {
+        stop-reason: string,
+        message: message,
+        usage: usage,
+        turns: u32,
+        tool-calls: list<tool-finished>,
+        execution: execution-summary,
+        goal-completion: option<goal-completion>,
+    }
+
+    variant event {
+        content-block-start(content-block-start),
+        text-delta(indexed-value),
+        thinking-delta(thinking-delta),
+        input-json-delta(indexed-value),
+        content-block-stop(indexed),
+        tool-started(tool-started),
+        user-request-ready(user-request-ready),
+        tool-approval-requested(tool-approval),
+        tool-approval-settled(string),
+        tool-finished(tool-finished),
+        tool-completion-status(tool-status),
+        tool-output-delta(tool-output),
+        tool-progress(tool-progress),
+        tool-styled(tool-styled),
+        tool-result-compacted(tool-compaction),
+        plan-proposed(plan),
+        mode-selected(mode-selected),
+
+        input-accepted(input-accepted),
+        turn-started(turn-started),
+        turn-completed(turn-completed),
+        model-request-started(model-request-started),
+        model-response-started(model-response-started),
+        context-snapshot(context-snapshot),
+        history-checkpoint(checkpoint),
+        history-checkpoint-measurement(checkpoint-measurement),
+        context-projection(context-projection),
+        token-warning(token-warning),
+        tree-navigation-finished(tree-navigation),
+        cumulative-usage(cumulative-usage),
+        cache-decision(cache-decision),
+        session-loaded(session-loaded),
+        session-saved(session-saved),
+        status(status),
+        model-attempt-reset(model-attempt-reset),
+        model-retry-scheduled(model-retry),
+        execution-started(execution-snapshot),
+        execution-finished(execution-summary),
+        run-error(run-error),
+        run-complete(run-complete),
+    }
+
+    record observation {
+        sequence: u64,
+        source: source,
+        event: event,
+    }
+
+}
+
+interface session-observer {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use session-observation.{observation};
+    observe: async func(context: borrow<call-context>, observation: observation);
+}
