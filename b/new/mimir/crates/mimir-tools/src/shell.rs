@@ -1345,7 +1345,11 @@ fn read_terminal_output(
             .iter()
             .rposition(|byte| *byte == b'\n')
             // Without a finished line, what there is: a progress bar or a row of dots is output too.
-            .or_else(|| bytes[..consumed].iter().rposition(|byte| *byte != b'\r'))
+            // The first dots of a test run are no news yet, and it may hang there.
+            .or_else(|| {
+                let last = bytes[..consumed].iter().rposition(|byte| *byte != b'\r');
+                last.filter(|index| *index >= 3)
+            })
             .map_or(0, |index| index + 1);
     }
     let consumed_bytes = &bytes[..consumed];
@@ -2184,6 +2188,7 @@ mod tests {
             ("\r 10%\r 20%", " 20%", 10),
             ("\r 10%\r 20%\r", " 20%", 10),
             ("....F..", "....F..", 7),
+            ("..F", "", 0),
             ("old\rnew\n", "new\n", 8),
             ("\r", "", 0),
             ("", "", 0),
