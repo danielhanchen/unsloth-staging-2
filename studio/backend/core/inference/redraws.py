@@ -17,8 +17,10 @@ _PROGRESS = re.compile(
     r"|[█▓▒░━╸═]"
     r"|[\|[][=#]{2,}[>=#]"
 )
-# "Epoch 3, loss 0.4" is text; "Europe,3,0.4", "Europe, 3", and "1, Europe" are cells.
-_COMMA_CELL = re.compile(r",(?!\s+[^\W\d_])|^(?:[^\w,]|[\d_])*,")
+# Comma-separated lines only redraw when every clause is a labeled metric like "Epoch 3, loss 0.4".
+_METRIC = re.compile(
+    r"(?<![^\W\d_])[^\W\d_]+(?:[\s_-]+[^\W\d_]+)?(?:\s*[=:]\s*|\s+)[-+]?(?:\d|\.\d)"
+)
 
 
 def _plain(line: str) -> str:
@@ -28,7 +30,12 @@ def _plain(line: str) -> str:
 def _has_cells(line: str) -> bool:
     if "\t" in line or ";" in line:
         return True
-    return "," in line and bool(_COMMA_CELL.search(line))
+    if "," not in line:
+        return False
+    parts = line.split(",")
+    if not _METRIC.search(parts[0]):
+        return True
+    return any(not part[:1].isspace() or not _METRIC.match(part.lstrip()) for part in parts[1:])
 
 
 def _redraws(new: str, old: str, move: str) -> bool:

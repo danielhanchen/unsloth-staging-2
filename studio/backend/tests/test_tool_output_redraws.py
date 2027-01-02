@@ -127,6 +127,8 @@ def test_nested_bars_and_lines_written_between():
         "region,day,revenue\rEurope,0,100\rEurope,1,101\rEurope,2,102\r",
         "10/100\r0.4173\n",
         "Europe, 1, 100\rEurope, 2, 101\r",
+        "region, code\rEurope, ID000\rEurope, ID001\r",
+        "region, code\rEurope, UK\rEurope, FR\r",
         "1, Europe\r2, Europe\r",
         "1, Alice, active\r2, Alice, active\r",
         "2026-01-01, Europe\r2026-01-02, Europe\r",
@@ -148,6 +150,7 @@ def test_lines_that_differ_are_all_kept(text):
         ["Training", "Training.", "Training..", "Training..."],
         ["Downloading model.gguf 3.1 MB", "Downloading model.gguf 6.2 MB"],
         ["Epoch 3, batch 1, loss 0.52", "Epoch 3, batch 2, loss 0.49"],
+        ["Epoch 3, batch 1, loss=0.52", "Epoch 3, batch 2, loss=0.49"],
     ],
 )
 def test_a_spinner_or_a_counter_without_a_bar_shows_its_last_state(states):
