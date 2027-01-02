@@ -269,6 +269,17 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
         or [place for place in column if place[1].startswith("##") and tells(place[1])]
         for column in _best(hidden, 0, request)
     ]
+
+    def head(column: list[tuple], place: tuple, ids: set[str]) -> tuple:
+        # A def stands for the lines in it that name it too, such as its error message.
+        for other in sorted(column):
+            if other[0] >= place[0]:
+                break
+            if place[0] < _under(hidden, other[0], other[0] + len(other[2]), chars):
+                if ids <= held(other[2]):
+                    return other
+        return place
+
     item_named = [new & names if has_named else set() for _, names in _items(request, terms_of)]
     most = []
     for column, wanted in zip(columns, item_named):
@@ -280,12 +291,12 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
             for place in column:
                 ids = wanted.intersection(_NAMED.findall(place[2]))
                 if ids - seen_ids:
-                    best.append(place)
+                    best.append(head(column, place, ids))
                     seen_ids.update(ids)
             if best:
                 most.append(best)
                 continue
-        most.append(column[:1])
+        most.append([head(column, column[0], new & held(column[0][2]))])
     left, found = chars, {}
     for part in (most, columns):
         part = [

@@ -427,26 +427,32 @@ def test_lines_that_make_way_for_the_matches_are_still_found():
 
 def _client(names):
     return "".join(
-        f"def {name}(item):\n    for attempt in range(3):\n        reply = get(item, attempt)\n\n"
-        f"        if reply.ok:\n            return reply\n    sleep({1000 + n})\n"
-        f'    raise TimeoutError("{name}")\n\n\n'
+        f'def {name}(item, tries=3):\n    """Asks for one item, again when it is busy."""\n'
+        f"    started = time.monotonic()\n    for attempt in range(tries):\n"
+        f'        reply = get("/{name.replace("_", "/")}", item)\n'
+        f"        if reply.ok:\n            return reply\n"
+        f"        if time.monotonic() - started > {1000 + n}:\n"
+        f'            raise TimeoutError("{name}")\n    return None\n\n\n'
         for n, name in enumerate(names)
     )
 
 
+@pytest.mark.parametrize("joined", [False, True])
 @pytest.mark.parametrize("limit", [4000, 8000, 16000])
-def test_a_function_is_shown_whole_wherever_the_cut_goes_through_it(limit):
+def test_a_function_is_shown_whole_wherever_the_cut_goes_through_it(limit, joined):
     colors = "red blue pale dark teal gray pink gold lime navy rust jade".split()
     names = [f"{c}_{a}" for c in colors for a in ("load", "send", "check", "open", "close")]
     names += [f"{name}_all" for name in names]
+    if joined:
+        names = [name.title().replace("_", "") for name in names]
     text = _client(names)
     for n, name in enumerate(names):
-        token = tools._REQUEST_TEXT.set(f"In client.py, how long does {name} sleep?")
+        token = tools._REQUEST_TEXT.set(f"In client.py, when does {name} give up?")
         try:
             out = tools._truncate(text, limit, show_end = True)
         finally:
             tools._REQUEST_TEXT.reset(token)
-        assert f"sleep({1000 + n})" in out, name
+        assert f"started > {1000 + n}:" in out, name
         assert len(out.split("\n\n... (truncated")[0]) <= limit
 
 
@@ -507,7 +513,7 @@ def test_broken_tail_with_blank_lines_and_nested_indent_does_not_hide_function(n
             pos = text.index(f"def {name}(")
             if abs(pos - cut_end) > 600:
                 continue
-            token = tools._REQUEST_TEXT.set(f"In client.py, how long does {name} sleep?")
+            token = tools._REQUEST_TEXT.set(f"In client.py, when does {name} give up?")
             try:
                 out = tools._truncate(text, limit, show_end = True)
             finally:
