@@ -64,6 +64,7 @@ from hub.utils.hf_cache_state import (
 from hub.utils.gguf import (
     HUB_MODEL_INFO_SINK,
     GgufVariantInfo,
+    _checkpoint_identity,
     bare_quant_alias,
     extract_quant_label,
     gguf_variant_family,
@@ -2781,23 +2782,33 @@ async def _scanned_variants_answer(
         if local_target is not None:
             variants, has_vision = list_local_gguf_variants(local_id)
             if local_target.is_file():
-                # The loader opens this file for any variant; match by family, as splits list the first shard.
                 target_family = gguf_variant_family(local_target.name).lower()
                 chosen = next(
                     (
                         v
                         for v in variants
-                        if gguf_variant_family(Path(v.filename).name).lower() == target_family
+                        if gguf_variant_family(v.filename).lower() == target_family
                     ),
                     None,
                 )
                 if chosen is not None:
                     chosen_key = gguf_variant_key(chosen.filename).lower()
+                    chosen_checkpoint = _checkpoint_identity(chosen.filename)
                     variants = [
                         v
                         for v in variants
-                        if v is chosen or gguf_variant_key(v.filename).lower() != chosen_key
+                        if v is chosen
+                        or (
+                            _checkpoint_identity(v.filename) == chosen_checkpoint
+                            and gguf_variant_key(v.filename).lower() != chosen_key
+                        )
                     ]
+                    if len(variants) > 1:
+                        from utils.models.gguf_lora import is_adapter_gguf
+                        if is_adapter_gguf(local_target):
+                            variants = [chosen]
+                else:
+                    variants = []
             # A scan-torn quant is still ready if the resolver's file for this path opens.
             complete = _complete_with_servable(local_id, _complete_quants_under(local_id), variants)
             if (

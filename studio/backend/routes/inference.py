@@ -10924,7 +10924,11 @@ def _gguf_load_response(
     return LoadResponse(
         status = status,
         model = model,
-        display_name = display_name or display_model_name(model) or model,
+        display_name = display_name
+        or display_model_name(
+            _llama_named_file(llama_backend) if model == llama_backend.model_identifier else model
+        )
+        or model,
         is_lora = False,
         is_gguf = True,
         gguf_variant = getattr(llama_backend, "hf_variant", None),
@@ -11153,17 +11157,30 @@ def _active_gguf_intent(
     )
     # Use the roots the launch recorded, not what one snapshot holds.
     _loaded_roots = tuple(getattr(llama_backend, "_openai_gguf_companion_roots", ()) or ())
+    # Only Ollama refs inherit the resident file here, or a quant switch is ignored.
+    gguf_path = source.gguf_path if is_ollama_manifest_ref(model_identifier) else None
+    if model_identifier.lower().endswith(".gguf"):
+        if source.gguf_lora_path:
+            gguf_path = source.gguf_path
+        else:
+            from utils.models.model_config import detect_gguf_model, sibling_gguf_for_variant
+            from utils.paths import normalize_path
+
+            raw = Path(model_identifier).expanduser()
+            local_id = str(
+                raw if raw.exists() else Path(normalize_path(model_identifier)).expanduser()
+            )
+            sibling = (
+                None
+                if native_grant_backed
+                else sibling_gguf_for_variant(local_id, request.gguf_variant)
+            )
+            gguf_path = sibling or detect_gguf_model(local_id) or source.gguf_path
     return _gguf_request_intent(
         source,
         request,
         model_identifier = model_identifier,
-        # Unresolved variant: do not inherit the resident file or a quant switch is ignored.
-        gguf_path = (
-            source.gguf_path
-            if is_ollama_manifest_ref(model_identifier)
-            or model_identifier.lower().endswith(".gguf")
-            else None
-        ),
+        gguf_path = gguf_path,
         hf_variant = request.gguf_variant or source.hf_variant,
         chat_template_override = chat_template_override,
         extra_args = effective_extra,
@@ -11635,12 +11652,47 @@ async def _wait_for_model_switch_idle(
         await asyncio.sleep(0.02)
 
 
+def _llama_named_file(llama_backend) -> Optional[str]:
+    identifier = getattr(llama_backend, "model_identifier", None)
+    served = getattr(llama_backend, "gguf_path", None)
+    if (
+        isinstance(identifier, str)
+        and isinstance(served, str)
+        and identifier.lower().endswith(".gguf")
+        and not getattr(llama_backend, "_gguf_lora_path", None)
+    ):
+        import posixpath
+        from utils.paths import normalize_path
+
+        def _parent_key(raw: str) -> str:
+            expanded = os.path.expanduser(normalize_path(raw))
+            drive = len(expanded) >= 2 and expanded[1] == ":" and expanded[0].isalpha()
+            if not drive and not expanded.startswith(("/", "\\")):
+                expanded = os.path.abspath(expanded)
+            norm = _norm_path(expanded)
+            if "/" not in norm:
+                return ""
+            return posixpath.normpath(posixpath.dirname(norm))
+
+        id_dir = _parent_key(identifier)
+        served_dir = _parent_key(served)
+        if id_dir and (
+            served_dir == id_dir
+            or served_dir.startswith(id_dir if id_dir.endswith("/") else f"{id_dir}/")
+        ):
+            return served
+    return identifier
+
+
 def _llama_public_model_id(llama_backend, fallback: Optional[str] = None) -> Optional[str]:
     identifier = getattr(llama_backend, "model_identifier", None)
     return (
         getattr(llama_backend, "_openai_advertised_id", None)
         or hf_cache_repo_id(identifier)
-        or public_model_id(getattr(llama_backend, "_native_display_label", None) or identifier)
+        or public_model_id(
+            getattr(llama_backend, "_native_display_label", None)
+            or _llama_named_file(llama_backend)
+        )
         or public_model_id(fallback)
         or fallback
     )
@@ -11888,15 +11940,21 @@ def _target_accepts_request_input(
 
 
 def _resolve_target_gguf_file(load_path: str, gguf_variant: Optional[str]) -> Optional[str]:
-    from utils.models.model_config import _find_local_gguf_by_variant, detect_gguf_model
+    from utils.models.model_config import (
+        _find_local_gguf_by_variant,
+        detect_gguf_model,
+        sibling_gguf_for_variant,
+    )
+    from utils.paths import normalize_path
 
     if is_ollama_manifest_ref(load_path):
         from hub.services.models.ollama import ollama_model_ref_files
         return ollama_model_ref_files(load_path)[0]
-    local_path = os.path.expanduser(load_path)
+    raw = Path(load_path).expanduser()
+    local_path = str(raw if raw.exists() else Path(normalize_path(load_path)).expanduser())
     if gguf_variant and Path(local_path).is_dir():
         return _find_local_gguf_by_variant(local_path, gguf_variant)
-    return detect_gguf_model(local_path)
+    return sibling_gguf_for_variant(local_path, gguf_variant) or detect_gguf_model(local_path)
 
 
 # Keep this order aligned with NativeAudioBackend._context_length.
@@ -13793,15 +13851,20 @@ def _resolves_to_resident(
     orchestrator_model = (
         None if llama_only else getattr(get_inference_backend(), "active_model_name", None)
     )
-    for candidate in (
-        getattr(llama_backend, "gguf_path", None)
-        if getattr(llama_backend, "is_loaded", False)
-        else None,
-        getattr(llama_backend, "model_identifier", None)
-        if getattr(llama_backend, "is_loaded", False)
-        else None,
-        orchestrator_model,
+    llama_loaded = getattr(llama_backend, "is_loaded", False)
+    llama_gguf = getattr(llama_backend, "gguf_path", None) if llama_loaded else None
+    llama_id = getattr(llama_backend, "model_identifier", None) if llama_loaded else None
+    # When a GGUF row served a sibling build, the row path is not the resident weights file.
+    if (
+        exact_only
+        and llama_gguf
+        and llama_id
+        and target.lower().endswith(".gguf")
+        and not getattr(llama_backend, "_gguf_lora_path", None)
+        and _norm_path(llama_id) != _norm_path(llama_gguf)
     ):
+        llama_id = None
+    for candidate in (llama_gguf, llama_id, orchestrator_model):
         if not candidate:
             continue
         current = _norm_path(candidate)

@@ -261,6 +261,7 @@ def test_a_direct_file_listing_offers_no_same_quant_sibling_build(tmp_path):
 
     (tmp_path / "config.json").write_text("{}")
     (tmp_path / "alpha-Q4_K_M.gguf").write_bytes(b"x" * 100)
+    (tmp_path / "alpha-Q8_0.gguf").write_bytes(b"x" * 95)
     (tmp_path / "beta-Q4_K_M.gguf").write_bytes(b"x" * 90)
     (tmp_path / "gamma-Q8_0.gguf").write_bytes(b"x" * 80)
 
@@ -269,8 +270,7 @@ def test_a_direct_file_listing_offers_no_same_quant_sibling_build(tmp_path):
     )
 
     files = {v.filename for v in response.variants}
-    assert "beta-Q4_K_M.gguf" not in files
-    assert {"alpha-Q4_K_M.gguf", "gamma-Q8_0.gguf"} <= files
+    assert files == {"alpha-Q4_K_M.gguf", "alpha-Q8_0.gguf"}
 
 
 def test_a_direct_non_first_shard_lists_no_same_quant_sibling(tmp_path):
