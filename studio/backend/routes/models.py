@@ -3479,14 +3479,22 @@ def _resolve_quant_gguf(repo_id: str, quant: str, is_local: bool) -> tuple[Optio
     """Read one snapshot only, so a quant is not summed across revisions."""
     try:
         if is_local:
-            from utils.models.model_config import sibling_gguf_for_variant
+            from utils.models.model_config import detect_gguf_model, sibling_gguf_for_variant
+            from utils.paths import normalize_path
 
-            # Size the file a load opens, with its whole split family.
-            direct = Path(sibling_gguf_for_variant(repo_id, quant) or repo_id)
-            if direct.is_file() and direct.suffix.lower() == ".gguf":
+            raw = Path(repo_id).expanduser()
+            local_path = raw if raw.exists() else Path(normalize_path(repo_id)).expanduser()
+            if local_path.is_file() and local_path.suffix.lower() == ".gguf":
+                # Size the file a load opens, with its whole split family.
+                resolved = sibling_gguf_for_variant(str(local_path), quant) or detect_gguf_model(
+                    str(local_path)
+                )
+                if not resolved:
+                    return None, 0
                 from core.inference.llama_cpp import LlamaCppBackend
-                return str(direct), LlamaCppBackend._get_gguf_size_bytes(str(direct))
-            roots = [Path(repo_id)]
+
+                return resolved, LlamaCppBackend._get_gguf_size_bytes(resolved)
+            roots = [local_path]
         else:
             from hub.utils.hf_cache_state import iter_repo_cache_dirs
 
@@ -3709,6 +3717,20 @@ async def get_kv_cache_estimate(
             path, weights_bytes = _resolve_quant_gguf(repo_id, quant, is_local)
             if not path:
                 return null
+            _companion_root: Optional[str] = None
+            if is_local:
+                from utils.models.model_config import _local_gguf_companion_search_root
+                from utils.paths import normalize_path
+
+                _raw_repo = Path(repo_id).expanduser()
+                _local_repo = (
+                    _raw_repo if _raw_repo.exists() else Path(normalize_path(repo_id)).expanduser()
+                )
+                _companion_root = (
+                    _local_gguf_companion_search_root(str(_local_repo), path)
+                    if _local_repo.is_file()
+                    else str(_local_repo)
+                )
 
             from core.inference.llama_cpp import LlamaCppBackend
 
@@ -3916,9 +3938,8 @@ async def get_kv_cache_estimate(
                         from utils.models.drafters.dflash import detect_dflash_file
                         from utils.models.model_config import detect_dspark_file
 
-                        _root = repo_id if is_local else None
-                        _has_dspark = bool(detect_dspark_file(path, search_root = _root))
-                        _has_dflash = bool(detect_dflash_file(path, search_root = _root))
+                        _has_dspark = bool(detect_dspark_file(path, search_root = _companion_root))
+                        _has_dflash = bool(detect_dflash_file(path, search_root = _companion_root))
                     if (
                         _caps.get("supports_dspark")
                         and _has_dspark
@@ -3951,7 +3972,7 @@ async def get_kv_cache_estimate(
                             path, _mmproj_picker(repo_id, path, _on_cpu)
                         )
                     else:
-                        mmproj = detect_mmproj_file(path, search_root = repo_id if is_local else None)
+                        mmproj = detect_mmproj_file(path, search_root = _companion_root)
                         if not mmproj and is_local:
                             mmproj = _detect_split_quant_root_mmproj(path)
                     if mmproj:
@@ -3983,7 +4004,7 @@ async def get_kv_cache_estimate(
                     from routes.inference import _estimate_sees_a_gpu
 
                     drafter_path, drafter_bytes = _resolve_mtp_drafter(
-                        path, search_root = repo_id if is_local else None
+                        path, search_root = _companion_root
                     )
                     _mode = (speculative_type or "").lower()
 

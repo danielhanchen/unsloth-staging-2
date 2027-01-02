@@ -94,6 +94,7 @@ def resolve_training_gguf(
         _find_local_gguf_by_variant,
         _iter_hf_cache_snapshots,
         detect_gguf_model,
+        sibling_gguf_for_variant,
     )
     from utils.paths import is_local_path, normalize_path
 
@@ -111,7 +112,9 @@ def resolve_training_gguf(
         if is_dir and gguf_variant:
             found = _find_local_gguf_by_variant(str(path), gguf_variant)
         else:
-            found = detect_gguf_model(str(path))
+            found = sibling_gguf_for_variant(str(path), gguf_variant) or detect_gguf_model(
+                str(path)
+            )
         if found:
             return found
     if is_local_path(model_name):
