@@ -296,6 +296,15 @@ def _ffmpeg_on_path() -> bool:
 
 
 def ensure_audio_decoding() -> bool:
+    try:
+        return _ensure_audio_decoding()
+    finally:
+        with _waiting_lock:
+            if _waiting:
+                _unwrap_waiting()
+
+
+def _ensure_audio_decoding() -> bool:
     global _installed
     try:
         from datasets import config
@@ -332,8 +341,8 @@ def ensure_audio_decoding() -> bool:
     with _install_lock:
         if _installed:
             return True
-        waiting = _waiting.get((Audio, "encode_example"))
-        _ORIGINAL_ENCODE = waiting[1] if waiting else Audio.encode_example
+        encode = Audio.encode_example
+        _ORIGINAL_ENCODE = getattr(encode, "_original", encode)
         # Behind the same account check as the decoder it replaces.
         from utils.security.dataset_media import guard_decoder
 
@@ -351,10 +360,10 @@ def ensure_audio_decoding_at_first_use() -> None:
         from datasets.features import Audio, Video
     except ImportError:
         return
-    if _installed or "torch" in sys.modules or not hasattr(config, "TORCHCODEC_AVAILABLE"):
-        ensure_audio_decoding()
-        return
     with _waiting_lock:
+        if _installed or "torch" in sys.modules or not hasattr(config, "TORCHCODEC_AVAILABLE"):
+            ensure_audio_decoding()
+            return
         for feature in (Audio, Video):
             for name in ("encode_example", "decode_example"):
                 if (feature, name) not in _waiting:
@@ -364,23 +373,37 @@ def ensure_audio_decoding_at_first_use() -> None:
                     setattr(feature, name, stand_in)
 
 
+def _wraps(fn, target) -> bool:
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        if fn is target:
+            return True
+        seen.add(id(fn))
+        fn = getattr(fn, "__wrapped__", None)
+    return False
+
+
 def _stand_in(method):
     @functools.wraps(method)
     def first(self, *args, **kwargs):
         with _waiting_lock:
             if _waiting:
-                _stop_waiting()
+                ensure_audio_decoding()
         return first.use(self, *args, **kwargs)
 
+    first.use = method
+    first._original = method
     return first
 
 
-def _stop_waiting() -> None:
-    before = {key: getattr(*key) for key in _waiting}
-    ensure_audio_decoding()
+def _unwrap_waiting() -> None:
     for key, (stand_in, method) in _waiting.items():
         now = getattr(*key)
-        stand_in.use = method if now is before[key] else now
         if now is stand_in:
+            stand_in.use = method
             setattr(*key, method)
+        elif _wraps(now, stand_in):
+            stand_in.use = method
+        else:
+            stand_in.use = now
     _waiting.clear()
