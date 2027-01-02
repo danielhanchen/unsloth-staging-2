@@ -507,10 +507,21 @@ def _unsloth_dataset_column_names(dataset):
     if columns is not None and getattr(dataset, "_format_type", None) != "custom":
         return columns
     try:
+        own = object.__getattribute__(dataset, "__dict__")
+    except AttributeError:
+        own = None
+    # Cache only directly on datasets.IterableDataset (not proxies): shuffled streams refill per iter().
+    stream = columns is None and isinstance(own, dict) and "_ex_iterable" in own
+    if stream and isinstance(own.get("_unsloth_columns"), (list, tuple)):
+        return list(own["_unsloth_columns"])
+    try:
         row = dataset[0] if isinstance(dataset, (list, tuple)) else next(iter(dataset))
     except (IndexError, StopIteration):
         return []
-    return list(row.keys()) if hasattr(row, "keys") else []
+    columns = list(row.keys()) if hasattr(row, "keys") else []
+    if stream:
+        own["_unsloth_columns"] = columns
+    return list(columns)
 
 
 def _unsloth_non_blocking_batches(self):

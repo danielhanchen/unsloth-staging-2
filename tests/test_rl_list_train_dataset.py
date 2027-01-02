@@ -202,3 +202,68 @@ def test_collator_columns_follow_transformed_rows():
     labelled = datasets.Dataset.from_dict({"input_ids": [[1, 2]], "labels": [[-100, 2]]})
     labelled.set_transform(lambda batch: {"input_ids": batch["input_ids"]})
     assert column_names(labelled) == ["input_ids"]
+
+
+def test_stream_column_names_cache_isolation_and_proxies():
+    reads = [0]
+
+    class Stream:
+        column_names = None
+
+        def __init__(self):
+            self._ex_iterable = object()
+
+        def __iter__(self):
+            reads[0] += 1
+            yield {"input_ids": [1, 2], "attention_mask": [1, 1]}
+
+    stream = Stream()
+    got = column_names(stream)
+    assert got == ["input_ids", "attention_mask"] and reads[0] == 1
+    got.append("mutated")
+    assert column_names(stream) == ["input_ids", "attention_mask"] and reads[0] == 1
+
+    stream._unsloth_columns = None
+    assert column_names(stream) == ["input_ids", "attention_mask"] and reads[0] == 2
+
+    class SlottedStream:
+        __slots__ = ("_ex_iterable",)
+        column_names = None
+
+        def __init__(self):
+            self._ex_iterable = object()
+
+        def __iter__(self):
+            yield {"a": 1}
+
+    assert column_names(SlottedStream()) == ["a"]
+
+    class SlottedProxy:
+        __slots__ = ("_inner",)
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __iter__(self):
+            yield {"proxy_col": [1]}
+
+    assert column_names(SlottedProxy(stream)) == ["proxy_col"]
+    assert stream._unsloth_columns == ["input_ids", "attention_mask"]
+
+    class PlainProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __iter__(self):
+            yield {"plain_col": [1]}
+
+    plain = PlainProxy(stream)
+    assert column_names(plain) == ["plain_col"]
+    assert "_unsloth_columns" not in object.__getattribute__(plain, "__dict__")
+    assert stream._unsloth_columns == ["input_ids", "attention_mask"]

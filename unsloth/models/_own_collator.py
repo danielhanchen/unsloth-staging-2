@@ -159,6 +159,35 @@ def padding_settings(collator, args, train_dataset):
     }
 
 
+def _cache_stream_columns(dataset, drop_padding):
+    import os
+
+    from ._utils import _unsloth_dataset_column_names
+
+    if dataset is None:
+        return
+    if os.environ.get("UNSLOTH_DROP_ROW_PADDING", "1").strip().lower() in (
+        "0",
+        "false",
+        "off",
+        "no",
+    ):
+        return
+    code = getattr(getattr(drop_padding, "__wrapped__", drop_padding), "__code__", None)
+    if "_unsloth_columns" not in getattr(code, "co_consts", ()):
+        return
+    splits = dataset.values() if isinstance(dataset, dict) else (dataset,)
+    for split in splits:
+        if getattr(split, "column_names", None) is not None:
+            continue
+        try:
+            own = object.__getattribute__(split, "__dict__")
+        except AttributeError:
+            continue
+        if isinstance(own, dict) and "_ex_iterable" in own:
+            _unsloth_dataset_column_names(split)
+
+
 def _label_masked(batch, masks):
     columns = [
         [row.tolist() if hasattr(row, "tolist") else row for row in batch[name]]
@@ -178,13 +207,15 @@ def label_masked_evals(collator, args, train_dataset, eval_dataset):
 
     from ._utils import _unsloth_dataset_column_names
 
+    if eval_dataset is None:
+        return None
+    if not (_is_stock(collator) or isinstance(collator, DataCollatorForSeq2Seq)):
+        return eval_dataset
+    if hasattr(SFTTrainer, "_reject_skip_prepare_without_labels") and not _skips_preparation(args):
+        return eval_dataset
     train_columns = _unsloth_dataset_column_names(train_dataset)
-    prepared = "labels" not in train_columns or hasattr(
-        SFTTrainer, "_reject_skip_prepare_without_labels"
-    )
     if (
-        eval_dataset is None
-        or (prepared and not _skips_preparation(args))
+        ("labels" not in train_columns and not _skips_preparation(args))
         # A user's own collator may not pad labels, unless it gets them in training too.
         or not (
             _is_stock(collator)
@@ -201,12 +232,22 @@ def label_masked_evals(collator, args, train_dataset, eval_dataset):
             return rows
         if not masks or "labels" in columns or "input_ids" not in columns:
             return rows
-        return rows.map(
+        removed = masks if _is_stock(collator) else None
+        made = rows.map(
             _label_masked,
             batched = True,
             fn_kwargs = {"masks": masks},
-            remove_columns = masks if _is_stock(collator) else None,
+            remove_columns = removed,
         )
+        if getattr(made, "column_names", None) is None:
+            try:
+                own = object.__getattribute__(made, "__dict__")
+            except AttributeError:
+                own = None
+            if isinstance(own, dict) and "_ex_iterable" in own:
+                drop = set(removed or ())
+                own["_unsloth_columns"] = [c for c in columns if c not in drop] + ["labels"]
+        return made
 
     if isinstance(eval_dataset, dict):
         made = {name: labelled(rows) for name, rows in eval_dataset.items()}

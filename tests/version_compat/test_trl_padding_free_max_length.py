@@ -791,25 +791,34 @@ def test_a_stream_without_column_names_is_truncated(
     assert "loss" in trainer.train().metrics or trainer.state.global_step == 1
 
 
-def test_a_shuffled_stream_fills_its_buffer_no_more_often_than_needed(tmp_path, trl_has_guard):
+@pytest.mark.parametrize("evaluates", [False, True], ids = ["train", "train_and_eval"])
+@pytest.mark.parametrize("masked", [False, True], ids = ["ids_only", "with_attention_mask"])
+def test_a_shuffled_stream_fills_its_buffer_no_more_often_than_needed(
+    tmp_path, trl_has_guard, masked, evaluates
+):
     from datasets import IterableDataset
 
     if not trl_has_guard:
         pytest.skip("no guard in this TRL: the block under test is not generated at all")
-    passes = []
+    passes = {"train": 0, "eval": 0}
 
-    def _rows():
-        passes.append(1)
-        for i in range(64):
-            yield {"input_ids": [3 + i] * (2 * _MODEL_MAX_SEQ_LENGTH)}
+    def _stream(split):
+        def _rows():
+            passes[split] += 1
+            for i in range(64):
+                row = {"input_ids": [3 + i] * (2 * _MODEL_MAX_SEQ_LENGTH)}
+                yield row | {"attention_mask": [1] * len(row["input_ids"])} if masked else row
 
-    stream = IterableDataset.from_generator(_rows).shuffle(seed = 1, buffer_size = 32)
-    want = [row["input_ids"][:_MODEL_MAX_SEQ_LENGTH] for row in stream]
-    passes.clear()
-    trainer = _build(tmp_path, dataset = lambda tok: stream)
-    # One here; TRL and unsloth_zoo read it on their own.
-    assert len(passes) < 6
-    assert [row["input_ids"] for row in trainer.train_dataset] == want
+        return IterableDataset.from_generator(_rows).shuffle(seed = 1, buffer_size = 32)
+
+    want = [row["input_ids"][:_MODEL_MAX_SEQ_LENGTH] for row in _stream("train")]
+    passes["train"] = 0
+    splits = {"eval_dataset": _stream("eval")} if evaluates else {}
+    trainer = _build(tmp_path, dataset = lambda tok: _stream("train"), **splits)
+    # One is Unsloth's; TRL reads a row of train_dataset on its own.
+    assert passes["train"] < 4 and passes["eval"] <= (1 if evaluates else 0)
+    for split in [trainer.train_dataset] + ([trainer.eval_dataset] if evaluates else []):
+        assert [row["input_ids"] for row in split] == want
 
 
 @pytest.mark.parametrize("column", ["labels", "assistant_masks"])

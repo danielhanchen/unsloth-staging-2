@@ -179,3 +179,60 @@ def test_a_processor_can_pad_and_stays_the_users_processor():
     text_only = _Padder(tokenizer)
     own.let_processor_pad(text_only)
     assert text_only.tokenizer is tokenizer
+
+
+def test_label_masked_evals_preserves_stream_columns_and_skips_unused_train_probe(monkeypatch):
+    datasets = pytest.importorskip("datasets")
+    own = _stand_ins()
+
+    train_reads = [0]
+
+    def _train():
+        train_reads[0] += 1
+        yield {"input_ids": [1, 2], "labels": [-100, 2]}
+
+    eval_reads = [0]
+
+    def _eval():
+        eval_reads[0] += 1
+        yield {"input_ids": [1, 2], "completion_mask": [0, 1]}
+
+    args = types.SimpleNamespace(
+        dataset_kwargs = {"skip_prepare_dataset": True},
+        completion_only_loss = True,
+    )
+    ev = datasets.IterableDataset.from_generator(_eval)
+    assert (
+        own.label_masked_evals(None, args, datasets.IterableDataset.from_generator(_train), ev)
+        is ev
+    )
+    assert train_reads[0] == 0 and eval_reads[0] == 0
+
+    train = datasets.IterableDataset.from_generator(_train)
+    collator = DataCollatorForSeq2Seq(types.SimpleNamespace(pad_token_id = 0))
+    labelled = own.label_masked_evals(collator, args, train, ev)
+    assert labelled is not ev and eval_reads[0] == 1
+    assert labelled.__dict__.get("_unsloth_columns") == ["input_ids", "labels"]
+    assert list(next(iter(labelled)).keys()) == ["input_ids", "labels"]
+
+    primed_reads = [0]
+
+    def _plain():
+        primed_reads[0] += 1
+        yield {"input_ids": [1, 2]}
+
+    s1 = datasets.IterableDataset.from_generator(_plain)
+    s2 = datasets.IterableDataset.from_generator(_plain)
+
+    def _fake_drop(rows, tok):
+        return "_unsloth_columns"
+
+    own._cache_stream_columns({"a": s1, "b": s2}, _fake_drop)
+    assert primed_reads[0] == 2
+    assert s1.__dict__["_unsloth_columns"] == ["input_ids"]
+    assert s2.__dict__["_unsloth_columns"] == ["input_ids"]
+
+    monkeypatch.setenv("UNSLOTH_DROP_ROW_PADDING", "0")
+    s3 = datasets.IterableDataset.from_generator(_plain)
+    own._cache_stream_columns(s3, _fake_drop)
+    assert primed_reads[0] == 2 and "_unsloth_columns" not in s3.__dict__
