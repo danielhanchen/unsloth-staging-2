@@ -1,0 +1,29 @@
+name: uiperf idle memory
+on: {push: {branches: ['uiperf-ws5-ram-*']}}
+permissions: {contents: read}
+concurrency: {group: "uiperf-${{ github.ref }}", cancel-in-progress: true}
+defaults: {run: {shell: bash}}
+jobs:
+  ram:
+    strategy: {fail-fast: false, matrix: {os: [windows-latest, ubuntu-latest, macos-15]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env: {PYTHONUTF8: '1', TRIM: '', REST: ''}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - run: |
+          set -x; mkdir -p out dist; export WORKSPACE="$PWD"; df -h . | tail -1
+          pip install -q uv; R=studio/backend/requirements
+          uv pip install -q --system $([ "$RUNNER_OS" = macOS ] || echo --torch-backend=cu130) 'torch>=2.14.1,<2.15.0' 'torchvision>=0.29.0,<0.30.0' torchaudio unsloth -r $R/studio.txt -r $R/extras.txt psutil 2>&1 | tail -5
+          uv pip install -q --system datasets==4.8.4 transformers==5.5.4 2>&1 | tail -3; [ "$RUNNER_OS" = macOS ] && uv pip install -q --system 'torchcodec>=0.12.0'
+          uv pip install -q --system --no-deps -r $R/diffusers-pin.txt 2>&1 | tail -3; python -c "import datasets; print('datasets', datasets.__version__)"; set +e
+          python -c "import torch, transformers, diffusers; print(torch.__version__, transformers.__version__, diffusers.__version__)" | tee out/versions.txt
+          set +e; [ -d .uiperf/fix ] && F=.uiperf/fix || F=""
+          python -u .uiperf/idle_ram.py 2>&1 | tee out/ram.txt; true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "ram-${{ matrix.os }}", path: out, retention-days: 5}

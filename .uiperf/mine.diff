@@ -1,0 +1,486 @@
+diff --git a/studio/backend/hub/services/datasets/formatting.py b/studio/backend/hub/services/datasets/formatting.py
+index 0946b666b4..5b6eb6e17f 100644
+--- a/studio/backend/hub/services/datasets/formatting.py
++++ b/studio/backend/hub/services/datasets/formatting.py
+@@ -57,7 +57,7 @@ from hub.utils.paths import (
+     resolve_dataset_path,
+ )
+ from hub.utils.hf_tokens import cached_read_refused, recording_a_request_token_fetch
+-from utils.datasets.audio_decode import ensure_audio_decoding
++from utils.datasets.audio_decode import ensure_audio_decoding_at_first_use
+ from utils.image_files import has_transparency
+ from utils.paths.path_utils import drop_shadowed_appledouble_names, names_own_place
+ from utils.upright import turn_upright
+@@ -682,7 +682,7 @@ def load_preview_slice(
+     from itertools import islice
+ 
+     # An audio column decodes on the first preview row, so this precedes every tier.
+-    ensure_audio_decoding()
++    ensure_audio_decoding_at_first_use()
+ 
+     try:
+         dataset_path = resolve_dataset_path(request.dataset_name)
+diff --git a/studio/backend/main.py b/studio/backend/main.py
+index 1e4aef9a4c..bb19f2f69c 100644
+--- a/studio/backend/main.py
++++ b/studio/backend/main.py
+@@ -472,6 +472,11 @@ from utils.security.dataset_media import install as _guard_dataset_media
+ _guard_dataset_media()
+ del _guard_dataset_media
+ 
++from utils.datasets.without_torch import install as _read_datasets_without_torch
++
++_read_datasets_without_torch()
++del _read_datasets_without_torch
++
+ from utils.security.postscript import install as _pictures_without_ghostscript
+ 
+ _pictures_without_ghostscript()
+diff --git a/studio/backend/tests/test_account_dataset_preview_access.py b/studio/backend/tests/test_account_dataset_preview_access.py
+index ed6085f154..1f004f2e70 100644
+--- a/studio/backend/tests/test_account_dataset_preview_access.py
++++ b/studio/backend/tests/test_account_dataset_preview_access.py
+@@ -36,7 +36,7 @@ def _cache_dataset(cache: Path, repo: str, text: str) -> Path:
+ def shared_cache(monkeypatch, tmp_path):
+     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "studio"))
+     monkeypatch.setattr(policy, "installation_is_multi_user", lambda: True)
+-    monkeypatch.setattr(formatting, "ensure_audio_decoding", lambda: True)
++    monkeypatch.setattr(formatting, "ensure_audio_decoding_at_first_use", lambda: None)
+     cache = tmp_path / "hub-cache"
+     cache.mkdir()
+     _cache_dataset(cache, "private/set", SECRET)
+diff --git a/studio/backend/tests/test_audio_dataset_decode.py b/studio/backend/tests/test_audio_dataset_decode.py
+index 0c89ec3e18..4179dcc156 100644
+--- a/studio/backend/tests/test_audio_dataset_decode.py
++++ b/studio/backend/tests/test_audio_dataset_decode.py
+@@ -422,7 +422,7 @@ def test_the_dataset_format_check_installs_the_decoder():
+     assert "load_preview_slice(" in check, "check-format no longer reads through load_preview_slice"
+     loader = inspect.getsource(formatting.load_preview_slice)
+     body = loader[loader.index('"""', loader.index('"""') + 3) + 3 :]
+-    install = body.find("ensure_audio_decoding()")
++    install = body.find("ensure_audio_decoding_at_first_use()")
+     assert install != -1, "load_preview_slice no longer installs the audio decoder"
+     first_read = min(
+         i for i in (body.find("resolve_dataset_path("), body.find("load_dataset(")) if i != -1
+diff --git a/studio/backend/tests/test_dataset_media_decode_guard.py b/studio/backend/tests/test_dataset_media_decode_guard.py
+index 4ba7452ec2..56f4dd7fc7 100644
+--- a/studio/backend/tests/test_dataset_media_decode_guard.py
++++ b/studio/backend/tests/test_dataset_media_decode_guard.py
+@@ -31,7 +31,7 @@ def _png(color) -> bytes:
+ def guarded(monkeypatch, tmp_path):
+     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "studio"))
+     monkeypatch.setattr(policy, "installation_is_multi_user", lambda: True)
+-    monkeypatch.setattr(formatting, "ensure_audio_decoding", lambda: True)
++    monkeypatch.setattr(formatting, "ensure_audio_decoding_at_first_use", lambda: None)
+     cache = tmp_path / "hub-cache"
+     cache.mkdir()
+     monkeypatch.setattr(hf_cache_settings, "active_hf_hub_cache", lambda: str(cache))
+diff --git a/studio/backend/tests/test_datasets_without_torch.py b/studio/backend/tests/test_datasets_without_torch.py
+new file mode 100644
+index 0000000000..478a91362b
+--- /dev/null
++++ b/studio/backend/tests/test_datasets_without_torch.py
+@@ -0,0 +1,255 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++"""Reading a dataset in the server must not load torch, and a process that has torch must not notice the difference."""
++
++from __future__ import annotations
++
++import io
++import os
++from pathlib import Path
++import subprocess
++import sys
++import textwrap
++import wave
++
++import pytest
++
++pytest.importorskip("datasets")
++
++_BACKEND = Path(__file__).resolve().parents[1]
++_TORCH = """
++class Tensor(int):
++    def share_memory_(self): return self
++class Size(tuple): pass
++int64 = "int64"
++def tensor(value, **_): return Tensor(value)
++"""
++_NO_FFMPEG = "import torch\nraise RuntimeError('Could not load libtorchcodec')\n"
++_TORCHCODEC = """
++import torch, types
++class AudioDecoder:
++    def __init__(self, source, **_): self.size, self.metadata = len(source), types.SimpleNamespace()
++    def __repr__(self): return f"<clip of {self.size} bytes>"
++class VideoDecoder: pass
++"""
++_START = """
++import sys
++from utils.datasets.without_torch import install
++install()
++install()
++"""
++
++
++@pytest.fixture
++def run(tmp_path):
++    """Runs code in a fresh Python whose torch and torchcodec are small stand-ins."""
++    fakes = tmp_path / "fakes"
++    files = {
++        "torch/__init__.py": _TORCH,
++        "torch/utils/__init__.py": "",
++        "torch/utils/data.py": "class IterableDataset: pass\ndef get_worker_info(): return None\n",
++        "torchcodec/__init__.py": "",
++        # Without it Windows resamples with torch.
++        "soxr.py": "def resample(array, rate, target, quality): return array.repeat(target // rate)\n",
++        "torchcodec/decoders.py": _NO_FFMPEG,
++    }
++    for name, text in files.items():
++        (fakes / name).parent.mkdir(parents = True, exist_ok = True)
++        (fakes / name).write_text(text)
++
++    def go(
++        code,
++        start = _START,
++        **env,
++    ):
++        home = tmp_path / "home"
++        home.mkdir(exist_ok = True)
++        done = subprocess.run(
++            [sys.executable, "-c", start + textwrap.dedent(code)],
++            capture_output = True,
++            text = True,
++            encoding = "utf-8",
++            timeout = 300,
++            cwd = tmp_path,
++            env = {
++                **os.environ,
++                "PYTHONPATH": os.pathsep.join(
++                    [str(fakes), str(_BACKEND), *filter(None, [os.environ.get("PYTHONPATH")])]
++                ),
++                "PYTHONUTF8": "1",
++                "HF_HOME": str(home),
++                "UNSLOTH_STUDIO_HOME": str(home),
++                "USE_TORCH": "AUTO",
++                "HF_HUB_OFFLINE": "1",
++                **env,
++            },
++        )
++        assert done.returncode == 0, done.stderr[-3000:]
++        return done.stdout
++
++    run_dir = tmp_path / "data"
++    run_dir.mkdir()
++    go.fakes, go.data = fakes, run_dir
++    return go
++
++
++_CHECK = """
++from hub.schemas.datasets import CheckFormatRequest
++from hub.services.datasets import formatting
++def check(name):
++    formatting.resolve_dataset_path = type(formatting.Path())
++    return formatting.check_format_response(CheckFormatRequest(dataset_name = name))
++"""
++
++
++def _wav() -> bytes:
++    buffer = io.BytesIO()
++    with wave.open(buffer, "wb") as clip:
++        clip.setnchannels(1)
++        clip.setsampwidth(2)
++        clip.setframerate(16000)
++        clip.writeframes(b"\x01\x00" * 1600)
++    return buffer.getvalue()
++
++
++def _sound_file(folder) -> str:
++    from datasets import Dataset, Features, Value
++    from datasets.features import Audio
++    import pyarrow as pa
++
++    table = pa.table({"audio": [{"bytes": _wav(), "path": "a.wav"}], "text": ["said"]})
++    features = Features({"audio": Audio(), "text": Value("string")})
++    Dataset(table).cast(features).to_parquet(folder / "sound.parquet")
++    return str(folder / "sound.parquet")
++
++
++@pytest.mark.parametrize("kind", ["csv", "json", "jsonl", "parquet", "folder", "saved"])
++def test_a_check_leaves_torch_out_of_the_server(run, kind):
++    from datasets import Dataset
++
++    rows = Dataset.from_dict({"instruction": ["a", "b"], "input": ["", ""], "output": ["c", "d"]})
++    path = run.data / f"rows.{kind}"
++    if kind == "folder":
++        path.mkdir()
++        rows.to_csv(path / "one.csv")
++    elif kind == "saved":
++        rows.save_to_disk(path)
++    elif kind in ("json", "jsonl"):
++        rows.to_json(path, lines = kind == "jsonl")
++    else:
++        getattr(rows, f"to_{kind}")(path)
++    code = f"""
++    answer = check({str(path)!r})
++    print(answer.detected_format, len(answer.preview_samples), "torch" in sys.modules)
++    """
++    assert run(_CHECK + textwrap.dedent(code)).split()[-3:] == ["alpaca", "2", "False"]
++
++
++def test_torch_counts_as_installed_once_something_loads_it(run):
++    out = run("""
++    from datasets import Dataset, IterableDataset, config
++    rows = Dataset.from_dict({"a": [1, 2]})
++    print(config.TORCH_AVAILABLE, [r["a"] for r in rows.to_iterable_dataset()], "torch" in sys.modules)
++    import torch.utils.data
++    stream = rows.to_iterable_dataset()
++    print(config.TORCH_AVAILABLE, isinstance(stream, torch.utils.data.IterableDataset))
++    print(hasattr(config, "NO_SUCH_SETTING"))
++    """)
++    assert out.splitlines() == ["False [1, 2] False", "True True", "False"]
++
++
++@pytest.mark.parametrize("name", ["torch", "pt", "pytorch"])
++def test_rows_as_tensors_load_torch_when_they_are_asked_for(run, name):
++    out = run(f"""
++    from datasets import Dataset, config
++    from datasets.formatting import get_formatter
++    rows = Dataset.from_dict({{"a": [1, 2]}})
++    before = "torch" in sys.modules
++    rows = rows.with_format({name!r})
++    print(before, rows.format["type"], type(get_formatter({name!r})).__name__, config.TORCH_AVAILABLE)
++    """)
++    assert out.split() == ["False", "torch", "TorchFormatter", "True"]
++
++
++@pytest.mark.parametrize(
++    "start,env",
++    [
++        ("import torch\n" + _START, {}),
++        (_START, {"UNSLOTH_STUDIO_TORCH_FACTS": "0"}),
++        ("import datasets\n" + _START, {}),
++    ],
++)
++def test_datasets_is_as_it_ships(run, start, env):
++    out = run(
++        """
++        import datasets, datasets.formatting as formatting
++        print(vars(datasets.config)["TORCH_AVAILABLE"], formatting._FORMAT_TYPES["torch"].__name__)
++        """,
++        start = start,
++        **env,
++    )
++    assert out.split() == ["True", "TorchFormatter"]
++
++
++def test_without_torch_the_error_stays(run):
++    out = run(
++        """
++        from datasets import Dataset
++        try:
++            Dataset.from_dict({"a": [1]}).with_format("torch")
++        except ValueError as error:
++            print(error)
++        """,
++        USE_TORCH = "0",
++    )
++    assert out.strip() == "PyTorch needs to be installed to be able to return PyTorch tensors."
++
++
++def test_a_clip_is_decoded_as_before_with_a_broken_torchcodec(run):
++    pytest.importorskip("soundfile")
++    path = _sound_file(run.data)
++    out = run(_CHECK + f"print(check({path!r}).preview_samples)")
++    assert "{'audio': '<audio, 1600 samples @ 16000 Hz, 0.1s>', 'text': 'said'}" in out
++
++
++def test_a_clip_is_decoded_as_before_with_torchcodec(run):
++    (run.fakes / "torchcodec/decoders.py").write_text(_TORCHCODEC)
++    path = _sound_file(run.data)
++    out = run(_CHECK + f"print(check({path!r}).preview_samples, 'torchcodec' in sys.modules)")
++    assert f"<clip of {len(_wav())} bytes>" in out and out.split()[-1] == "True"
++
++
++def test_several_first_clips_at_once_and_an_encoded_one(run):
++    pytest.importorskip("soundfile")
++    path = _sound_file(run.data)
++    Path(path + ".wav").write_bytes(_wav())
++    out = run(f"""
++    from concurrent.futures import ThreadPoolExecutor
++    from utils.datasets import audio_decode
++    from datasets import Audio, Dataset, Video
++    stock = [Audio.encode_example, Audio.decode_example, Video.encode_example, Video.decode_example]
++    audio_decode.ensure_audio_decoding_at_first_use()
++    audio_decode.ensure_audio_decoding_at_first_use()
++    waiting = Audio.decode_example, Audio.encode_example
++    rows = [Dataset.from_parquet({path!r}) for _ in range(8)]
++    print(">", "torchcodec.decoders" in sys.modules)
++    with ThreadPoolExecutor(8) as pool:
++        print(">", {{len(clip["audio"]["array"]) for clip in pool.map(lambda r: r[0], rows)}})
++    print(">", Video.decode_example is stock[3], Audio.decode_example in waiting, Audio.encode_example in waiting)
++    print(">", audio_decode._ORIGINAL_ENCODE is stock[0])
++    print(">", len(waiting[0](Audio(), {{"bytes": open({path!r} + ".wav", "rb").read(), "path": None}})["array"]))
++    print(">", sorted(waiting[1](Audio(), "a.wav").items()))
++    """)
++    assert [line[2:] for line in out.splitlines() if line.startswith("> ")] == [
++        "False",
++        "{1600}",
++        "True False False",
++        "True",
++        "1600",
++        "[('bytes', None), ('path', 'a.wav')]",
++    ]
++
++
++def test_the_server_installs_it_before_anything_can_import_datasets():
++    main = (_BACKEND / "main.py").read_text(encoding = "utf-8")
++    assert main.index("utils.datasets.without_torch") < main.index("import functools")
+diff --git a/studio/backend/utils/datasets/audio_decode.py b/studio/backend/utils/datasets/audio_decode.py
+index 311e63203d..96550c048d 100644
+--- a/studio/backend/utils/datasets/audio_decode.py
++++ b/studio/backend/utils/datasets/audio_decode.py
+@@ -20,6 +20,9 @@ logger = get_logger(__name__)
+ _installed = False
+ _ORIGINAL_ENCODE = None
+ _install_lock = threading.Lock()
++# (feature, method) -> (the stand-in, the method it stands in for)
++_waiting: dict = {}
++_waiting_lock = threading.RLock()
+ 
+ 
+ def _token_for_url(path: str, token_per_repo_id: Optional[dict]) -> Any:
+@@ -329,7 +332,8 @@ def ensure_audio_decoding() -> bool:
+     with _install_lock:
+         if _installed:
+             return True
+-        _ORIGINAL_ENCODE = Audio.encode_example
++        waiting = _waiting.get((Audio, "encode_example"))
++        _ORIGINAL_ENCODE = waiting[1] if waiting else Audio.encode_example
+         # Behind the same account check as the decoder it replaces.
+         from utils.security.dataset_media import guard_decoder
+ 
+@@ -338,3 +342,45 @@ def ensure_audio_decoding() -> bool:
+         _installed = True
+     logger.info("torchcodec is unusable; decoding dataset audio with soundfile and PyAV")
+     return True
++
++
++def ensure_audio_decoding_at_first_use() -> None:
++    """ensure_audio_decoding, but only once a clip is read: torchcodec brings torch, which would stay in the server."""
++    try:
++        from datasets import config
++        from datasets.features import Audio, Video
++    except ImportError:
++        return
++    if _installed or "torch" in sys.modules or not hasattr(config, "TORCHCODEC_AVAILABLE"):
++        ensure_audio_decoding()
++        return
++    with _waiting_lock:
++        for feature in (Audio, Video):
++            for name in ("encode_example", "decode_example"):
++                if (feature, name) not in _waiting:
++                    method = getattr(feature, name)
++                    stand_in = _stand_in(method)
++                    _waiting[feature, name] = stand_in, method
++                    setattr(feature, name, stand_in)
++
++
++def _stand_in(method):
++    @functools.wraps(method)
++    def first(self, *args, **kwargs):
++        with _waiting_lock:
++            if _waiting:
++                _stop_waiting()
++        return first.use(self, *args, **kwargs)
++
++    return first
++
++
++def _stop_waiting() -> None:
++    before = {key: getattr(*key) for key in _waiting}
++    ensure_audio_decoding()
++    for key, (stand_in, method) in _waiting.items():
++        now = getattr(*key)
++        stand_in.use = method if now is before[key] else now
++        if now is stand_in:
++            setattr(*key, method)
++    _waiting.clear()
+diff --git a/studio/backend/utils/datasets/without_torch.py b/studio/backend/utils/datasets/without_torch.py
+new file mode 100644
+index 0000000000..1fed54eb0e
+--- /dev/null
++++ b/studio/backend/utils/datasets/without_torch.py
+@@ -0,0 +1,72 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++"""Lets the server read datasets without torch, which datasets imports with itself and which would then stay loaded."""
++
++import importlib.abc
++import os
++import sys
++
++_CONFIG = "datasets.config"
++_FORMATTING = "datasets.formatting"
++
++
++def _torch_is_there_once_loaded(config) -> None:
++    if "torch" in sys.modules or config.__dict__.get("TORCH_AVAILABLE") is not True:
++        return
++    del config.TORCH_AVAILABLE
++
++    def __getattr__(name):
++        if name == "TORCH_AVAILABLE":
++            return "torch" in sys.modules
++        raise AttributeError(f"module {_CONFIG!r} has no attribute {name!r}")
++
++    config.__getattr__ = __getattr__
++
++
++def _torch_formatter(*args, **kwargs):
++    from datasets.formatting.torch_formatter import TorchFormatter
++    return TorchFormatter(*args, **kwargs)
++
++
++def _offer_torch_format(formatting) -> None:
++    unavailable = getattr(formatting, "_FORMAT_TYPES_ALIASES_UNAVAILABLE", ())
++    if "torch" in unavailable and _torch_is_installed():
++        formatting._register_formatter(_torch_formatter, "torch", aliases = ["pt", "pytorch"])
++
++
++def _torch_is_installed() -> bool:
++    return "__getattr__" in vars(sys.modules[_CONFIG])
++
++
++_AFTER_IMPORT = {_CONFIG: _torch_is_there_once_loaded, _FORMATTING: _offer_torch_format}
++
++
++class _Finder(importlib.abc.MetaPathFinder):
++    def find_spec(
++        self,
++        name,
++        path,
++        target = None,
++    ):
++        if name not in _AFTER_IMPORT:
++            return None
++        others = (finder for finder in sys.meta_path if finder is not self)
++        found = (finder.find_spec(name, path, target) for finder in others)
++        spec = next((spec for spec in found if spec is not None), None)
++        if spec is not None and spec.loader is not None:
++            run = spec.loader.exec_module
++
++            def exec_module(module):
++                run(module)
++                _AFTER_IMPORT[name](module)
++
++            spec.loader.exec_module = exec_module
++        return spec
++
++
++def install() -> None:
++    """Without an effect on a process that loads torch first, as trainings do."""
++    if os.environ.get("UNSLOTH_STUDIO_TORCH_FACTS") == "0" or "datasets" in sys.modules:
++        return
++    if not any(isinstance(finder, _Finder) for finder in sys.meta_path):
++        sys.meta_path.insert(0, _Finder())

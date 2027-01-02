@@ -1,0 +1,781 @@
+diff --git a/studio/backend/core/training/parallel_plan.py b/studio/backend/core/training/parallel_plan.py
+index ba26bdfa48..4443085de2 100644
+--- a/studio/backend/core/training/parallel_plan.py
++++ b/studio/backend/core/training/parallel_plan.py
+@@ -131,8 +131,13 @@ def _distributed_backend(device: str) -> tuple[Optional[str], Optional[str]]:
+             f"Multi-process training needs NVIDIA or AMD GPUs (this host trains on {device}).",
+         )
+     try:
+-        import torch.distributed as dist
+-        if not dist.is_available() or not dist.is_nccl_available():
++        from utils.hardware import hardware as hw
++
++        nccl = hw.nccl_without_torch()
++        if nccl is None:
++            import torch.distributed as dist
++            nccl = dist.is_available() and dist.is_nccl_available()
++        if not nccl:
+             return None, (
+                 "This PyTorch build has no NCCL / RCCL, which multi-process training needs. "
+                 "Layer split still trains one model across several GPUs."
+@@ -248,8 +253,9 @@ def _host_available_gb() -> Optional[float]:
+ 
+ 
+ def _torch_version() -> tuple:
+-    torch = sys.modules.get("torch")
++    from utils.hardware.torch_facts import unloaded_torch
+     try:
++        torch = sys.modules.get("torch") or unloaded_torch()
+         major, minor = str(torch.__version__).split("+")[0].split(".")[:2]
+         return (int(major), int(minor))
+     except Exception:  # noqa: BLE001
+diff --git a/studio/backend/tests/test_attention_facts.py b/studio/backend/tests/test_attention_facts.py
+new file mode 100644
+index 0000000000..e12af747dc
+--- /dev/null
++++ b/studio/backend/tests/test_attention_facts.py
+@@ -0,0 +1,267 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++import json
++import os
++import subprocess
++import sys
++import threading
++import time
++from types import SimpleNamespace
++
++import pytest
++
++from core.training import parallel_plan
++from utils.hardware import attention_facts, hardware, torch_facts
++
++_FILES = {
++    "torch.__init__": """
++import os, time
++open(os.environ["HELPER_LOG"], "a").write("torch\\n")
++if os.environ.get("HELPER_BREAKS"):
++    raise ImportError("no torch today")
++time.sleep(float(os.environ.get("HELPER_SLEEPS", 0)))
++__version__ = "2.14.0+cu130"
++class cuda:
++    is_available, device_count = (lambda: True), (lambda: 2)
++""",
++    "torch.distributed": "is_available = is_nccl_available = lambda: True\n",
++    "transformers.__init__": """
++from .models.auto.configuration_auto import CONFIG_MAPPING
++class _Sdpa: _supports_sdpa = True
++class _Not: _supports_sdpa = False
++class AutoModelForCausalLM:
++    _model_mapping = {CONFIG_MAPPING["llama"]: _Sdpa, CONFIG_MAPPING["qwen3"]: _Sdpa, CONFIG_MAPPING["old"]: _Not}
++class AutoModel: _model_mapping = {}
++""",
++    "transformers.models.__init__": "",
++    "transformers.models.auto.__init__": "",
++    "transformers.models.auto.configuration_auto": """
++CONFIG_MAPPING = {name: type(name, (), {}) for name in ("llama", "qwen3", "old", "gpt_oss")}
++""",
++    "unsloth.__init__": "",
++    "unsloth.models.__init__": "",
++    "unsloth.models._utils": """
++def resolve_attention_implementation(model_class, config):
++    assert config.nested.heads == [{"a": 1}]
++    print("a greeting without a line end", end = "")
++    return {"": "eager", "text": "sdpa"}
++""",
++}
++
++_SERVER = """
++import json, sys, time
++sys.path[:] = json.loads(sys.argv[1])
++from utils.hardware import attention_facts, hardware
++attention_facts.unloaded_torch = lambda: True
++attention_facts.attention_from_a_helper(hardware._config_namespace({"model_type": "llama"}))
++print("HELPER", attention_facts._child.pid, flush = True)
++time.sleep(float(sys.argv[2]))
++"""
++
++
++@pytest.fixture
++def helper(monkeypatch, tmp_path):
++    for name, text in _FILES.items():
++        path = tmp_path / "site" / f"{name.replace('.', '/')}.py"
++        path.parent.mkdir(parents = True, exist_ok = True)
++        path.write_text(text)
++    log = tmp_path / "log"
++    log.write_text("")
++    monkeypatch.setenv("HELPER_LOG", str(log))
++    for name in ("UNSLOTH_COMPILE_DISABLE", "UNSLOTH_ENABLE_FLEX_ATTENTION"):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(sys, "path", [str(tmp_path / "site"), *sys.path])
++    for name in [n for n in sys.modules if n.partition(".")[0] in ("torch", "unsloth")]:
++        monkeypatch.delitem(sys.modules, name)
++    facts = SimpleNamespace(
++        __version__ = "2.14.0+cu130", cuda = SimpleNamespace(device_count = lambda: 2)
++    )
++    for module in (attention_facts, torch_facts, hardware):
++        monkeypatch.setattr(module, "unloaded_torch", lambda: facts)
++    for name, value in (
++        ("_TYPES", {}),
++        ("_ANSWERS", {}),
++        ("_child", None),
++        ("_helper_failed", False),
++    ):
++        monkeypatch.setattr(attention_facts, name, value)
++    monkeypatch.setattr(attention_facts, "_REST_S", 60)
++    monkeypatch.setattr(hardware, "_HELPER_CONFIRMED_GENERATION", None)
++    monkeypatch.setattr(torch_facts, "_NCCL", None)
++    yield SimpleNamespace(
++        facts = facts, started = lambda: log.read_text().count("torch"), ask = _ask, log = log
++    )
++    if attention_facts._rest is not None:
++        attention_facts._rest.cancel()
++    if attention_facts._child is not None:
++        attention_facts._child.kill()
++        attention_facts._child.communicate()
++
++
++def _ask(model_type, **more):
++    return attention_facts.attention_from_a_helper(
++        hardware._config_namespace({"model_type": model_type, **more})
++    )
++
++
++def test_one_helper_answers_every_model_and_repeats_come_from_the_cache(helper):
++    assert helper.ask("llama") == "sdpa"
++    assert helper.ask("gpt_oss") == "flex_attention"
++    assert helper.ask("a_new_custom_model", auto_map = {"AutoConfig": "theirs.Config"}) == "eager"
++    assert helper.ask("old", nested = {"heads": [{"a": 1}]}, _attn_implementation = "é\n") == "sdpa"
++    assert helper.started() == 1 and "torch" not in sys.modules
++    attention_facts._child.kill()
++    assert helper.ask("llama") == "sdpa"
++    assert helper.started() == 1
++
++
++def test_the_helper_ends_at_rest_and_later_models_need_no_second_one(helper, monkeypatch):
++    monkeypatch.setattr(attention_facts, "_REST_S", 0.1)
++    assert helper.ask("llama") == "sdpa"
++    for _ in range(600):
++        if attention_facts._TYPES:
++            break
++        time.sleep(0.05)
++    assert attention_facts._child is None
++    assert (helper.ask("qwen3"), helper.ask("not_registered")) == ("sdpa", "eager")
++    assert helper.ask("qwen3", vocab_size = 7) == "sdpa"
++    assert helper.started() == 1
++
++
++def test_two_requests_at_once_share_one_helper(helper, monkeypatch):
++    monkeypatch.setenv("HELPER_SLEEPS", "0.5")
++    answers = []
++    threads = [
++        threading.Thread(target = lambda: answers.append(helper.ask("llama"))) for _ in range(6)
++    ]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join(60)
++    assert answers == ["sdpa"] * 6 and helper.started() == 1
++
++
++def test_a_changed_setting_is_asked_again(helper, monkeypatch):
++    assert helper.ask("gpt_oss") == "flex_attention"
++    monkeypatch.setenv("UNSLOTH_ENABLE_FLEX_ATTENTION", "0")
++    assert helper.ask("gpt_oss", nested = {"heads": [{"a": 1}]}) == "sdpa"
++    monkeypatch.delenv("UNSLOTH_ENABLE_FLEX_ATTENTION")
++    assert helper.ask("gpt_oss") == "flex_attention"
++    assert helper.started() == 2
++
++
++@pytest.mark.parametrize("fault", ["breaks", "late", "core raises"])
++def test_a_helper_that_fails_or_is_late_leaves_the_answer_to_the_server(helper, monkeypatch, fault):
++    if fault == "breaks":
++        monkeypatch.setenv("HELPER_BREAKS", "1")
++    if fault == "late":
++        monkeypatch.setenv("HELPER_SLEEPS", "60")
++        monkeypatch.setattr(attention_facts, "_TIMEOUT_S", 2)
++    began = time.monotonic()
++    assert helper.ask("old") is None  # "old" has no `nested`, so the Core stand-in raises
++    assert time.monotonic() - began < 50
++    assert helper.ask("llama") is None
++    assert helper.started() <= 1
++
++
++def test_the_server_answers_itself_where_it_did(helper, monkeypatch):
++    with monkeypatch.context() as patch:
++        patch.setattr(attention_facts, "unloaded_torch", lambda: None)
++        assert helper.ask("llama") is None
++    with monkeypatch.context() as patch:
++        patch.setitem(sys.modules, "unsloth.models._utils", SimpleNamespace())
++        assert helper.ask("llama") is None
++    config = SimpleNamespace(model_type = "llama", dtype = object())
++    assert attention_facts.attention_from_a_helper(config) is None
++    assert helper.started() == 0
++
++
++def test_files_in_the_folder_the_server_was_started_from_do_not_run(helper, monkeypatch, tmp_path):
++    for name in ("json.py", "torch.py"):
++        (tmp_path / name).write_text("raise SystemExit('ran a file of the user')")
++    monkeypatch.chdir(tmp_path)
++    monkeypatch.setattr(sys, "path", ["", *sys.path])
++    assert helper.ask("llama") == "sdpa"
++
++
++@pytest.mark.parametrize("killed", [True, False])
++def test_the_helper_ends_with_the_server(helper, killed):
++    psutil = pytest.importorskip("psutil")
++    server = subprocess.Popen(
++        [sys.executable, "-c", _SERVER, json.dumps(sys.path), "600" if killed else "0"],
++        stdout = subprocess.PIPE,
++        text = True,
++    )
++    try:
++        line = next(x for x in server.stdout if x.startswith("HELPER"))
++        try:
++            child = psutil.Process(int(line.split()[1]))
++        except psutil.NoSuchProcess:
++            child = None
++        assert child is not None or not killed
++    finally:
++        if killed:
++            server.kill()
++        server.wait(60)
++        server.stdout.close()
++    if child is not None:
++        try:
++            child.wait(30)
++        except psutil.TimeoutExpired:
++            child.kill()
++            pytest.fail("the helper outlived the server")
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "several cards train together on Linux only")
++def test_with_several_cards_one_helper_confirms_torch_nccl_and_the_plan(helper):
++    assert parallel_plan._distributed_backend("cuda") == ("nccl", None)
++    assert parallel_plan._torch_version() == (2, 14)
++    assert hardware._torch_confirms_in_a_helper()
++    assert helper.ask("llama") == "sdpa"
++    assert helper.started() == 1 and "torch" not in sys.modules
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "several cards train together on Linux only")
++def test_a_start_long_after_the_train_page_opened_needs_no_second_helper(helper, monkeypatch):
++    monkeypatch.setattr(attention_facts, "_REST_S", 0.1)
++    assert hardware._torch_confirms_in_a_helper()
++    for _ in range(600):
++        if attention_facts._TYPES:
++            break
++        time.sleep(0.05)
++    assert attention_facts._child is None
++    assert helper.ask("llama") == "sdpa" and helper.started() == 1
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "several cards train together on Linux only")
++@pytest.mark.parametrize("said, loads", [(True, False), (False, False), (None, True)])
++def test_nccl_is_asked_of_torch_itself_only_when_the_helper_cannot_say(monkeypatch, said, loads):
++    asked = []
++    dist = SimpleNamespace(
++        is_available = lambda: asked.append(1) or True, is_nccl_available = lambda: True
++    )
++    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(distributed = dist))
++    monkeypatch.setitem(sys.modules, "torch.distributed", dist)
++    monkeypatch.setattr(hardware, "nccl_without_torch", lambda: said)
++    backend, reason = parallel_plan._distributed_backend("cuda")
++    assert bool(asked) is loads
++    assert (backend, reason is None) == (("nccl", True) if said is not False else (None, False))
++
++
++def test_the_helper_never_holds_the_path_secret_and_keeps_configs_out_of_its_command(
++    helper, monkeypatch
++):
++    from utils.native_path_leases import LEASE_SECRET_ENV
++
++    monkeypatch.setenv(LEASE_SECRET_ENV, "secret")
++    seen, popen = {}, attention_facts.subprocess.Popen
++
++    def start(command, **kwargs):
++        seen.update(command = command, env = kwargs["env"])
++        return popen(command, **kwargs)
++
++    monkeypatch.setattr(attention_facts.subprocess, "Popen", start)
++    assert helper.ask("llama", name = "my private model") == "sdpa"
++    assert LEASE_SECRET_ENV not in seen["env"] and LEASE_SECRET_ENV in os.environ
++    assert "private" not in json.dumps(seen["command"])
+diff --git a/studio/backend/tests/test_gpu_estimate_without_core.py b/studio/backend/tests/test_gpu_estimate_without_core.py
+index 76bad437b6..02b62a486a 100644
+--- a/studio/backend/tests/test_gpu_estimate_without_core.py
++++ b/studio/backend/tests/test_gpu_estimate_without_core.py
+@@ -45,10 +45,12 @@ hw._mask_names_cuda_ordinals = lambda spec: False
+ hw._with_mig_instance_memory = lambda devices: devices
+ hw.get_visible_gpu_utilization = lambda: {
+     "devices": [{"index": i, "vram_total_gb": 24.0, "vram_used_gb": 2.0 - i} for i in range(CARDS)]}
++files_answer = hw.unloaded_torch() is not None
+ ids, meta = hw.prepare_gpu_selection(
+     None, model_name = "unsloth/test", training_type = "LoRA/QLoRA", batch_size = 2, max_seq_length = 2048)
+ print("RESULT" + json.dumps(
+-    [ids, meta["selection_mode"], meta["attention_implementation"], "unsloth" in sys.modules]))
++    [ids, meta["selection_mode"], meta["attention_implementation"], "unsloth" in sys.modules,
++     files_answer and "torch" in sys.modules]))
+ """
+ )
+ 
+@@ -204,11 +206,11 @@ def _need_core():
+ @pytest.mark.parametrize("cards", [1, 2])
+ def test_auto_selection_leaves_core_out_of_the_server(cards, model_type, attention):
+     pytest.importorskip("transformers.models.gpt_oss")
+-    ids, mode, priced_as, core_imported = _run(_START, str(cards), model_type)
++    ids, mode, priced_as, core_imported, torch_imported = _run(_START, str(cards), model_type)
+     assert ids == [cards - 1]  # the card with the most free memory
+     assert mode == "auto"
+     assert priced_as == attention
+-    assert not core_imported
++    assert not core_imported and not torch_imported
+ 
+ 
+ def test_the_answer_without_core_prices_as_core_does_for_every_model_type():
+diff --git a/studio/backend/utils/hardware/attention_facts.py b/studio/backend/utils/hardware/attention_facts.py
+new file mode 100644
+index 0000000000..354cdd44d8
+--- /dev/null
++++ b/studio/backend/utils/hardware/attention_facts.py
+@@ -0,0 +1,238 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++"""Asks a helper process which attention an estimate is priced with, so that torch stays out of the server."""
++
++from __future__ import annotations
++
++from importlib.metadata import PackageNotFoundError, version
++import json
++import os
++import subprocess
++import sys
++import threading
++from types import SimpleNamespace
++from typing import Any, Callable, Optional
++
++from .torch_facts import _TORCH_SAYS, unloaded_torch
++
++_TIMEOUT_S = 120
++_REST_S = 30
++_PACKAGES = ("torch", "transformers", "unsloth", "unsloth_zoo", "flash_attn")
++_ENV_THAT_MATTERS = ("UNSLOTH_", "CUDA_", "NVIDIA_", "TORCH", "PYTORCH_", "TRANSFORMERS_", "USE_")
++_ENV_THAT_FLICKERS = ("UNSLOTH_IS_PRESENT", "UNSLOTH_ZOO_DISABLE_GPU_INIT")
++_COMMON_TYPES = tuple(
++    """llama mistral mistral3 ministral3 mixtral qwen2 qwen2_vl qwen2_5_vl qwen3 qwen3_moe qwen3_next
++    qwen3_vl qwen3_vl_moe qwen3_5 qwen3_5_text qwen3_5_moe qwen3_5_moe_text gemma gemma2 gemma3
++    gemma3_text gemma4 gemma4_text phi3 glm4 glm4_moe glm4_moe_lite glm_ocr gpt_oss granite
++    granitemoehybrid lfm2 nemotron_h olmo2 olmo3 smollm3 deepseek_v2 deepseek_v3 cohere2 whisper
++    paddleocr_vl""".split()
++)
++
++_LOCK = threading.Lock()
++_TYPES: dict = {}
++_ANSWERS: dict = {}
++_child: Optional[subprocess.Popen] = None
++_child_situation: Optional[tuple] = None
++_rest: Optional[threading.Timer] = None
++_helper_failed = False
++
++# `-c` puts the user's folder first on sys.path, where their own json.py would win.
++_SCRIPT = f"""
++import sys
++sys.path[:] = [entry for entry in sys.path if entry]
++import json
++sys.path[:] = json.loads(sys.stdin.readline())
++import torch
++from utils.hardware import attention_facts
++{_TORCH_SAYS}
++attention_facts.answer_questions(torch_says)
++"""
++
++
++def _version(package: str) -> Optional[str]:
++    try:
++        return version(package)
++    except PackageNotFoundError:
++        return None
++
++
++def _situation() -> tuple:
++    env = sorted(
++        item
++        for item in os.environ.items()
++        if item[0].startswith(_ENV_THAT_MATTERS) and item[0] not in _ENV_THAT_FLICKERS
++    )
++    return tuple(env), tuple(map(_version, _PACKAGES))
++
++
++def _plain(value: Any) -> dict:
++    if type(value) is not SimpleNamespace:
++        raise TypeError("not from a config.json")
++    return vars(value)
++
++
++def _known(situation: tuple, config: Any, text: str) -> Optional[str]:
++    from . import hardware
++
++    types, model_type = _TYPES.get(situation), getattr(config, "model_type", None)
++    if types is not None and isinstance(model_type, str):
++        registered = model_type in types["registered"]
++        if not registered or model_type in types["sdpa"]:
++            answer = hardware._attention_impl_without_core(
++                config,
++                SimpleNamespace(_supports_sdpa = types["sdpa"].get(model_type)),
++                registered = registered,
++            )
++            if answer is not None:
++                return answer
++    return _ANSWERS.get((situation, text))
++
++
++def attention_from_a_helper(config: Any) -> Optional[str]:
++    global _helper_failed
++    if _helper_failed or "unsloth.models._utils" in sys.modules or unloaded_torch() is None:
++        return None
++    try:
++        text = json.dumps(config, default = _plain)
++    except (TypeError, ValueError):
++        return None
++    situation = _situation()
++    answer = _known(situation, config, text)
++    if answer is not None:
++        return answer
++    with _LOCK:
++        answer = _known(situation, config, text)
++        if answer is not None or _helper_failed:
++            return answer
++        try:
++            answer = json.loads(_ask(situation, text, "ATTENTION ").removeprefix("ATTENTION "))
++        except (OSError, ValueError):
++            _helper_failed = True
++            return None
++        if len(_ANSWERS) >= 256:
++            _ANSWERS.clear()
++        _ANSWERS[situation, text] = answer
++        return answer
++
++
++def torch_says_in_the_helper() -> str:
++    with _LOCK:
++        try:
++            return _ask(_situation(), '"torch"', "TORCH ", "NCCL ")
++        except (OSError, ValueError):
++            return ""
++
++
++def _ask(situation: tuple, question: str, *starts: str) -> str:
++    """Call with _LOCK held."""
++    global _child, _child_situation, _rest
++    if _rest is not None:
++        _rest.cancel()
++    if _child is not None and (_child_situation != situation or _child.poll() is not None):
++        _let_go()
++    if _child is None:
++        _child, _child_situation = _start(), situation
++    late = threading.Timer(_TIMEOUT_S, _child.kill)
++    late.daemon = True
++    late.start()
++    lines: list = []
++    try:
++        _child.stdin.write(question + "\n")
++        _child.stdin.flush()
++        for start in starts:
++            line = next((x for x in iter(_child.stdout.readline, "") if x.startswith(start)), None)
++            if line is None:
++                raise ValueError("the helper ended without an answer")
++            lines.append(line)
++    except BaseException:
++        _child.kill()
++        _let_go()
++        raise
++    finally:
++        late.cancel()
++    _rest = threading.Timer(_REST_S, _end_of_rest, (_child,))
++    _rest.daemon = True
++    _rest.start()
++    return "".join(lines)
++
++
++def _start() -> subprocess.Popen:
++    from utils.child_stdio import utf8_child_env
++    from utils.native_path_leases import child_env_without_native_path_secret
++    from utils.subprocess_compat import windows_hidden_subprocess_kwargs
++
++    child = subprocess.Popen(
++        [sys.executable, "-c", _SCRIPT],
++        stdin = subprocess.PIPE,
++        stdout = subprocess.PIPE,
++        stderr = subprocess.DEVNULL,
++        text = True,
++        encoding = "utf-8",
++        errors = "replace",
++        env = child_env_without_native_path_secret(utf8_child_env()),
++        **windows_hidden_subprocess_kwargs(),
++    )
++    child.stdin.write(json.dumps([entry for entry in sys.path if entry]) + "\n")
++    return child
++
++
++def _end_of_rest(child: subprocess.Popen) -> None:
++    with _LOCK:
++        if _child is child:
++            _let_go()
++
++
++def _let_go() -> None:
++    global _child
++    child, situation, _child = _child, _child_situation, None
++    threading.Thread(
++        target = _last_words, args = (child, situation), name = "attention-helper", daemon = True
++    ).start()
++
++
++def _last_words(child: subprocess.Popen, situation: tuple) -> None:
++    try:
++        said, _ = child.communicate('"types"\n', timeout = _TIMEOUT_S)
++        types = next((x for x in said.splitlines() if x.startswith("TYPES ")), None)
++        if types is not None:
++            _TYPES.clear()
++            _TYPES[situation] = json.loads(types.removeprefix("TYPES "))
++    except (OSError, ValueError, subprocess.TimeoutExpired):
++        child.kill()
++        child.wait()
++
++
++def answer_questions(torch_says: Callable[[], None]) -> None:
++    from . import hardware
++    asked = set()
++    for line in sys.stdin:
++        question = json.loads(line)
++        if question == "types":
++            # Once Core is loaded, it may have changed what the classes say.
++            if "unsloth" not in sys.modules:
++                print("\nTYPES " + json.dumps(_types(asked)), flush = True)
++            return
++        if question == "torch":
++            torch_says()
++            _model_class("llama")  # has Transformers ready for the plan that follows
++            continue
++        config = hardware._config_namespace(question)
++        asked.add(getattr(config, "model_type", None))
++        attention = hardware._determine_attention_impl_for_gpu_estimate(config)
++        print("\nATTENTION " + json.dumps(str(attention)), flush = True)
++
++
++def _model_class(model_type: str) -> Any:
++    from . import hardware
++    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++    return hardware._model_class_for_gpu_estimate(CONFIG_MAPPING[model_type])
++
++
++def _types(asked: set) -> dict:
++    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++    sdpa = {
++        name: getattr(_model_class(name), "_supports_sdpa", None) is True
++        for name in asked.union(_COMMON_TYPES)
++        if name in CONFIG_MAPPING
++    }
++    return {"registered": list(CONFIG_MAPPING.keys()), "sdpa": sdpa}
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index fcc9949988..b7efd3bb20 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -25,7 +25,8 @@ from pathlib import Path, PureWindowsPath
+ from typing import Any, Callable, Collection, Dict, Optional
+ 
+ from . import gpu_sensors
+-from .torch_facts import torch_agrees_in_a_helper, torch_facts, unloaded_torch
++from .attention_facts import attention_from_a_helper
++from .torch_facts import helper_said_nccl, torch_agrees_in_a_helper, torch_facts, unloaded_torch
+ 
+ logger = get_logger(__name__)
+ 
+@@ -1921,6 +1922,12 @@ def _torch_confirms_in_a_helper() -> bool:
+         return True
+ 
+ 
++def nccl_without_torch() -> Optional[bool]:
++    if unloaded_torch() is None or not _torch_confirms_in_a_helper():
++        return None
++    return helper_said_nccl()
++
++
+ def confirm_torch(load: bool = False) -> None:
+     ensure_hardware_detected()
+     if _VERDICT_FROM_TORCH_FILES and (load or not _torch_confirms_in_a_helper()):
+@@ -7550,6 +7557,12 @@ def _stored_checkpoint_bytes(model_name: str, hf_token: Optional[str] = None) ->
+     return None
+ 
+ 
++def _config_namespace(value):
++    if isinstance(value, dict):
++        return types.SimpleNamespace(**{k: _config_namespace(v) for k, v in value.items()})
++    return value
++
++
+ def _load_config_for_gpu_estimate(model_name: str, hf_token: Optional[str] = None):
+     # Read raw config.json so auto_map Python never runs.
+     try:
+@@ -7559,12 +7572,7 @@ def _load_config_for_gpu_estimate(model_name: str, hf_token: Optional[str] = Non
+         if cfg is None:
+             return None
+ 
+-        def _to_ns(d):
+-            if isinstance(d, dict):
+-                return types.SimpleNamespace(**{k: _to_ns(v) for k, v in d.items()})
+-            return d
+-
+-        return _to_ns(cfg)
++        return _config_namespace(cfg)
+     except Exception as e:
+         tier = "default"
+         needed = None
+@@ -7609,7 +7617,25 @@ def _attention_impl_without_core(config, model_class, registered: bool) -> Optio
+     return None
+ 
+ 
++def _model_class_for_gpu_estimate(config_class):
++    from transformers import AutoModel, AutoModelForCausalLM
++    for auto_model in (AutoModelForCausalLM, AutoModel):
++        mapping = getattr(auto_model, "_model_mapping", None)
++        if mapping is None:
++            continue
++        try:
++            if config_class in mapping:
++                return mapping[config_class]
++        except Exception:
++            continue
++    return None
++
++
+ def _determine_attention_impl_for_gpu_estimate(config) -> str:
++    answer = attention_from_a_helper(config)
++    if answer is not None:
++        return answer
++
+     # On Windows ROCm torch._C._distributed_c10d will not import, so stub it first.
+     if sys.platform == "win32" and IS_ROCM:
+ 
+@@ -7655,23 +7681,11 @@ def _determine_attention_impl_for_gpu_estimate(config) -> str:
+     except ImportError:
+         pass
+ 
+-    from transformers import AutoModel, AutoModelForCausalLM
+     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+ 
+     model_type = getattr(config, "model_type", None)
+     config_class = CONFIG_MAPPING[model_type] if model_type in CONFIG_MAPPING else config.__class__
+-
+-    model_class = None
+-    for auto_model in (AutoModelForCausalLM, AutoModel):
+-        mapping = getattr(auto_model, "_model_mapping", None)
+-        if mapping is None:
+-            continue
+-        try:
+-            if config_class in mapping:
+-                model_class = mapping[config_class]
+-                break
+-        except Exception:
+-            continue
++    model_class = _model_class_for_gpu_estimate(config_class)
+ 
+     # Importing Core is heavy and sets env vars; Windows ROCm always imports it, as a failed import means eager.
+     if "unsloth.models._utils" not in sys.modules and not (sys.platform == "win32" and IS_ROCM):
+diff --git a/studio/backend/utils/hardware/torch_facts.py b/studio/backend/utils/hardware/torch_facts.py
+index f3e6746736..c01c3c0f66 100644
+--- a/studio/backend/utils/hardware/torch_facts.py
++++ b/studio/backend/utils/hardware/torch_facts.py
+@@ -62,39 +62,70 @@ def unloaded_torch() -> Optional[Any]:
+     )
+ 
+ 
++_TORCH_SAYS = """
++def torch_says():
++    import json, torch
++    cuda, xpu = torch.cuda.is_available(), getattr(torch, "xpu", None)
++    print("TORCH " + json.dumps([torch.__version__, cuda, torch.cuda.device_count() if cuda else 0, bool(xpu and xpu.is_available())]))
++    try:
++        import torch.distributed as dist
++        nccl = bool(dist.is_available() and dist.is_nccl_available())
++    except Exception:
++        nccl = None
++    print("NCCL " + json.dumps(nccl), flush = True)
++"""
+ # `-c` puts the user's folder first on sys.path, where their own json.py or torch/ would win.
+-_ASK_TORCH_SCRIPT = """
++_ASK_TORCH_SCRIPT = f"""
+ import sys
+ sys.path[:] = [entry for entry in sys.path if entry]
+-import json, torch
+-cuda, xpu = torch.cuda.is_available(), getattr(torch, "xpu", None)
+-print("TORCH " + json.dumps([torch.__version__, cuda, torch.cuda.device_count() if cuda else 0, bool(xpu and xpu.is_available())]))
++{_TORCH_SAYS}
++torch_says()
+ """
++_NCCL: Optional[bool] = None
++
++
++def helper_said_nccl() -> Optional[bool]:
++    return _NCCL
+ 
+ 
+ def torch_agrees_in_a_helper(facts: Any) -> bool:
+     """Import torch in a process of its own, so that the server does not keep its 150 to 500 MB."""
++    global _NCCL
++    _NCCL = None
++    count = facts.cuda.device_count()
++    try:
++        said = {}
++        for line in _ask_torch(stays = count > 1 and sys.platform == "linux").splitlines():
++            about, _, answer = line.partition(" ")
++            if about in ("TORCH", "NCCL"):
++                said[about] = json.loads(answer)
++    except (OSError, subprocess.SubprocessError, ValueError):
++        return False
++    if said.get("TORCH") != [facts.__version__, count > 0, count, False]:
++        return False
++    _NCCL = said.get("NCCL")
++    return True
++
++
++def _ask_torch(stays: bool) -> str:
+     from utils.child_stdio import utf8_child_env
+     from utils.native_path_leases import child_env_without_native_path_secret
+     from utils.subprocess_compat import windows_hidden_subprocess_kwargs
+ 
+-    try:
+-        child = subprocess.run(
+-            [sys.executable, "-c", _ASK_TORCH_SCRIPT],
+-            capture_output = True,
+-            text = True,
+-            encoding = "utf-8",
+-            errors = "replace",
+-            timeout = 120,
+-            env = utf8_child_env(child_env_without_native_path_secret()),
+-            **windows_hidden_subprocess_kwargs(),
+-        )
+-        answer = next(line for line in child.stdout.splitlines() if line.startswith("TORCH "))
+-        said = json.loads(answer.removeprefix("TORCH "))
+-    except (OSError, subprocess.TimeoutExpired, StopIteration, ValueError):
+-        return False
+-    count = facts.cuda.device_count()
+-    return child.returncode == 0 and said == [facts.__version__, count > 0, count, False]
++    if stays:
++        from .attention_facts import torch_says_in_the_helper
++        return torch_says_in_the_helper()
++    child = subprocess.run(
++        [sys.executable, "-c", _ASK_TORCH_SCRIPT],
++        capture_output = True,
++        text = True,
++        encoding = "utf-8",
++        errors = "replace",
++        timeout = 120,
++        env = utf8_child_env(child_env_without_native_path_secret()),
++        **windows_hidden_subprocess_kwargs(),
++    )
++    return child.stdout if child.returncode == 0 else ""
+ 
+ 
+ def torch_facts() -> Any:
