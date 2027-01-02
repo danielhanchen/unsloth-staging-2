@@ -990,11 +990,11 @@ def test_gemma_on_12gb_groups_its_prompts_only_with_the_larger_reserve(tmp_path)
     def card(free, *extra, **env):
         return dict(pin_oi_lib = True, free_mib = free, total_mib = 12178, extra_args = extra, env = env)
 
-    on, off = ("896", "all", "288"), ("896", None, "304")
+    on, off = ("896", "all", "288"), ("896", None, None)
     want = {
         "ub1536": (card(11278), on),
         "ub1120": (card(10778), on),
-        "ub2048": (card(11728), off),
+        "ub2048": (card(11728), ("896", None, "304")),
         "slots4": (card(11278, "--parallel", "4"), off),
         "ft_arg": (card(11278, "--fit-target", "512"), ("512", None, None)),
         "ft_env": (card(11278, LLAMA_ARG_FIT_TARGET = "512"), ("512", None, None)),

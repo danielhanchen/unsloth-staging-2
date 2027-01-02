@@ -35,7 +35,8 @@ RTX4080 = _card("RTX 4080", "8.9", 16376, 15900, ctx = 262144)
 BUSY = {"free_mib": 11420, "cuda_free_mib": 11900, "cuda_sm_count": 28}
 # system, model, card, the floor
 CASES = {
-    "8gb": ("linux", GEMMA, RTX3070, "304"),
+    "8gb_pieces_of_1120": ("linux", GEMMA, RTX3070, "304"),
+    "12gb_pieces_of_512": ("linux", GEMMA, {**RTX3060, "n_ubatch": 512}, "304"),
     "10gb": ("linux", GEMMA, RTX3080, "304"),
     "12gb": ("linux", GEMMA, RTX3060, "304"),
     "typed_ctx": ("linux", GEMMA, {**RTX3060, "ctx": 131072, "n_parallel": 1}, "304"),
@@ -44,6 +45,8 @@ CASES = {
     "qwen35_10gb": ("linux", QWEN35, {**RTX3080, "disable_vision": True}, "304"),
     "qwen35_16gb": ("linux", QWEN35, {**RTX4080, "ctx": 0}, "304"),
     # No expert cache, a launch that has a limit, and values set by hand: as before.
+    "pieces_of_1536": ("linux", GEMMA, {**RTX3060, "n_ubatch": 1536}, ""),
+    "qwen35_pieces_of_1024": ("linux", QWEN35, {**RTX3060, "n_ubatch": 1024}, ""),
     "has_one": ("linux", GEMMA, RTX4080, ""),
     "qwen36": ("linux", QWEN36, RTX3060, ""),
     "windows": ("win", GEMMA, {**RTX3060, **BUSY}, ""),

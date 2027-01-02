@@ -10192,6 +10192,8 @@ def _windows_prompt_floor(
 _MOE_PROMPT_FLOOR_ENV = "UNSLOTH_MOE_PROMPT_FLOOR"
 # The masks of two prompt pieces grow with the chat, 32 to 48 MiB per 4096 tokens. llama.cpp let them take all but 128 MiB.
 _MOE_PROMPT_FLOOR_MIB = 304
+# Measured piece sizes (--ubatch-size): prompts kept at least 0.97x of their speed.
+_MOE_PROMPT_FLOOR_UB = {"gemma": ("512", "896", "1024", "1120", "2048"), "qwen": ("2048",)}
 
 
 def _moe_prompt_floor(
@@ -10202,13 +10204,17 @@ def _moe_prompt_floor(
 ) -> Optional[int]:
     """MiB that prompt groups leave free on an NVIDIA card under Linux: Gemma 4 26B and Qwen3.5 35B."""
     model = _model_file_name(_last_flag_value(cmd, frozenset({"-m", "--model"})))
+    typed = _last_flag_value(cmd, frozenset(_UBATCH_FLAGS))
+    pieces = typed or env.get("LLAMA_ARG_UBATCH") or "512"
     if (
         sys.platform == "win32"
         or _is_wsl()
         or not (
             arch in _GEMMA4_ARCHS
+            and pieces in _MOE_PROMPT_FLOOR_UB["gemma"]
             or arch == _QWEN35_MOE_ARCH
             and model.startswith("qwen3.5-35b-a3b-")
+            and pieces in _MOE_PROMPT_FLOOR_UB["qwen"]
         )
         or _moe_switch(_MOE_PROMPT_FLOOR_ENV) == "off"
         or not _moe_cache_on(cmd, env)
