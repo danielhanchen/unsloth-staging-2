@@ -376,6 +376,7 @@ def test_rocm_fp16_qwen_encodes_with_fp8_storage(tmp_path, monkeypatch, hosted):
 
 
 def test_an_fp8_conv_on_the_mapped_route_is_widened():
+    pytest.importorskip("diffusers")
     from core.inference.diffusion_small_host import prepare_streamed_encoder_
 
     layers = torch.nn.Sequential(

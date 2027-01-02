@@ -205,6 +205,7 @@ def _threaded_load(
     copies = None,
 ):
     _stub_apply_memory_plan(monkeypatch, video_mod, policy = "group")
+    monkeypatch.setattr(video_mod.hub_reachability, "stop_if_silent", lambda: None)
     monkeypatch.setenv("UNSLOTH_DIFFUSION_SDPA_PIN", "0")
     monkeypatch.setattr(diffusion_memory, "_pin_budget_mib", lambda: 64 << 10)
     monkeypatch.delenv(SWITCH, raising = False)

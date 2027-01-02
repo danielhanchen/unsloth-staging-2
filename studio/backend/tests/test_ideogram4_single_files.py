@@ -196,7 +196,6 @@ def _leftover_marks(state: dict) -> dict:
 
 @pytest.fixture(scope = "module")
 def tiny(tmp_path_factory):
-    import diffusers
     from safetensors.torch import save_file
     from test_diffusion_ideogram4_6 import (
         _TINY,
@@ -208,6 +207,8 @@ def tiny(tmp_path_factory):
 
     _require_diffusers()
     _require_qwen3_vl()
+    import diffusers
+
     tmod, pmod = _vendored()
     root = tmp_path_factory.mktemp("ideogram4")
     pipe = _tiny_pipeline(pmod, tmod)

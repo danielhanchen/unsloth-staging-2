@@ -54,6 +54,7 @@ def _swallowed_error():
 @pytest.fixture
 def load(fake_runtime, monkeypatch):  # noqa: F811
     _stub_apply_memory_plan(monkeypatch, video_mod, policy = "group")
+    monkeypatch.setattr(video_mod.hub_reachability, "stop_if_silent", lambda: None)
     # The pin asks torch.compiler; the stand-in lacks it.
     monkeypatch.setenv("UNSLOTH_DIFFUSION_SDPA_PIN", "0")
     placed = video_mod.apply_memory_plan
