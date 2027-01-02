@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""An export with several quants is one row named by one file: the picked quant must open its own file."""
-
 from __future__ import annotations
 
 import asyncio
@@ -56,8 +54,6 @@ def _export(
 
 
 def _row():
-    """The id and the quants that the picker shows."""
-
     async def scan():
         rows = await models_route.scan_loras(
             outputs_dir = str(storage_roots.outputs_root()),
@@ -81,7 +77,6 @@ def _row():
 
 @pytest.fixture
 def server(monkeypatch):
-    """The start of llama-server is replaced; it keeps what it was told to open."""
     backend = inf.LlamaCppBackend()
     opened = []
 
@@ -100,7 +95,6 @@ def server(monkeypatch):
         return True
 
     monkeypatch.setattr(inf.LlamaCppBackend, "load_model", start)
-    # Settings never differ here, so the file alone decides whether the running model is reused.
     monkeypatch.setattr(
         inf.LlamaCppBackend,
         "adopt_load_intent_if_matched",
@@ -134,11 +128,9 @@ def test_the_picked_quant_is_the_file_that_opens(server, folder):
         answer = _load(row, quant)
         file = Path(server.backend.gguf_path).name
         assert (file, answer.gguf_variant) == (quants[quant], quant)
-        # The name that apps see is the build that answers; the row keeps its id.
         assert inf._llama_public_model_id(server.backend) == f"Brush.{quant}"
         assert answer.display_name == f"Brush.{quant}"
         assert answer.model == row
-        # The memory estimate sizes the same file.
         estimate, size = models_route._resolve_quant_gguf(row, quant, True)
         assert (Path(estimate).name, size) == (quants[quant], Path(estimate).stat().st_size)
         assert inf._resolve_target_gguf_file(row, quant) == server.backend.gguf_path
@@ -146,7 +138,6 @@ def test_the_picked_quant_is_the_file_that_opens(server, folder):
     again = _load(row, "Q8_0")
     assert (again.status, again.display_name) == ("already_loaded", "Brush.Q8_0")
     assert server.opened == ["Brush.Q8_0.gguf", "Brush.Q4_K_M.gguf", "Brush.Q8_0.gguf"]
-    # The file alone means that file, also while the build beside it runs under the same id.
     _load(row, None)
     assert server.opened[-1] == Path(row).name == "Brush.Q4_K_M.gguf"
 
@@ -316,7 +307,6 @@ def test_running_server_reuse_and_residency_track_the_loaded_file(server):
     assert q8_val.resident is True
     assert q4_val.resident is False
 
-    # Adding a previously absent quant must reload instead of reusing the earlier fallback.
     _load(row, "BF16")
     assert Path(server.backend.gguf_path).name == "Brush.Q4_K_M.gguf"
     (out / "Brush.BF16.gguf").write_bytes(_HEADER + b"\0" * 512)

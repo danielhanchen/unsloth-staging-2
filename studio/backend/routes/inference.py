@@ -11653,7 +11653,6 @@ async def _wait_for_model_switch_idle(
 
 
 def _llama_named_file(llama_backend) -> Optional[str]:
-    """The model identifier, or the picked build when an export's row holds the file beside it."""
     identifier = getattr(llama_backend, "model_identifier", None)
     served = getattr(llama_backend, "gguf_path", None)
     if (

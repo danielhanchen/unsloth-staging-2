@@ -3485,7 +3485,6 @@ def _resolve_quant_gguf(repo_id: str, quant: str, is_local: bool) -> tuple[Optio
             raw = Path(repo_id).expanduser()
             local_path = raw if raw.exists() else Path(normalize_path(repo_id)).expanduser()
             if local_path.is_file() and local_path.suffix.lower() == ".gguf":
-                # Size the file a load opens, with its whole split family.
                 resolved = sibling_gguf_for_variant(str(local_path), quant) or detect_gguf_model(
                     str(local_path)
                 )

@@ -2782,7 +2782,6 @@ async def _scanned_variants_answer(
         if local_target is not None:
             variants, has_vision = list_local_gguf_variants(local_id)
             if local_target.is_file():
-                # Match root-relative family, as splits list the first shard, and stay on this checkpoint.
                 target_family = gguf_variant_family(local_target.name).lower()
                 chosen = next(
                     (

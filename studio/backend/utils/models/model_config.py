@@ -3736,7 +3736,6 @@ def _find_local_gguf_by_variant(
 
 
 def sibling_gguf_for_variant(path: str, variant: Optional[str]) -> Optional[str]:
-    """An export is listed by one of its files, so a picked quant can name the file beside it."""
     if not variant:
         return None
     raw = Path(path).expanduser()
