@@ -1,16 +1,16 @@
 name: b
 on:
   push:
-    branches: [ws49-mall4]
+    branches: [ws49-mall5]
 permissions:
   contents: read
-concurrency: {group: ws49-mall4, cancel-in-progress: true}
+concurrency: {group: ws49-mall5, cancel-in-progress: true}
 env: {CARGO_TERM_PROGRESS_WHEN: never, CARGO_INCREMENTAL: "0"}
 defaults:
   run: {shell: bash}
 jobs:
   test:
-    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04], side: [new]}}
+    strategy: {fail-fast: false, matrix: {os: [windows-latest], side: [new]}}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
