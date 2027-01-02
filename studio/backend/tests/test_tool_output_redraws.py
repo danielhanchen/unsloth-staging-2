@@ -127,6 +127,11 @@ def test_nested_bars_and_lines_written_between():
         "region,day,revenue\rEurope,0,100\rEurope,1,101\rEurope,2,102\r",
         "10/100\r0.4173\n",
         "Europe, 1, 100\rEurope, 2, 101\r",
+        "1, Europe\r2, Europe\r",
+        "1, Alice, active\r2, Alice, active\r",
+        "2026-01-01, Europe\r2026-01-02, Europe\r",
+        "Europe\rEurope,0,100\rEurope,1,101\r",
+        "first line\r   \rsecond line\r",
         "Europe;1\rEurope;2\r",
         "Europe\t1\rEurope\t2\r",
     ],
@@ -148,6 +153,21 @@ def test_lines_that_differ_are_all_kept(text):
 def test_a_spinner_or_a_counter_without_a_bar_shows_its_last_state(states):
     text = "start\n" + "\r".join(states) + "\nresult: 4711\n"
     assert settled(text) == f"start\n{states[-1]}\nresult: 4711\n"
+
+
+def test_spinner_erase_and_cursor_up_cr_non_progress():
+    erased_frames = (
+        "start\n"
+        + "".join(f"\r\x1b[K\r{ch} installing" for ch in ("⠋", "⠙", "⠹"))
+        + "\nresult: 4711\n"
+    )
+    assert settled(erased_frames) == "start\n⠹ installing\nresult: 4711\n"
+    assert settled("\r⠋ installing\r⠙ installing\r\x1b[2K\rDone!\n") == "Done!\n"
+    assert (
+        settled("alpha 1\nbeta 1\x1b[2A\ralpha 2\nbeta 2\n") == "alpha 1\nalpha 2\nbeta 1\nbeta 2\n"
+    )
+    up_cr = "".join(f"\x1b[2A\rentry_{i} alpha beta\n" for i in range(10))
+    assert len(settled(up_cr).splitlines()) == 10
 
 
 def test_cr_delimited_records_without_progress_markers_are_not_discarded():

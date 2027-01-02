@@ -17,27 +17,38 @@ _PROGRESS = re.compile(
     r"|[█▓▒░━╸═]"
     r"|[\|[][=#]{2,}[>=#]"
 )
-# "Epoch 3, loss 0.4" is text, "Europe,3,0.4" and "Europe, 3" are cells.
-_CELLS = re.compile(r"[;\t]|,(?!\s+[^\W\d_])")
+# "Epoch 3, loss 0.4" is text; "Europe,3,0.4", "Europe, 3", and "1, Europe" are cells.
+_COMMA_CELL = re.compile(r",(?!\s+[^\W\d_])|^(?:[^\w,]|[\d_])*,")
 
 
 def _plain(line: str) -> str:
     return _STYLE.sub("", line) if "\x1b" in line else line
 
 
+def _has_cells(line: str) -> bool:
+    if "\t" in line or ";" in line:
+        return True
+    return "," in line and bool(_COMMA_CELL.search(line))
+
+
 def _redraws(new: str, old: str, move: str) -> bool:
     old_plain = _plain(old)
     if not old_plain.strip():
         return True
-    new_plain = _plain(new)
-    words = _WORD.findall(old_plain)
     if not _PROGRESS.search(old_plain):
-        # A spinner or a counter without a bar: the same words, and no cells of a table.
-        if move[0] != "\r" or not words or _CELLS.search(old_plain):
+        if move[0] != "\r" or _has_cells(old_plain):
             return False
-        return _WORD.findall(new_plain) == words
+        words = _WORD.findall(old_plain)
+        if not words:
+            return False
+        new_plain = _plain(new)
+        if not new_plain.strip():
+            return bool(_ERASE.search(new))
+        return _WORD.findall(new_plain) == words and not _has_cells(new_plain)
+    new_plain = _plain(new)
     if not new_plain.strip():
         return True
+    words = _WORD.findall(old_plain)
     return _WORD.findall(new_plain) == words and (bool(words) or bool(_PROGRESS.search(new_plain)))
 
 
@@ -60,12 +71,13 @@ def settled(text: str) -> str:
         elif piece[0] == "\x1b":
             at = max(0, at - (int(piece[2:-1] or 1) or 1))
             over = piece
-        else:
+        elif piece == "\n":
             over = piece
-            if piece == "\n":
-                at += 1
-                if at == len(rows):
-                    rows.append("")
+            at += 1
+            if at == len(rows):
+                rows.append("")
+        elif not over:
+            over = piece
     return "\n".join(rows)
 
 
