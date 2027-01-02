@@ -93,7 +93,24 @@ test("the component writes the measured height before paint and only when it cha
 });
 
 test("the measured height does not inherit, so a streamed line restyles only the box it sizes", () => {
-  assert.ok(new RegExp(`@property ${FENCE_HEIGHT_PROPERTY} \\{\\s*syntax: "<length>";\\s*inherits: false;\\s*initial-value: 0px;\\s*\\}`).test(INDEX_CSS), "registered, so a write restyles the box and not every line inside it");
+  assert.ok(new RegExp(`@property ${FENCE_HEIGHT_PROPERTY} \\{\\s*syntax: "\\*";\\s*inherits: false;\\s*\\}`).test(INDEX_CSS), "registered, so a write restyles the box and not every line inside it; not as a <length>, which WebKit multiplies by the page zoom that measureIntrinsicScale already puts in");
+});
+
+test("a skipped box reserves no more than the capped body inside it shows", () => {
+  const maxHeight = (selector: string): string => {
+    const values = INDEX_CSS.split(`\n\t${selector} {`).slice(1)
+      .map((rule) => /max-height: ([^;]+);/.exec(rule.slice(0, rule.indexOf("}")))?.[1])
+      .filter((value) => value !== undefined);
+    assert.equal(values.length, 1, `one max-height for ${selector}`);
+    return values[0] as string;
+  };
+  const body = '[data-streamdown="code-block-body"]';
+  const box = "[data-unsloth-fence-windowed]";
+  assert.equal(maxHeight(`.aui-thread-root ${box}`), maxHeight(`.aui-thread-root ${body}`), "off screen the box holds the height of every line, so without the body's cap a long block is thousands of pixels too tall until it is seen");
+  assert.equal(maxHeight(`.aui-thread-root [data-code-expanded] ${box}`), "none");
+  assert.equal(maxHeight(`.aui-thread-root [data-code-expanded] ${body}`), "none");
+  const print = printBlocks(INDEX_CSS).find((block) => block.includes(box)) ?? "";
+  assert.match(print.slice(print.indexOf(box)), /^[^}]*max-height: none;/, "print shows whole blocks");
 });
 
 test("the window measure never reads inside a body that may be skipped", () => {

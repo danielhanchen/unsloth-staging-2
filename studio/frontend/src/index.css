@@ -4784,6 +4784,15 @@ html[data-chat-font] .aui-root {
 		mask-image: none;
 	}
 
+	/* The box around a windowed body has the same cap, or a skipped block reserves the height of all its lines. */
+	.aui-thread-root [data-unsloth-fence-windowed] {
+		max-height: var(--unsloth-code-block-max-height, min(36rem, 64vh));
+	}
+
+	.aui-thread-root [data-code-expanded] [data-unsloth-fence-windowed] {
+		max-height: none;
+	}
+
 	/* No scroller means no GPU layer; screen only, since print shows whole blocks. */
 	@media screen {
 		.aui-thread-root [data-streamdown="code-block-body"][data-scroller-parked] {
@@ -5225,6 +5234,7 @@ html[data-chat-font] .aui-root {
 		.aui-thread-root [data-unsloth-fence-windowed] {
 			content-visibility: visible !important;
 			contain-intrinsic-size: none !important;
+			max-height: none;
 		}
 	}
 
@@ -6632,10 +6642,10 @@ body[data-edit-bar-open] [data-overlay-rail] {
 	initial-value: 0px;
 }
 
+/* Not a <length>: WebKit would apply the page zoom that measureIntrinsicScale already puts in. */
 @property --unsloth-fence-height {
-	syntax: "<length>";
+	syntax: "*";
 	inherits: false;
-	initial-value: 0px;
 }
 
 @property --unsloth-chunk-estimate {
