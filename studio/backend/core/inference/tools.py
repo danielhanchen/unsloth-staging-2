@@ -27229,11 +27229,9 @@ def _drain_process_output(
 
         def _record(piece: str) -> None:
             nonlocal kept, joined, tail_chars, omitted_chars, omitted_lines, last_read
-            # Counting chars against a byte cap is safe (UTF-8 bytes >= chars), so the head covers the spill.
             if kept <= _SPILL_MAX_BYTES:
                 chunks.append(piece)
                 kept += len(piece)
-                # A str per line costs ~50 bytes, so tiny lines would dwarf the cap unless coalesced.
                 if len(chunks) - joined >= 1024:
                     chunks[joined:] = ["".join(chunks[joined:])]
                     joined += 1
@@ -27970,7 +27968,6 @@ def _without_redraws(
     if spill and task is not None and task.handed_off.is_set():
         task.output_notice = f"{_spill_phrase(spill, complete)}, every state on its own line"
     saved = f"; {_spill_phrase(spill, complete)}, every state on its own line" if spill else ""
-    # A value a bar passed by is gone from the last state.
     match_budget = min(_MIN_REDRAWN_CHARS, max(0, _tool_result_char_budget() // 8))
     found = _hidden_matches(plain, 1, kept, match_budget)
     earlier = f"\nEarlier states about the request:\n{found}" if found else ""

@@ -176,7 +176,6 @@ test("a settled progress-bar result shows the streamed output once without the m
     preferFullToolOutput(stream, `${settled}${note}\n${SENTENCE}`),
     `${stream.trimEnd()}\n\n${SENTENCE}`,
   );
-  // Extra output past a capped live stream or a network refusal stays visible.
   const pastCap = `${settled}\nfinal metric = 99${note}`;
   assert.equal(preferFullToolOutput(stream, pastCap), `${stream.trimEnd()}\n\n${pastCap}`);
   const refused = `${settled}${note}\n[Unsloth network] Refused: example.com`;

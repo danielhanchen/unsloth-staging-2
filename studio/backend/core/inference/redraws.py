@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Output of programs that redraw a line, such as progress bars, as a terminal would leave it."""
-
 import re
 
 _MOVES = re.compile(r"(\r+|\n|\x1b\[\d*[AF])")
@@ -19,7 +17,6 @@ def _plain(line: str) -> str:
 
 
 def _redraws(new: str, old: str) -> bool:
-    """Only the same line with new numbers: a file may end its lines with a carriage return."""
     old_plain = _plain(old)
     if not old_plain.strip():
         return True

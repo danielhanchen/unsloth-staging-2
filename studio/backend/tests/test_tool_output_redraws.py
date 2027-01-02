@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""A result printed after a progress bar must reach the model, and nothing else may change."""
-
 import random
 import re
 import sys
@@ -97,7 +95,6 @@ def test_a_background_task_shows_the_last_state():
 
 
 def test_short_output_is_unchanged(workdir):
-    # Bytes: Windows adds a carriage return to every printed line end.
     code = "import sys; sys.stdout.buffer.write(b'\\r0/2\\r1/2\\r2/2\\r\\nend\\n')"
     assert _python(code) == "\n0/2\n1/2\n2/2\nend\n"
 
