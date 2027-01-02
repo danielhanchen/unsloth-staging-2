@@ -68,6 +68,7 @@ except ImportError:
 import asyncio  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
+import core.inference.llama_cpp as llama_cpp_module  # noqa: E402
 import routes.inference as ri  # noqa: E402
 from models.inference import EstimateMemoryRequest, LoadRequest  # noqa: E402
 from utils.models.model_config import ModelConfig  # noqa: E402
@@ -468,6 +469,236 @@ class TestMemoryBreakdown:
             return self.MAIN_BYTES if name == "model.gguf" else real_size(path)
 
         monkeypatch.setattr(ri.LlamaCppBackend, "_get_gguf_size_bytes", staticmethod(_size))
+
+    @pytest.fixture
+    def qwen4(self, tmp_path, monkeypatch):
+        """One Turing or newer card and a CUDA build with row lists; nothing has been loaded yet."""
+        path = _write_gguf(
+            tmp_path,
+            "qwen4exp",
+            {
+                **_kv_mod.TestQwen4IndexerKV._FIELDS,
+                "context_length": 1048576,
+                "nextn_predict_layers": 1,
+            },
+        )
+        host = SimpleNamespace(
+            path = path,
+            caps = {0: 86},
+            devices = [0],
+            backends = frozenset({"cuda"}),
+            rows_build = True,
+            compact_build = False,
+            asked = 0,
+            live = None,
+        )
+        host.live = ri.LlamaCppBackend(manages_processes = False)
+
+        def caps():
+            host.asked += 1
+            return dict(host.caps)
+
+        backend = ri.LlamaCppBackend
+        monkeypatch.setattr(ri, "_qsa_caps", None)
+        monkeypatch.setattr(ri, "get_llama_cpp_backend", lambda: host.live)
+        monkeypatch.setattr(
+            ri, "_cached_inference_devices", lambda: [(i, 0, 0) for i in host.devices]
+        )
+        monkeypatch.setattr(backend, "_GPU_IDS_ARE_PCI_INDICES", None)
+        monkeypatch.setattr(backend, "_cuda_compute_caps", staticmethod(caps))
+        monkeypatch.setattr(
+            backend,
+            "_installed_llama_cuda_sms",
+            staticmethod(lambda binary = None: frozenset({61, 70, 75, 80, 86, 89, 120})),
+        )
+        monkeypatch.setattr(
+            backend, "_find_llama_server_binary", staticmethod(lambda *a, **k: "/x/llama-server")
+        )
+        monkeypatch.setattr(
+            backend, "_installed_ggml_backends", staticmethod(lambda *a: host.backends)
+        )
+        monkeypatch.setattr(
+            backend, "_llama_server_runs_on_rocm", staticmethod(lambda *a: "hip" in host.backends)
+        )
+        monkeypatch.setattr(
+            llama_cpp_module, "_llama_lib_has_qsa_kv_rows", lambda *a, **k: host.rows_build
+        )
+        monkeypatch.setattr(
+            llama_cpp_module, "_qsa_compact_indexer", lambda *a, **k: host.compact_build
+        )
+        caps_now = {"supports_spec_draft_n_ubatch": True, "supports_kv_unified": True}
+        monkeypatch.setattr(backend, "probe_server_capabilities", lambda *a: caps_now)
+        monkeypatch.setattr(backend, "reserves_micro_batch_outputs", lambda *a: False)
+        for name in ("CUDA_VISIBLE_DEVICES", "LLAMA_ARG_DEVICE", "LLAMA_ARG_NO_KV_OFFLOAD"):
+            monkeypatch.delenv(name, raising = False)
+        config = SimpleNamespace(identifier = "local/qwen4", gguf_file = path, is_gguf = True)
+
+        def price(**kw):
+            kw = {
+                "n_ctx": 131072,
+                "n_ubatch": 512,
+                "cache_type_kv": "q8_0",
+                "speculative_type": "off",
+                **kw,
+            }
+            return ri._gguf_memory_breakdown(config, path, **kw)
+
+        host.price = price
+        return host
+
+    def _masked(self, host, **kw):
+        host.rows_build = False
+        try:
+            return host.price(**kw)
+        finally:
+            host.rows_build = True
+
+    @pytest.mark.parametrize("ubatch", [512, 2048])
+    def test_qwen4_row_lists_count_no_mask_before_the_first_load(self, qwen4, ubatch):
+        rows, mask = qwen4.price(n_ubatch = ubatch), self._masked(qwen4, n_ubatch = ubatch)
+        dropped = 131072 * ubatch * 2
+        assert mask.compute_bytes - rows.compute_bytes == dropped
+        assert mask.gpu_bytes - rows.gpu_bytes == dropped
+        assert mask.total_bytes - rows.total_bytes == dropped
+        assert rows.kv_bytes == mask.kv_bytes
+
+    @pytest.mark.parametrize("slots", [1, 4])
+    @pytest.mark.parametrize("spec", ["off", "mtp"])
+    def test_qwen4_first_look_equals_the_loaded_model(self, qwen4, monkeypatch, slots, spec):
+        qwen4.compact_build = True
+        kw = dict(n_ctx = 262144, n_ubatch = 2048, n_batch = 2048, n_parallel = slots)
+        kw["cache_type_kv"] = "f16"
+        before = qwen4.price(**kw, speculative_type = spec)
+        live = qwen4.live
+        live._process = SimpleNamespace(poll = lambda: None)
+        live._healthy = live._gpu_offload_active = True
+        live._gguf_path = qwen4.path
+        live._child_gpu_physical_ids = (0,)
+        live._gpu_offload_layers = (42, 42)
+        live._effective_context_length = live._kv_cache_context_total = 262144
+        live._effective_parallel_slots = slots
+        live._launched_batch_sizes = (2048, 2048)
+        live._launched_argv = ["llama-server", "--spec-draft-n-ubatch", "512"]
+        live._speculative_type = "draft-mtp" if spec == "mtp" else None
+        live._qsa_kv_rows_ids = frozenset({0})
+        live._qsa_compact = True
+        monkeypatch.setattr(ri.LlamaCppBackend, "_GPU_IDS_ARE_PCI_INDICES", True)
+        resident = ri._resident_gguf(qwen4.path, None)
+        loaded = qwen4.price(**kw, speculative_type = spec, resident = resident)
+        assert before == loaded
+        assert bool(before.drafter_runtime_bytes) is (spec == "mtp")
+        # An edit while it runs is priced as the next load, by the same rule.
+        assert qwen4.price(**kw, speculative_type = spec) == before
+
+    @pytest.mark.parametrize(
+        "ubatch, args, runs_at",
+        [
+            (2048, [], 512),
+            # Studio adds no draft micro-batch to a mode named by hand.
+            (2048, ["--spec-type", "draft-mtp"], 2048),
+            (512, ["--spec-draft-n-ubatch", "2048"], 2048),
+            (512, ["--spec-draft-n-ubatch", "4096"], 2048),
+            (2048, ["--spec-draft-n-ubatch", "256"], 256),
+        ],
+    )
+    def test_qwen4_draft_head_is_priced_at_the_micro_batch_it_runs_at(
+        self, qwen4, monkeypatch, ubatch, args, runs_at
+    ):
+        qwen4.compact_build = True
+        seen = []
+        price = ri.LlamaCppBackend._estimate_mtp_overhead_bytes
+
+        def spy(self, *a, **kw):
+            seen.append(kw["n_ubatch"])
+            return price(self, *a, **kw)
+
+        monkeypatch.setattr(ri.LlamaCppBackend, "_estimate_mtp_overhead_bytes", spy)
+        qwen4.price(n_ubatch = ubatch, n_batch = 2048, speculative_type = "mtp", llama_extra_args = args)
+        assert seen and set(seen) == {runs_at}
+
+    def test_qwen4_running_without_flash_attention_keeps_the_mask(self, qwen4):
+        live = qwen4.live
+        live._process = SimpleNamespace(poll = lambda: None)
+        live._healthy = True
+        live._gguf_path = qwen4.path
+        live._flash_attn_enabled = False
+        assert qwen4.price() == self._masked(qwen4)
+
+    @pytest.mark.parametrize("slots", [1, 2, 4])
+    def test_qwen4_compact_indexer_counts_for_every_number_of_chats(self, qwen4, slots):
+        dense = qwen4.price(n_parallel = slots)
+        qwen4.compact_build = True
+        compact = qwen4.price(n_parallel = slots)
+        assert dense.compute_bytes > compact.compute_bytes
+        assert compact.kv_bytes == dense.kv_bytes
+        for other in (frozenset({"vulkan"}), frozenset({"cuda", "hip"}), frozenset({"cpu"})):
+            qwen4.backends = other
+            assert qwen4.price(n_parallel = slots).compute_bytes >= dense.compute_bytes
+        qwen4.backends = frozenset({"cuda"})
+        if slots > 1:
+            separate = qwen4.price(n_parallel = slots, llama_extra_args = ["--no-kv-unified"])
+            assert separate.compute_bytes >= dense.compute_bytes
+        split = dict(n_parallel = slots, selected_gpu_ids = [0, 1], n_devices = 2)
+        with_compact = qwen4.price(**split)
+        qwen4.compact_build = False
+        assert qwen4.price(**split) == with_compact
+
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            dict(n_parallel = 2),
+            dict(llama_extra_args = ["--parallel", "4"]),
+            dict(gpu_memory_mode = "manual", gpu_layers = 0),
+            dict(gpu_memory_mode = "manual", gpu_layers = 1),
+            dict(llama_extra_args = ["--no-kv-offload"]),
+            dict(llama_extra_args = ["--device", "none"]),
+            dict(llama_extra_args = ["--device", "CUDA0"]),
+            dict(llama_extra_args = ["--flash-attn", "off"], cache_type_kv = "f16"),
+            dict(selected_gpu_ids = [1]),
+            dict(selected_gpu_ids = [0, 1], n_devices = 2),
+            dict(n_devices = 2),
+        ],
+        ids = str,
+    )
+    def test_qwen4_launches_with_a_mask_keep_it(self, qwen4, kw):
+        assert qwen4.price(**kw) == self._masked(qwen4, **kw)
+
+    def test_qwen4_every_layer_by_hand_counts_no_mask(self, qwen4):
+        kw = dict(gpu_memory_mode = "manual", gpu_layers = 99)
+        assert self._masked(qwen4, **kw).compute_bytes > qwen4.price(**kw).compute_bytes
+
+    @pytest.mark.parametrize(
+        "caps, devices, selected, numbered, dropped",
+        [
+            ({0: 61}, [0], None, None, False),
+            ({}, [0], None, None, False),
+            ({0: 86, 1: 89}, [0, 1], None, None, False),
+            ({0: 86, 1: 89}, [0, 1], [1], None, True),
+            # An older card beside it: which one is card 0 is known only after the first launch.
+            ({0: 86, 1: 61}, [0, 1], [0], None, False),
+            ({0: 86, 1: 61}, [0, 1], [0], True, True),
+            ({0: 86, 1: 61}, [0, 1], [1], True, False),
+            ({0: 86}, [0], None, False, False),
+        ],
+    )
+    def test_qwen4_cards_that_drop_the_mask(
+        self, qwen4, monkeypatch, caps, devices, selected, numbered, dropped
+    ):
+        qwen4.caps, qwen4.devices = caps, devices
+        monkeypatch.setattr(ri.LlamaCppBackend, "_GPU_IDS_ARE_PCI_INDICES", numbered)
+        rows = qwen4.price(selected_gpu_ids = selected)
+        mask = self._masked(qwen4, selected_gpu_ids = selected)
+        assert (rows.compute_bytes < mask.compute_bytes) is dropped
+
+    def test_qwen4_settings_changes_do_not_ask_the_driver_again(self, qwen4):
+        for ctx in (8192, 65536, 131072):
+            qwen4.price(n_ctx = ctx)
+        qwen4.price(n_parallel = 4)
+        assert qwen4.asked == 1
+
+    def test_other_models_never_ask_the_driver(self, qwen4, config, gqa_gguf):
+        ri._gguf_memory_breakdown(config, gqa_gguf, n_ctx = 8192)
+        assert qwen4.asked == 0
 
     def test_weights_do_not_move_with_context(self, config, gqa_gguf):
         small = ri._gguf_memory_breakdown(config, gqa_gguf, n_ctx = 2048)
