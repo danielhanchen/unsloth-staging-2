@@ -161,25 +161,25 @@ def test_the_chosen_mode_reaches_the_load_in_every_way(tmp_path, monkeypatch):
 def test_the_picker_marks_the_default_of_each_mode(monkeypatch):
     import asyncio
 
+    from hub.schemas.inventory import GgufVariantDetail, GgufVariantsResponse
     from hub.services.models import gguf_variants
+    from hub.utils.gguf import gguf_variant_key
 
     names = [
         "MiniMax-H3-FL2VA-Q4_K_M.gguf",
         "MiniMax-H3-FL2VA-Q2_K.gguf",
         "MiniMax-H3-Ref2VA-Q4_K_M.gguf",
     ]
-    rows = [
-        types.SimpleNamespace(filename = n, downloaded = False, partial = False, task_default = False)
-        for n in names
-    ]
+    rows = [GgufVariantDetail(filename = n, quant = gguf_variant_key(n), size_bytes = 1) for n in names]
 
     async def scanned(*_a):
-        return types.SimpleNamespace(response = types.SimpleNamespace(variants = rows))
+        answer = GgufVariantsResponse(repo_id = "someone/MiniMax-H3-GGUF", variants = rows)
+        return types.SimpleNamespace(response = answer)
 
     monkeypatch.setattr(gguf_variants, "_scanned_variants_answer", scanned)
     monkeypatch.setattr("core.inference.video_gguf_default._cached_names", lambda _r: [])
-    asyncio.run(gguf_variants._listed_variants_answer("someone/MiniMax-H3-GGUF"))
-    assert [r.task_default for r in rows] == [True, False, True]
+    listing = gguf_variants._listed_variants_answer("someone/MiniMax-H3-GGUF")
+    assert [r.task_default for r in asyncio.run(listing).response.variants] == [True, False, True]
 
 
 def test_a_list_does_not_open_a_file_kept_only_online(tmp_path, monkeypatch):
