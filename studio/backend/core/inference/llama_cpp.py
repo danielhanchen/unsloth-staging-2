@@ -59599,6 +59599,7 @@ class LlamaCppBackend:
                 self._commit_cut_card = False
                 _desktop_mib = _ctx_others_mib = 0
                 _ctx_lent = _lent_ubatch = _nemochonk_ub_kept = _nemochonk_one_24gb = False
+                _nemochonk_ctx_added = False
                 _inkling_8gb = False
                 self._nemochonk_ub_by_studio = False
                 self._nemochonk_by_hand = _nemochonk_set_by_hand(intent, os.environ)
@@ -68488,6 +68489,7 @@ class LlamaCppBackend:
                                 and n_parallel == 2
                                 and len(_detected_gpus or ()) == 1
                                 and self._mtp_draft_gpu_backend(binary) == "cuda"
+                                and not getattr(_LENT_CONTEXT_PLAN, "off", False)
                                 and _nemochonk_24gb_longer_ctx(
                                     self._architecture,
                                     binary,
@@ -68497,6 +68499,7 @@ class LlamaCppBackend:
                                     total_by_idx.get(_detected_gpus[0][0]),
                                 )
                             ):
+                                _nemochonk_ctx_added = _kept_ctx < _searched_ctx
                                 _kept_ctx = min(
                                     _searched_ctx, _kept_ctx + _NEMOCHONK_LONG_CTX_24GB_MORE
                                 )
@@ -79264,6 +79267,13 @@ class LlamaCppBackend:
                                 _own_cache_ram,
                                 _nemochonk_one_24gb,
                             )
+                            # The experts that the longer context moves to RAM can leave none for their cache.
+                            if _nemochonk_ctx_added and not _argv_moe_cache_auto(_spawn_argv):
+                                logger.info(
+                                    "Planning again with the shorter context: the longer one leaves too "
+                                    "little RAM for the expert cache."
+                                )
+                                _nemochonk_again = _LentContextPlan(last = False)
                         _draft_floor_hit = _draft_ctx_floor_hit(
                             parse_ctx_override(_spawn_argv) or 0,
                             getattr(self, "_architecture", None),
