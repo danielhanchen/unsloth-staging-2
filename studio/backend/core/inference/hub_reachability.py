@@ -276,6 +276,22 @@ def fetch_patiently(fetch: Callable[[], Any], repo_id: str, cancel: threading.Ev
         raise HubSilentError(repo_id, has_larger = False) from exc
 
 
+def or_cached(fetch: Callable[[], Any], cached: Callable[[], Any]) -> Any:
+    """huggingface_hub reads its cache without an answer, but not after a dropped connection."""
+    try:
+        return fetch()
+    except Exception as exc:
+        if not download_unanswered(exc) or type(exc).__name__ == "LocalEntryNotFoundError":
+            raise
+        try:
+            value = cached()
+        except Exception:  # noqa: BLE001 - cache miss keeps the network error
+            value = None
+        if value is None:
+            raise
+        return value
+
+
 def endpoint() -> str:
     try:
         from huggingface_hub import constants

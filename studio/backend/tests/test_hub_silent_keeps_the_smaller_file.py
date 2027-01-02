@@ -74,6 +74,10 @@ REPOS = {
         vae = "AutoencoderKLWan",
     ),
 }
+TUNE, TUNE_BASE = "Granddyser/biglove-klein2", "unsloth/FLUX.2-klein-base-9B"
+REPOS[TUNE] = {"bigLove_klein2.gguf": "x"}
+REPOS[TUNE_BASE] = REPOS[KLEIN]
+CARDS = {TUNE: {"base_model": "black-forest-labs/FLUX.2-klein-base-9B"}}
 WAN_FILES = {
     "Wan2.2-TI2V-5B-INT8.pt": "x",
     "Wan2.2-TI2V-5B-text_encoder-FP8.safetensors": "x",
@@ -105,7 +109,9 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(diffusion_te_prequant, "_confirmed_cache", {})
     monkeypatch.setattr(diffusion_te_prequant, "_unanswered", set())
     hub_reachability.note_hub_success()
-    state = types.SimpleNamespace(listings = {}, files = {}, asked = [], listed = [], fetched = [])
+    state = types.SimpleNamespace(
+        listings = {}, files = {}, asked = [], listed = [], fetched = [], repos = set()
+    )
 
     def fails(table, key):
         status, times = table.get(key, (0, 0))
@@ -133,7 +139,7 @@ def hub(tmp_path, monkeypatch):
             for name, text in REPOS[repo].items()
         ]
         return types.SimpleNamespace(
-            id = repo, sha = COMMIT, siblings = siblings, gated = False, cardData = None
+            id = repo, sha = COMMIT, siblings = siblings, gated = False, cardData = CARDS.get(repo)
         )
 
     def fetch(
@@ -143,6 +149,7 @@ def hub(tmp_path, monkeypatch):
         **_kw,
     ):
         state.asked.append(name)
+        state.repos.add(repo)
         cached = put(repo, []) / name
         if cached.is_file():
             return str(cached)
@@ -300,6 +307,143 @@ def test_a_file_that_is_refused_keeps_the_16_bit_way(
     told, error = _load(monkeypatch, repo, **settings)
     assert told is not None and error is None and DIT in hub.asked
     assert hub.listed.count(hosted) <= 2
+
+
+def _dropped(path):
+    def fetch(
+        *_a,
+        local_files_only = False,
+        **_kw,
+    ):
+        if local_files_only:
+            return path
+        raise _error(httpx.RemoteProtocolError)
+
+    return fetch
+
+
+@pytest.mark.parametrize("part", ["model", "model, with Cancel", "encoder"])
+def test_the_load_step_reads_the_file_on_the_disk_after_a_dropped_connection(
+    hub, tmp_path, monkeypatch, part
+):
+    from core.inference import diffusion_prequant
+
+    path = str(hub.put(KLEIN3_INT8, REPOS[KLEIN3_INT8]) / KLEIN3_TE)
+    monkeypatch.setattr("utils.hf_xet_fallback.hf_hub_download_with_xet_fallback", _dropped(path))
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", _dropped(path))
+    monkeypatch.setattr(diffusion_te_prequant, "te_candidate_is_readable", lambda name: bool(name))
+    if part == "encoder":
+        source = diffusion_te_prequant.TePrequantSource("repo", KLEIN3_INT8, KLEIN3_TE)
+        found = diffusion_te_prequant._resolve_checkpoint_path(
+            source, None, cache_dir = str(tmp_path)
+        )
+    else:
+        source = diffusion_prequant.PrequantSource("repo", KLEIN3_INT8, KLEIN3_TE)
+        cancel = {"cancel_event": threading.Event()} if "Cancel" in part else {}
+        found = diffusion_prequant._resolve_checkpoint_path(source, None, str(tmp_path), **cancel)
+    assert found == path
+
+
+def test_the_minimax_h3_encoder_is_read_from_the_disk_after_a_dropped_connection(
+    tmp_path, monkeypatch
+):
+    from core.inference import diffusion_prequant, video_minimax_h3_te
+
+    opened = []
+    monkeypatch.setattr(
+        "utils.hf_xet_fallback.hf_hub_download_with_xet_fallback", _dropped("the file")
+    )
+
+    def fake_config(
+        *_a,
+        local_files_only = False,
+        **_k,
+    ):
+        if not local_files_only:
+            raise _error(httpx.RemoteProtocolError)
+        opened.append("config")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fake_config)
+    video_minimax_h3_te.load_h3_quantized_text_encoder("unsloth/MiniMax-H3", "int8", dtype = None)
+    assert opened == ["config"]
+
+    class FakeTransformer:
+        @staticmethod
+        def load_config(
+            *_a,
+            local_files_only = False,
+            **_k,
+        ):
+            if not local_files_only:
+                raise _error(httpx.RemoteProtocolError)
+            return {"ok": True}
+
+    assert diffusion_prequant._load_transformer_config(
+        FakeTransformer, "unsloth/MiniMax-H3", None, str(tmp_path), str(tmp_path / "x.safetensors")
+    ) == {"ok": True}
+
+
+def test_or_cached_keeps_network_error_on_cache_miss():
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    def miss():
+        raise LocalEntryNotFoundError("not cached")
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        hub_reachability.or_cached(
+            lambda: (_ for _ in ()).throw(_error(httpx.RemoteProtocolError)), miss
+        )
+
+    calls = 0
+
+    def count_cached():
+        nonlocal calls
+        calls += 1
+        return "hit"
+
+    with pytest.raises(LocalEntryNotFoundError):
+        hub_reachability.or_cached(miss, count_cached)
+    assert calls == 0
+
+
+@pytest.mark.parametrize(
+    ("repo", "filename", "expected"),
+    [
+        ("someone/biglove-klein-9b", "biglove_9b.gguf", True),
+        ("someone/biglove-klein-4bit", "biglove_4bit.gguf", True),
+        ("Granddyser/biglove-klein2", "bigLove_klein2.gguf", True),
+        ("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf", False),
+        ("unsloth/FLUX.2-klein-9B-GGUF", "flux-2-klein-9b-Q4_K_M.gguf", False),
+    ],
+)
+def test_only_its_card_tells_matches_named_variant_resolution(repo, filename, expected):
+    from core.inference.diffusion_families import detect_family
+    fam = detect_family("", override = "flux.2-klein")
+    assert diffusion_mod._only_its_card_tells(fam, repo, None, filename) is expected
+
+
+@pytest.mark.parametrize("silent", [0, 3, 10_000])
+def test_a_fine_tune_gets_the_files_of_its_own_base(hub, card, monkeypatch, silent):
+    hub.listings[TUNE] = (503, silent)
+    tune = {"gguf_filename": "bigLove_klein2.gguf", "family_override": "flux.2-klein"}
+    told, error = _load(monkeypatch, TUNE, **tune)
+    assert (told is None) is bool(error) is (silent > 5)
+    assert told is None or told["base_repo"] == CARDS[TUNE]["base_model"]
+    assert hub.repos <= {TUNE, TUNE_BASE} and KLEIN not in hub.listed
+
+
+def test_the_download_button_waits_for_the_card_of_a_fine_tune(hub, card):
+    tune = {"gguf_filename": "bigLove_klein2.gguf", "family_override": "flux.2-klein"}
+    assert not _plan(TUNE, **tune)[1]
+    hub.listings[TUNE] = (503, 1)
+    assert _plan(TUNE, **tune)[1]
+
+
+def test_a_fine_tune_on_the_disk_needs_no_card(hub, card, monkeypatch):
+    monkeypatch.setattr(hub_reachability, "PAUSES_SECONDS", (600.0,) * 5, raising = False)
+    hub.put(TUNE, REPOS[TUNE])
+    hub.listings = dict.fromkeys(REPOS, (503, 10_000))
+    _load(monkeypatch, TUNE, gguf_filename = "bigLove_klein2.gguf", family_override = "flux.2-klein")
 
 
 def test_an_fp8_pick_is_asked_for_again(hub, card, monkeypatch):

@@ -2852,7 +2852,9 @@ def _download_checkpoint_name(
                 ):
                     raise
                 return elsewhere
-    return _fetch(cache_dir)
+    from .hub_reachability import or_cached
+
+    return or_cached(lambda: _fetch(cache_dir), lambda: _cached_in_root(source, cache_dir, name))
 
 
 def _resolve_checkpoint_path(
@@ -2971,17 +2973,25 @@ def _load_transformer_config(
     *,
     local_files_only: bool = False,
 ) -> Any:
+    from .diffusion_families import pinned_revision_kwargs
+    from .hub_reachability import or_cached
+
     last: Optional[BaseException] = None
     for root in _config_cache_roots(checkpoint_path, cache_dir):
+        load = functools.partial(
+            transformer_cls.load_config,
+            base,
+            subfolder = subfolder,
+            token = hf_token,
+            cache_dir = root,
+            **pinned_revision_kwargs(base),
+        )
         try:
-            from .diffusion_families import pinned_revision_kwargs
-            return transformer_cls.load_config(
-                base,
-                subfolder = subfolder,
-                token = hf_token,
-                cache_dir = root,
-                local_files_only = local_files_only,
-                **pinned_revision_kwargs(base),
+            if local_files_only:
+                return load(local_files_only = True)
+            return or_cached(
+                lambda: load(local_files_only = False),
+                lambda: load(local_files_only = True),
             )
         except Exception as exc:  # noqa: BLE001 - try the other root before giving up
             last = exc

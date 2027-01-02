@@ -10,6 +10,7 @@ import functools
 from functools import lru_cache
 from typing import Any, Optional
 
+from . import hub_reachability
 from .diffusion_batched import HostMemoryLoadError, host_memory_load_error, is_host_memory_error
 from .diffusion_convrot import (  # noqa: F401  (re-export: callers and tests name them here)
     build_convrot_hadamard,
@@ -457,7 +458,8 @@ def load_h3_quantized_text_encoder(
 
         # Resolve as the stager did, so a cached legacy copy is read, not re-pulled.
         source_repo = h3_te_quant_source(scheme)
-        path = hf_hub_download_with_xet_fallback(
+        fetch = functools.partial(
+            hf_hub_download_with_xet_fallback,
             source_repo,
             filename,
             hf_token,
@@ -465,20 +467,34 @@ def load_h3_quantized_text_encoder(
             cancel_event = cancel_event,
             # Pinned to cache_dir alone, a moved cache folder would re-pull 27 GB.
             reuse_other_cache_root = True,
-            local_files_only = local_files_only,
             gguf_header_delta = True,
+        )
+        path = (
+            fetch(local_files_only = True)
+            if local_files_only
+            else hub_reachability.or_cached(
+                lambda: fetch(local_files_only = False),
+                lambda: fetch(local_files_only = True),
+            )
         )
 
         from .diffusion_families import pinned_revision_kwargs
 
-        config = transformers.AutoConfig.from_pretrained(
+        load_config = functools.partial(
+            transformers.AutoConfig.from_pretrained,
             local_base or base,
             **pinned_revision_kwargs(local_base or base),
             subfolder = "text_encoder",
             token = hf_token,
             cache_dir = cache_dir,
-            # local_base is None offline, so the hub id is read: the flag must be forwarded.
-            local_files_only = local_files_only,
+        )
+        config = (
+            load_config(local_files_only = True)
+            if local_files_only
+            else hub_reachability.or_cached(
+                lambda: load_config(local_files_only = False),
+                lambda: load_config(local_files_only = True),
+            )
         )
         text_config = getattr(config, "text_config", config)
         released_layers = int(getattr(text_config, "num_hidden_layers", 0))
