@@ -304,6 +304,83 @@ test("an ended event stream keeps the file indexing until the job completes", as
   }
 });
 
+for (const late of ["event", "job answer"]) {
+  test(`a file the list has as finished is not shown as indexing again by a late ${late}`, async () => {
+    const progress = deferred<void>();
+    const end = deferred<void>();
+    let listed: RagDocument[] = [];
+    const running = { id: "job", documentId: "doc", status: "running", progress: 0.4 } as IndexJob;
+    let reads = 0;
+    let over = false;
+    const app = harness({
+      list: async () => listed,
+      events: async function* () {
+        if (late !== "event") return;
+        await progress.promise;
+        yield { type: "progress", progress: 0.4, stage: "captioning" };
+        await end.promise;
+        yield { type: "complete", num_chunks: 2 } as JobEvent;
+      },
+      getJob: async () => {
+        reads += 1;
+        if (reads === 2) await progress.promise;
+        return over ? { ...running, status: "completed", numChunks: 2 } : running;
+      },
+    });
+    try {
+      app.render();
+      await flush();
+      await app.render().upload([report()]);
+      await flush();
+      assert.equal(app.render().hasIndexing, true);
+      listed = [row({ id: "doc", status: "completed", numChunks: 2 })];
+      await app.render().refresh({ quiet: true });
+      assert.equal(app.render().documents[0]?.status, "completed");
+      progress.resolve();
+      await flush();
+      assert.equal(app.render().documents[0]?.status, "completed");
+      assert.equal(app.render().hasIndexing, false);
+      end.resolve();
+      await flush();
+      assert.equal(app.render().documents[0]?.status, "completed");
+    } finally {
+      over = true;
+      app.dispose();
+    }
+  });
+}
+
+test("a finished file that is read again shows its progress", async () => {
+  const end = deferred<void>();
+  const app = harness({
+    keepFailed: true,
+    scope: KB_SCOPE,
+    list: async () => [row({ id: "doc", status: "completed", numChunks: 4, unreadPages: [2] })],
+    events: async function* () {
+      yield { type: "progress", progress: 0.4, stage: "captioning" };
+      await end.promise;
+      yield { type: "complete", num_chunks: 5 } as JobEvent;
+    },
+    api: {
+      ...kbApi,
+      retryDocument: async () => ({ documentId: "doc", jobId: "job", filename: "scan.pdf" }),
+    },
+  });
+  try {
+    app.render();
+    await flush();
+    await app.render().retry("doc");
+    await flush();
+    const shown = app.render().documents[0] as RagDocument & { progress?: number };
+    assert.deepEqual([shown.status, shown.progress], ["running", 0.4]);
+    end.resolve();
+    await flush();
+    assert.equal(app.render().documents[0]?.numChunks, 5);
+  } finally {
+    app.dispose();
+  }
+});
+
 test("behind the first eight files being read, the list has the news and each file asks once", async () => {
   const running = { status: "running", progress: 0.2, stage: "parsing", error: null as string | null };
   const jobs = Array.from({ length: 30 }, () => ({ ...running }));

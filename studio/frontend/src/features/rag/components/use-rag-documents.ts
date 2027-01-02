@@ -195,6 +195,8 @@ export function useRagDocuments(
   // A stale list would drop the indexing state that gates sends.
   const refreshSeq = useRef(0);
   const refreshInFlight = useRef(false);
+  /** Per document, the newest list request that had it completed. */
+  const listedCompleted = useRef<Map<string, number>>(new Map());
 
   const scopeKey = scope
     ? scope.type === "kb"
@@ -240,6 +242,13 @@ export function useRagDocuments(
       const forget = () => {
         if (trackedJobs.current.get(jobId) === controller)
           trackedJobs.current.delete(jobId);
+      };
+
+      const listedBefore = refreshSeq.current;
+      // A list asked for after this job began can be ahead of its events.
+      const patchProgress = (patch: Partial<TrackedDocument>) => {
+        if ((listedCompleted.current.get(documentId) ?? 0) <= listedBefore)
+          patchDoc(documentId, patch);
       };
 
       const finish = (
@@ -290,7 +299,7 @@ export function useRagDocuments(
           for await (const ev of streamJobEvents(jobId, controller.signal)) {
             if (stale()) return forget();
             if (ev.type === "progress") {
-              patchDoc(documentId, {
+              patchProgress({
                 status: "running",
                 progress: ev.progress ?? null,
                 stage: ev.stage ?? null,
@@ -343,7 +352,7 @@ export function useRagDocuments(
                 job.unreadPages,
               );
             }
-            patchDoc(documentId, {
+            patchProgress({
               status: job.status === "running" ? "running" : "pending",
               progress: job.progress ?? null,
               stage: job.stage ?? null,
@@ -385,6 +394,8 @@ export function useRagDocuments(
         if (failed) onFailedRef.current?.(failed.filename, failed.id);
         const waiting = new Map(waitingJobs.current);
         for (const row of listed) {
+          if (row.status === "completed") listedCompleted.current.set(row.id, requestId);
+          else listedCompleted.current.delete(row.id);
           if (row.status === "completed" || row.status === "failed") waiting.get(row.id)?.(true);
         }
         setDocuments((prev) => {
