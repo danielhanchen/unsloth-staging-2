@@ -535,6 +535,144 @@ def test_conversations_without_a_shared_opening_need_a_prompt_column():
         pref.build_preference_dataset(ds, "dpo")
 
 
+_HISTORY = [
+    {"role": "user", "content": "2+2?"},
+    {"role": "assistant", "content": "4"},
+    {"role": "user", "content": "Double it."},
+]
+_TEMPLATES = {
+    "zephyr": "<|user|>\n2+2?</s>\n<|assistant|>\n4</s>\n<|user|>\nDouble it.</s>\n",
+    "chatml": "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n"
+    "<|im_start|>user\nDouble it.<|im_end|>\n<|im_start|>assistant\n",
+    "llama3": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n2+2?<|eot_id|>"
+    "<|start_header_id|>assistant<|end_header_id|>\n\n4<|eot_id|>"
+    "<|start_header_id|>user<|end_header_id|>\n\nDouble it.<|eot_id|>",
+    "gemma": "<bos><start_of_turn>user\n2+2?<end_of_turn>\n<start_of_turn>model\n4<end_of_turn>\n"
+    "<start_of_turn>user\nDouble it.<end_of_turn>\n<start_of_turn>model\n",
+    "mistral": "<s>[INST] 2+2? [/INST] 4</s>[INST] Double it. [/INST]",
+    "exaone": "[|user|]2+2?\n[|assistant|]4[|endofturn|]\n[|user|]Double it.\n[|assistant|]",
+    "plain names": "Human: 2+2?\n\nAssistant: 4\n\nHuman: Double it.\n\nAssistant:",
+}
+
+
+def _rendered_pair(
+    prompt,
+    history = _HISTORY,
+    **more,
+):
+    good, bad = ([*history, {"role": "assistant", "content": text}] for text in ("8", "5"))
+    return {"prompt": prompt, "chosen": good, "rejected": bad, **more}
+
+
+def _pasted(prompt):
+    return [{"role": "user", "content": prompt.strip()}]
+
+
+@pytest.mark.parametrize("template", _TEMPLATES)
+def test_a_prompt_that_is_the_rendered_history_becomes_its_turns(template):
+    build = _pref().build_preference_dataset
+    row = _rendered_pair(_TEMPLATES[template])
+    for method in ("dpo", "orpo"):
+        assert build(_dataset([row]), method)[0][0] == {
+            "prompt": _HISTORY,
+            "chosen": row["chosen"][-1:],
+            "rejected": row["rejected"][-1:],
+        }
+    split = build(_dataset([row]), "kto")[0]
+    assert [(r["prompt"], r["completion"][0]["content"], r["label"]) for r in split] == [
+        (_HISTORY, "8", True),
+        (_HISTORY, "5", False),
+    ]
+    graded = {"prompt": row["prompt"], "completion": row["rejected"], "label": False}
+    assert build(_dataset([graded]), "kto")[0][0] == {
+        "prompt": _HISTORY,
+        "completion": row["rejected"][-1:],
+        "label": False,
+    }
+
+
+def test_a_rendered_prompt_keeps_the_system_message_of_the_replies():
+    system = {"role": "system", "content": "Be brief."}
+    bare = _TEMPLATES["zephyr"]
+    for text in (f"<|system|>\nBe brief.</s>\n{bare}", bare):
+        rows = _dataset([_rendered_pair(text, [system, *_HISTORY])])
+        assert _pref().build_preference_dataset(rows, "dpo")[0][0]["prompt"] == [system, *_HISTORY]
+    rows = _dataset([_rendered_pair(f"<|system|>\n</s>\n{bare}")])
+    asked = _pref().build_preference_dataset(rows, "dpo", {"system_prompt": "Be kind."})[0][0]
+    assert asked["prompt"] == [{"role": "system", "content": "Be kind."}, *_HISTORY]
+
+
+@pytest.mark.parametrize("held", ["Be brief.", ""])
+def test_a_system_prompt_that_was_set_goes_before_a_rendered_prompt_without_one(held):
+    from core.training.grpo import build_prompt_dataset
+
+    system = {"role": "system", "content": held}
+    row = _rendered_pair(_TEMPLATES["zephyr"], [system, *_HISTORY])
+    graded = {"prompt": row["prompt"], "completion": row["chosen"], "label": True}
+    kind = {"system_prompt": "Be kind."}
+    build = _pref().build_preference_dataset
+    for more, settings in (({}, kind), ({"system": "Be kind."}, {})):
+        pairs, labels = _dataset([{**row, **more}]), _dataset([{**graded, **more}])
+        for mapped in (
+            build(pairs, "dpo", settings)[0],
+            build(pairs, "kto", settings)[0],
+            build(labels, "kto", settings)[0],
+            build_prompt_dataset(pairs, **settings)[0],
+            build_prompt_dataset(labels, **settings)[0],
+        ):
+            assert mapped[0]["prompt"] == [{"role": "system", "content": "Be kind."}, *_HISTORY]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        _rendered_pair(_TEMPLATES["zephyr"].replace("2+2", "3+1")),
+        _rendered_pair(_TEMPLATES["zephyr"] + "Answer in French."),
+        _rendered_pair("<|system|>\nBe brief.</s>\n" + _TEMPLATES["zephyr"]),
+        _rendered_pair("<|user|>\n<|image_1|>\n" + _TEMPLATES["zephyr"][len("<|user|>\n") :]),
+        _rendered_pair("<|user|>\n2+2?</s>\n<|user|>\n4</s>\n<|user|>\nDouble it.</s>\n"),
+        _rendered_pair("2+2?\n\n4\n\nDouble it."),
+        _rendered_pair(_TEMPLATES["zephyr"], rejected = [_HISTORY[2], _HISTORY[1]]),
+    ],
+    ids = [
+        "other text",
+        "more text",
+        "more system",
+        "picture",
+        "other roles",
+        "no roles",
+        "other history",
+    ],
+)
+def test_a_prompt_that_says_more_than_the_shared_history_stays_as_it_is(row):
+    assert _pref().build_preference_dataset(_dataset([row]), "dpo")[0][0]["prompt"] == _pasted(
+        row["prompt"]
+    )
+
+
+def test_a_rendered_prompt_that_was_asked_for_or_has_text_replies_stays_as_it_is():
+    text = _TEMPLATES["zephyr"]
+    build = _pref().build_preference_dataset
+    named = build(_dataset([_rendered_pair(text)]), "dpo", {"prompt_column": "prompt"})[0][0]
+    assert named["prompt"] == _pasted(text)
+    plain = build(_dataset([{"prompt": text, "chosen": "8", "rejected": "5"}]), "dpo")[0][0]
+    assert plain["prompt"] == _pasted(text)
+
+
+def test_grpo_reads_a_rendered_prompt_from_the_replies_in_both_splits():
+    from core.training.grpo import build_prompt_dataset
+
+    row = _rendered_pair(_TEMPLATES["zephyr"])
+    graded = _dataset([{"prompt": row["prompt"], "completion": row["chosen"], "label": True}])
+    assert build_prompt_dataset(graded)[0][0]["prompt"] == _HISTORY
+    rows = _dataset([row])
+    mapped, prompt, answer = build_prompt_dataset(rows)
+    assert (mapped[0]["prompt"], prompt, answer) == (_HISTORY, "prompt", None)
+    assert build_prompt_dataset(rows, prompt_column = prompt)[0][0]["prompt"] == _HISTORY
+    named = build_prompt_dataset(rows, prompt_column = "prompt")[0][0]
+    assert named["prompt"] == _pasted(_TEMPLATES["zephyr"])
+
+
 def test_explicit_prompt_keeps_multi_turn_completions():
     pref = _pref()
     user = {"role": "user", "content": "2+2?"}

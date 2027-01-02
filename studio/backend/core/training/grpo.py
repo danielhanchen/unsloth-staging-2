@@ -1638,6 +1638,73 @@ def _is_empty(message: dict) -> bool:
     return not message["content"].strip() and not message.get("tool_calls")
 
 
+_TEMPLATE_MARK = _re.compile(
+    r"""\s | \#{1,6} | : | \[/?INST\] | </?s> | <(?:bos|eos|(?:start|end)_of_turn)>
+    | \[\|[a-z_]{1,40}\|\] | <(?![|\uff5c]?(?:image|img|audio|video))
+        (?:[|\uff5c][^<>\n]{1,40} | [^<>\n]{1,40}[|\uff5c])>
+    | \b(?:system|user|human|assistant|model|gpt|bot)\b(?=[ \t]*[:\n<])""",
+    _re.I | _re.X,
+)
+_TEMPLATE_ROLE = _re.compile(
+    r"(?P<assistant>/INST|assistant|model|gpt|bot)|(?P<user>user|human|INST)|(?P<system>system)",
+    _re.I,
+)
+_TEMPLATE_GAP = 120
+
+
+def _marks_role(gap: str, role: Optional[str]) -> bool:
+    position = 0
+    while position < len(gap):
+        mark = _TEMPLATE_MARK.match(gap, position)
+        if mark is None:
+            return False
+        position = mark.end()
+    named = [found.lastgroup for found in _TEMPLATE_ROLE.finditer(gap)]
+    return (named[-1] if named else None) == role
+
+
+def _is_rendered(text: str, turns: list[dict]) -> bool:
+    position = 0
+    for turn in turns:
+        content, start = turn["content"].strip(), position
+        if not content:
+            return False
+        while True:
+            start = text.find(content, start, position + _TEMPLATE_GAP + len(content))
+            if start < 0:
+                return False
+            if _marks_role(text[position:start], turn["role"]):
+                break
+            start += 1
+        position = start + len(content)
+    rest = text[position:]
+    return len(rest) <= _TEMPLATE_GAP and (
+        _marks_role(rest, None) or _marks_role(rest, "assistant")
+    )
+
+
+def rendered_history(
+    text: Any, system_prompt: Optional[str], *conversations: Any
+) -> Optional[list[dict]]:
+    """Shared turns before the last reply, if `text` renders them; `system_prompt` replaces a system turn it omits."""
+    if not isinstance(text, str) or not _TEMPLATE_MARK.match(text.lstrip()):
+        return None
+    history = None
+    for turns in map(_messages, conversations):
+        if not turns or len(turns) < 2 or turns[-1]["role"] != "assistant":
+            return None
+        if history is not None and turns[:-1] != history:
+            return None
+        history = turns[:-1]
+    if not history or history[-1]["role"] != "user" or any("tool_calls" in t for t in history):
+        return None
+    if _is_rendered(text, history):
+        return history
+    if history[0]["role"] == "system" and len(history) > 1 and _is_rendered(text, history[1:]):
+        return history[1:] if system_prompt else history
+    return None
+
+
 def _turn_keys(dataset, columns, wanted) -> set:
     features = getattr(dataset, "features", None) or {}
     found: set = set()
@@ -1891,6 +1958,10 @@ def reading_column(
     if not answers or len(found) > 1:
         return None
     return next((c for c in topics if _changes_answers(dataset, c, asked, answers)), None)
+
+
+class _FoundPrompt(str):
+    """A prompt column nobody asked for, so the eval split is read by the same rule."""
 
 
 class _ChoicePrompt(tuple):
@@ -2170,6 +2241,7 @@ def build_prompt_dataset(
     pair = prompt_column if isinstance(prompt_column, tuple) else None
     source = pair[1] if pair else prompt_column
     options = () if prompt_column else option_columns(columns)
+    found_prompt = not prompt_column or isinstance(prompt_column, _FoundPrompt)
     if options and _default_prompt_column(columns) is None:
         source = next((name for name in _OPTION_CONTEXTS if name in columns), None)
     column = source or _default_prompt_column(columns)
@@ -2229,6 +2301,13 @@ def build_prompt_dataset(
         and first_row is not None
         and _final_assistant(first_row.get(prompt_col)) is not None
     )
+    # Preference files can hold the history twice: as text in `prompt` and as turns in the replies.
+    sides = ()
+    if found_prompt and not pair and not choice:
+        replies = (("chosen", "rejected"), ("completion",))
+        sides = next((names for names in replies if {*names} <= {*columns}), ())
+    if sides and isinstance((first_row or {}).get(prompt_col), str):
+        prompt_col = _FoundPrompt(prompt_col)
     selected = (
         choice or pair or prompt_col,
         answer_col or (prompt_col if answer_from_messages else None),
@@ -2238,6 +2317,11 @@ def build_prompt_dataset(
 
     def _row(example):
         prompt = example[prompt_col]
+        system = _row_system_prompt(example, system_prompt, (prompt_col, answer_col))
+        if sides:
+            history = rendered_history(prompt, system, *(example[side] for side in sides))
+            if history:
+                prompt = [{key: turn[key] for key in ("role", "content")} for turn in history]
         if pair == _ALPACA_PROMPT:
             prefix = _content_text(example[pair[0]]).strip()
             prompt = f"{prefix}\n\n{_content_text(prompt).strip()}".strip()
@@ -2247,7 +2331,6 @@ def build_prompt_dataset(
             prompt = _with_choices(
                 prompt, _options_cell(example, choice[-choice.width :]), choice.labels
             )
-        system = _row_system_prompt(example, system_prompt, (prompt_col, answer_col))
         # The context can mention every option without listing its label.
         if pair and pair != _ALPACA_PROMPT and isinstance(prompt, str) and prompt.strip():
             prefix = _content_text(example[pair[0]]).strip()
