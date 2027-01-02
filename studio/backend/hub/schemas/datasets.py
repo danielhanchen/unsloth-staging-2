@@ -37,6 +37,7 @@ class CheckFormatResponse(BaseModel):
     multimodal_columns: Optional[List[str]] = None
     suggested_mapping: Optional[Dict[str, str]] = None
     detected_image_column: Optional[str] = None
+    detected_image_columns: Optional[List[str]] = None
     detected_audio_column: Optional[str] = None
     detected_text_column: Optional[str] = None
     detected_speaker_column: Optional[str] = None

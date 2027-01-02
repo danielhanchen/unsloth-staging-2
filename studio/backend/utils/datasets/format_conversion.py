@@ -13,7 +13,7 @@ from numbers import Number
 from .cells import _SHAREGPT_ROLES, cell_text, content_text, system_cells
 from .chat_media import may_rename_parts, part_media, pictures_as_image_parts
 from .iterable import is_streaming_dataset
-from .vision_rows import THREADS_FROM, PictureKeeper, VisionRows, cell_reader
+from .vision_rows import THREADS_FROM, PictureKeeper, VisionRows, cell_reader, picture_cell
 from .remote_images import (
     fetch_opted_in_image_bytes,
     fetch_untrusted_image_bytes,
@@ -933,6 +933,7 @@ def convert_to_vlm_format(
     system_column = None,
     pictures = None,
     left_out = None,
+    image_columns = None,
 ):
     """Returns a list, not a Dataset, so PIL Images are preserved; `left_out` takes a warning for the page."""
     from utils.account_context import current_account
@@ -970,6 +971,7 @@ def convert_to_vlm_format(
     as_label = getattr((getattr(dataset, "features", None) or {}).get(text_column), "int2str", None)
     if uses_dynamic and instruction_column:
         show_choices = _shows_choices(dataset, instruction_column, text_column, as_label)
+    picture_columns = tuple(image_columns) if image_columns else image_column
     _repo_files = {}  # name -> downloaded file, so that reading a picture again asks no server
 
     def _fetch_repo_image(name):
@@ -1008,7 +1010,7 @@ def convert_to_vlm_format(
         index,
         fetched = None,
     ):
-        image_data = sample[image_column]
+        image_data = picture_cell(sample, picture_columns)
         is_image_list = isinstance(image_data, list)
         if is_image_list:
             images = fetched if fetched is not None else _load_images(image_data)
@@ -1049,6 +1051,8 @@ def convert_to_vlm_format(
             current_instruction = instruction
 
         marker_count = current_instruction.count("<image>") if is_image_list else 0
+        if image_columns and (len(images) == 1 or marker_count != len(images)):
+            marker_count = 0
         if marker_count not in (0, len(images)):
             raise _RowProblem(
                 f"Image list has {len(images)} images but the question has "
@@ -1201,7 +1205,7 @@ def convert_to_vlm_format(
 
     logger.info(f"🔄 Converting {total} samples to VLM format...")
     converted_list = [] if has_urls else PictureKeeper()
-    _reader = None if has_urls else cell_reader(dataset, image_column, _load_image)
+    _reader = None if has_urls else cell_reader(dataset, picture_columns, _load_image)
     failed_count = 0
     first_failure = ""
 

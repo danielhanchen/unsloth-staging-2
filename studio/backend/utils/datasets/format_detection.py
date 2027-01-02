@@ -16,7 +16,7 @@ from .cells import (
 )
 from .chat_media import chat_media, first_media_row
 from .raw_text import resolve_column_names
-from .vlm_processing import INSTRUCTION_COLUMNS
+from .vlm_processing import _QUESTION_COLUMNS, INSTRUCTION_COLUMNS
 
 
 def _keyword_in_column(keyword: str, col_name: str) -> bool:
@@ -1612,6 +1612,73 @@ def _detect_pictures_in_chats(dataset, sample):
     return found
 
 
+_NUMBERED_PICTURE = re.compile(r"(?i)((?:image|img|picture|photo)[ _-]?)([0-9]{1,2})")
+
+
+def _numbered_beside(columns, chosen) -> list:
+    name = _NUMBERED_PICTURE.fullmatch(chosen or "")
+    if not name:
+        return []
+    found = {}
+    for column in columns:
+        other = _NUMBERED_PICTURE.fullmatch(column)
+        if other and other[1] == name[1]:
+            found.setdefault(int(other[2]), column)
+    numbers = sorted(found)
+    if len(numbers) < 2 or numbers[0] > 1 or numbers[-1] - numbers[0] != len(numbers) - 1:
+        return []
+    return [found[number] for number in numbers]
+
+
+def _pictures_of_one_question(dataset, columns, image_column, text_column) -> Optional[list]:
+    """BLINK, MMMU and EMMA keep the pictures of a question in numbered columns, empty where a row has fewer."""
+    if not any(column.lower() in _QUESTION_COLUMNS for column in columns) or any(
+        _keyword_in_column(word, text_column) for word in _CAPTION_WORDS
+    ):
+        return None
+    features = getattr(dataset, "features", None) or {}
+    pictures = []
+    for column in _numbered_beside(columns, image_column):
+        feature = features.get(column)
+        if type(feature).__name__ == "Image" and feature.decode:
+            pictures.append(column)
+            continue
+        cells = [row[column] for row in islice(dataset, 32) if row.get(column) is not None]
+        if not all(map(_is_decoded_image_value, cells)):
+            return None
+        if cells:
+            pictures.append(column)
+    return pictures if len(pictures) > 1 else None
+
+
+def left_out_pictures_warning(dataset, structure) -> Optional[str]:
+    image_column = structure.get("image_column")
+    if structure.get("format") != "simple_image_text" or not image_column:
+        return None
+    used = structure.get("image_columns") or [image_column]
+    rows = list(islice(dataset, 32))
+    columns = list(rows[0]) if rows else []
+    numbered = _numbered_beside(columns, image_column)
+    left_out = [
+        column
+        for column in columns
+        if column not in used
+        and any(
+            _is_decoded_image_value(row.get(column))
+            # A link beside a picture is often the same picture, unless the columns are numbered.
+            or (column in numbered and _is_image_value(row.get(column)))
+            for row in rows
+        )
+    ]
+    if not left_out:
+        return None
+    return (
+        f"Only the pictures of {', '.join(used)} are trained. {', '.join(left_out)} "
+        f"{'holds' if len(left_out) == 1 else 'hold'} pictures too, which the model does not see. If a row needs "
+        "them, put all its pictures into one column as a list and choose that column as the image column."
+    )
+
+
 def detect_vlm_dataset_structure(dataset, pictures = None):
     # Imported here: this module is also loaded on its own by file path.
     from .cells import text_cell_check
@@ -1932,6 +1999,9 @@ def detect_vlm_dataset_structure(dataset, pictures = None):
             "format": "simple_image_text",
             "needs_conversion": True,
             "image_column": found_image,
+            "image_columns": _pictures_of_one_question(
+                dataset, column_names, found_image, found_text
+            ),
             "text_column": found_text,
             "messages_column": None,
         }

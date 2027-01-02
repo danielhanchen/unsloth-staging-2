@@ -980,6 +980,7 @@ def check_format_response(
             multimodal_columns = result.get("multimodal_columns"),
             suggested_mapping = result.get("suggested_mapping"),
             detected_image_column = result.get("detected_image_column"),
+            detected_image_columns = result.get("detected_image_columns"),
             detected_audio_column = result.get("detected_audio_column"),
             detected_text_column = result.get("detected_text_column"),
             detected_speaker_column = result.get("detected_speaker_column"),

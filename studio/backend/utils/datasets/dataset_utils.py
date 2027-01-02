@@ -1304,8 +1304,10 @@ def format_and_template_dataset(
         elif vlm_structure["needs_conversion"]:
             if vlm_text_column is None:
                 vlm_text_column = vlm_structure["text_column"]
+            image_columns = None
             if vlm_image_column is None:
                 vlm_image_column = vlm_structure["image_column"]
+                image_columns = vlm_structure.get("image_columns")
 
             if vlm_text_column is None or vlm_image_column is None:
                 columns = list(next(iter(dataset)).keys()) if dataset else []
@@ -1353,6 +1355,7 @@ def format_and_template_dataset(
                     instruction = instruction,
                     text_column = vlm_text_column,
                     image_column = vlm_image_column,
+                    image_columns = image_columns,
                     dataset_name = dataset_name,
                     progress_callback = progress_callback,
                     dataset_revision = dataset_revision,

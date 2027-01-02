@@ -1732,9 +1732,11 @@ class UnslothTrainer:
     def _fail_run(self, label, exc) -> None:
         import traceback
 
+        from utils.datasets.vision_rows import explained_error
+
         logger.error(f"{label} error: {exc}")
         logger.error(f"Full traceback:\n{traceback.format_exc()}")
-        self._update_progress(is_training = False, error = str(exc))
+        self._update_progress(is_training = False, error = explained_error(exc))
 
     def _use_training_template(self, label) -> None:
         self.tokenizer = get_training_chat_template(
@@ -4959,10 +4961,11 @@ class UnslothTrainer:
                 "row. Check your train split, slice range, and dataset filters."
             )
         except Exception as e:
+            from utils.datasets.vision_rows import explained_error
             model = self.model_name or "this model"
             return (
                 f"Cannot start training: failed to build the first training batch "
-                f"for '{model}': {e}"
+                f"for '{model}': {explained_error(e)}"
             )
 
         try:

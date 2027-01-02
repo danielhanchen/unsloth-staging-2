@@ -7,6 +7,7 @@ export type CheckFormatResponse = {
   columns: string[];
   suggested_mapping?: Record<string, string> | null;
   detected_image_column?: string | null;
+  detected_image_columns?: string[] | null;
   detected_audio_column?: string | null;
   detected_text_column?: string | null;
   detected_speaker_column?: string | null;

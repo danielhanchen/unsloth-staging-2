@@ -19,6 +19,25 @@ test("the preview says where the pictures are", () => {
   );
 });
 
+test("the preview names every picture column of a question", () => {
+  const found = {
+    detected_format: "simple_image_text",
+    detected_image_column: "image_1",
+    detected_text_column: "answer",
+  };
+  assert.equal(
+    datasetReadyDetail({
+      ...found,
+      detected_image_columns: ["image_1", "image_2"],
+    }),
+    "The pictures of each question are in the columns image_1, image_2 and the text is in the column answer.",
+  );
+  assert.equal(
+    datasetReadyDetail({ ...found, detected_image_columns: null }),
+    "The pictures are in the column image_1 and their text is in the column answer.",
+  );
+});
+
 test("no internal name of a format reaches the page", () => {
   const formats = [
     "alpaca",

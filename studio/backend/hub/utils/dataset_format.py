@@ -13,6 +13,7 @@ from utils.datasets.format_detection import (
     detect_vlm_dataset_structure,
     hidden_option_columns,
     is_plain_text_dataset,
+    left_out_pictures_warning,
     only_empty_image_lists,
 )
 from utils.datasets.recipe_columns import recipe_mapping
@@ -96,12 +97,14 @@ def check_dataset_format(
                     f"Could not auto-detect {' or '.join(missing)} column. "
                     "Please assign image and text columns manually."
                 )
+        warning = warning or left_out_pictures_warning(dataset, vlm_structure)
         return {
             "requires_manual_mapping": requires_mapping,
             "detected_format": vlm_structure["format"],
             "columns": columns,
             "suggested_mapping": None,
             "detected_image_column": vlm_structure.get("image_column"),
+            "detected_image_columns": vlm_structure.get("image_columns"),
             "detected_text_column": vlm_structure.get("text_column"),
             "is_image": multimodal_info["is_image"],
             "multimodal_columns": multimodal_info.get("multimodal_columns"),

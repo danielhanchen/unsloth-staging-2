@@ -25,6 +25,7 @@ type Checked = Pick<
   | "detected_format"
   | "chat_column"
   | "detected_image_column"
+  | "detected_image_columns"
   | "detected_text_column"
 >;
 
@@ -50,6 +51,9 @@ export function datasetReadyDetail(data: Checked): string {
       : `The pictures of ${chats} are in a column of their own.`;
   }
   if (format === "simple_image_text" && pictures && data.detected_text_column) {
+    if (data.detected_image_columns) {
+      return `The pictures of each question are in the columns ${data.detected_image_columns.join(", ")} and the text is in the column ${data.detected_text_column}.`;
+    }
     return `The pictures are in the column ${pictures} and their text is in the column ${data.detected_text_column}.`;
   }
   if (format === "chatml" && data.chat_column) {

@@ -126,8 +126,14 @@ class PictureKeeper:
         return VisionRows(self.rows)
 
 
+def picture_cell(row, column):
+    if isinstance(column, tuple):
+        return [row[name] for name in column if row[name] is not None]
+    return row[column]
+
+
 def _read_cell(dataset, column, index):
-    cell = dataset[index][column]
+    cell = picture_cell(dataset[index], column)
     return cell if isinstance(cell, list) else [cell]
 
 
@@ -136,9 +142,9 @@ class cell_reader:
 
     def __init__(self, dataset, column, resolve):
         self.column, self.resolve = column, resolve
-        self.source = (
-            dataset.select_columns([column]) if _pictures_are_local(dataset, column) else None
-        )
+        columns = list(column) if isinstance(column, tuple) else [column]
+        local = all(_pictures_are_local(dataset, name) for name in columns)
+        self.source = dataset.select_columns(columns) if local else None
 
     def mark(self, image, index, k, cell):
         from PIL import Image
@@ -174,3 +180,13 @@ def _pictures_are_local(dataset, column):
         return len(paths) == 0 or "://" not in paths[0].as_py()
     except Exception:  # noqa: BLE001 - an unusual column keeps today's behaviour
         return False
+
+
+def explained_error(exc) -> str:
+    message = str(exc)
+    if "Mismatch in `image` token count" not in message:
+        return message
+    return (
+        "The pictures of one row need more tokens than the context length allows. Raise the context length or "
+        f"choose a smaller image size. ({message})"
+    )

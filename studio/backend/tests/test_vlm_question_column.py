@@ -486,3 +486,114 @@ def test_empty_last_option_columns_are_not_shown(empty):
     columns = {"A": ["red", "cube"], "B": ["blue", "ball"], "C": last, "D": last}
     out = _format({"question": _MC_QUESTIONS, **columns, "answer": ["B", "A"]})
     assert [_turns(row)[0] for row in out] == _MC_SHOWN
+
+
+def _numbered(columns, **rows):
+    from datasets import Features, Image as ImageFeature, Value
+
+    cells = {
+        name: [
+            None if shade is None else Image.new("RGB", (8, 8), (shade, 0, 0)) for shade in shades
+        ]
+        for name, shades in columns.items()
+    }
+    features = {name: ImageFeature() for name in cells} | {name: Value("string") for name in rows}
+    return Dataset.from_dict({**cells, **rows}, features = Features(features))
+
+
+def _shades(dataset, mapping = None):
+    info = format_and_template_dataset(
+        dataset,
+        model_name = "unsloth/Qwen3-VL-8B-Instruct",
+        tokenizer = None,
+        is_vlm = True,
+        custom_format_mapping = mapping,
+    )
+    assert info["success"], info["errors"]
+    return [
+        [
+            part["image"].getpixel((0, 0))[0]
+            for part in row["messages"][0]["content"]
+            if part["type"] == "image"
+        ]
+        for row in info["dataset"]
+    ]
+
+
+_ASKED = {"question": ["Which picture fits?", "Same or not?"], "answer": ["the third", "same"]}
+
+
+@pytest.mark.parametrize("free", [0, 1 << 30])
+@pytest.mark.parametrize(
+    "names", [("image_1", "image_2", "image_3"), ("image0", "image1", "image2")]
+)
+def test_all_numbered_pictures_of_a_question_are_trained(monkeypatch, names, free):
+    from utils.datasets import vision_rows
+
+    monkeypatch.setattr(vision_rows, "_free_bytes", lambda: free)
+    first, second, third = names
+    rows = _numbered({third: [3, None], first: [1, 4], second: [2, 5]}, **_ASKED)
+
+    assert _shades(rows) == [[1, 2, 3], [4, 5]]
+    assert _shades(rows, {second: "image", "answer": "text"}) == [[2], [5]]
+    checked = check_dataset_format(rows, is_vlm = True)
+    assert checked["detected_image_columns"] == [first, second, third]
+    assert checked["warning"] is None
+
+
+def test_an_empty_first_picture_cell_keeps_the_row():
+    rows = _numbered({"image_1": [None, 4], "image_2": [2, 5]}, **_ASKED)
+    assert _shades(rows) == [[2], [4, 5]]
+
+
+def test_picture_marks_in_the_question():
+    asked = {"question": ["<image> or <image>?", "What is in <image>?"], "answer": ["a", "b"]}
+    rows = _numbered({"image_1": [1, 4], "image_2": [2, 5]}, **asked)
+    assert _shades(rows) == [[1, 2], [4, 5]]
+
+
+@pytest.mark.parametrize(
+    "columns, rows, trained, named",
+    [
+        (("image_before", "image_after"), _ASKED, "image_before", "image_after"),
+        (("image", "mask"), _ASKED, "image", "mask"),
+        (("image", "image_1", "image_2"), _ASKED, "image", "image_1, image_2"),
+        (("image_1", "image_3"), _ASKED, "image_1", "image_3"),
+        (("image_2", "image_3"), _ASKED, "image_2", "image_3"),
+        (("image_1", "image_2"), {"caption": ["a cat", "a dog"]}, "image_1", "image_2"),
+        (("image1", "image2"), {"prompt": ["a", "b"], "text": ["c", "d"]}, "image1", "image2"),
+        (("image_1", "image_2", "mask_1"), _ASKED, "image_1, image_2", "mask_1"),
+    ],
+)
+def test_the_check_names_the_pictures_it_leaves_out(columns, rows, trained, named):
+    rows = _numbered({name: [i + 1, i + 11] for i, name in enumerate(columns)}, **rows)
+    count = len(trained.split(", "))
+
+    assert _shades(rows) == [list(range(1, count + 1)), list(range(11, count + 11))]
+    warning = check_dataset_format(rows, is_vlm = True)["warning"]
+    assert f"Only the pictures of {trained} are trained. {named} hold" in warning
+
+
+def test_the_check_of_untyped_rows_agrees():
+    rows = _numbered({"image_1": [1, 4], "image_2": [2, None], "image_3": [None, None]}, **_ASKED)
+    checked = check_dataset_format(list(rows), is_vlm = True)
+    assert checked["detected_image_columns"] == ["image_1", "image_2"]
+    assert checked["warning"] is None
+
+
+def test_one_picture_column_gets_no_warning():
+    rows = _numbered({"image_1": [1, 2], "image_2": [None, None]}, **_ASKED)
+    links = rows.select_columns(["image_1", "question", "answer"]).add_column(
+        "image_url", ["https://a.b/c.png"] * 2
+    )
+    assert check_dataset_format(links, is_vlm = True)["warning"] is None
+    assert check_dataset_format(rows, is_vlm = True)["warning"] is None
+    assert _shades(rows) == [[1], [2]]
+
+
+def test_too_many_pictures_for_the_context_say_what_to_change():
+    from utils.datasets.vision_rows import explained_error
+
+    cut = ValueError("Mismatch in `image` token count between text and `input_ids`. Got ids=[2016]")
+    assert "Raise the context length" in explained_error(cut) and str(cut) in explained_error(cut)
+    assert explained_error(ValueError("other")) == "other"
