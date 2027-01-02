@@ -187,7 +187,7 @@ def test_acquire_for_waits_outside_arbiter_lock(card, backend, monkeypatch):
         model = box.pop()
         inside.set()
         assert unloaded.wait(10)
-        # Needs gpu_arbiter._lock: waiting under it would stall until LOAD_WAIT_S.
+        # Needs gpu_arbiter._lock: a wait under it would end without the memory.
         snapshot_ok.append(gpu_arbiter.owner_snapshot())
         del model
         holder_done.set()
@@ -206,16 +206,23 @@ def test_acquire_for_waits_outside_arbiter_lock(card, backend, monkeypatch):
     with gpu_arbiter._lock:
         gpu_arbiter._owner = gpu_arbiter.DIFFUSION
         gpu_arbiter._residents[gpu_arbiter.DIFFUSION] = None
-    monkeypatch.setattr(late_release, "LOAD_WAIT_S", 5.0)
-    began = time.monotonic()
+    freed, wait = [], late_release.wait
+
+    def record_wait(*args, **kwargs):
+        done = wait(*args, **kwargs)
+        if unloaded.is_set():
+            freed.append(done)
+        return done
+
+    monkeypatch.setattr(late_release, "wait", record_wait)
     try:
         gpu_arbiter.acquire_for(gpu_arbiter.CHAT)
-        elapsed = time.monotonic() - began
         assert holder_done.wait(10)
         assert snapshot_ok
         assert card.reserved == 0
-        assert elapsed < 3.0
+        assert freed and all(freed)
     finally:
+        unloaded.set()
         thread.join(10)
         gpu_arbiter.release(gpu_arbiter.CHAT)
 
