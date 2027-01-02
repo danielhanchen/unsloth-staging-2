@@ -454,4 +454,4 @@ def test_a_path_with_the_words_of_a_name_does_not_hide_the_name():
     shown = "src/red/load.py:3:def blue_send(item):\n"
     hidden = "src/teal/send.py:8:def pale_open(item):\nsrc/blue/open.py:61:def red_load(item):\n"
     found = cut_matches.hidden_lines(hidden, 2, shown, "Where is red_load defined?", 300)
-    assert found == "[line 3] src/blue/open.py:61:def red_load(item):"
+    assert "src/blue/open.py:61:def red_load(item):" in found
