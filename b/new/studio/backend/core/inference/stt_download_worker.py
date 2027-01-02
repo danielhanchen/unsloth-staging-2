@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional, Sequence
+
+from hub.utils.hf_tokens import apply_token_to_child_env
+
+from utils.native_tls import activate_native_tls
+from utils.happy_eyeballs import activate_happy_eyeballs
+from utils.subprocess_compat import survive_refused_windows_libraries
+
+activate_native_tls()
+activate_happy_eyeballs()
+survive_refused_windows_libraries(("_windows_hub_refs",))
+
+
+TERMINATE_GRACE_SECONDS = 15.0
+
+
+def backend_dir() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def spawn_download(
+    args: Sequence[str],
+    hf_token: Optional[str] = None,
+    *,
+    hub_cache: Optional[Path] = None,
+) -> subprocess.Popen:
+    """Keep the token out of argv: ps shows it."""
+    cwd = backend_dir()
+    from utils.hf_cache_settings import get_hf_cache_paths
+
+    env = get_hf_cache_paths().child_env()
+    if hub_cache is not None:
+        env["HF_HUB_CACHE"] = str(hub_cache)
+    env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    # Xet's out-of-order chunks break partial-file progress.
+    env["HF_HUB_DISABLE_XET"] = "1"
+    # Parallel Range chunks leave sparse partials a resume cannot reuse.
+    env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+    # False must be scrubbed from the child env; None keeps the ambient login.
+    apply_token_to_child_env(env, hf_token)
+    existing_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{cwd}{os.pathsep}{existing_path}" if existing_path else str(cwd)
+    from utils.process_lifetime import adopt_pid, child_popen_kwargs
+
+    process = subprocess.Popen(
+        [sys.executable, "-m", "core.inference.stt_download_worker", *args],
+        env = env,
+        cwd = str(cwd),
+        stdout = subprocess.DEVNULL,
+        stderr = subprocess.PIPE,
+        **child_popen_kwargs(),
+    )
+    adopt_pid(process.pid)
+    return process
+
+
+def terminate_download(process: subprocess.Popen) -> None:
+    try:
+        process.terminate()
+    except Exception:  # noqa: BLE001
+        return
+
+    def escalate() -> None:
+        time.sleep(TERMINATE_GRACE_SECONDS)
+        try:
+            if process.poll() is None:
+                process.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target = escalate, daemon = True).start()
+
+
+def reap_download(process: subprocess.Popen) -> bytes:
+    """A PID kept after exit can be reused and signalled by terminate_all."""
+    from utils.process_lifetime import forget_pid
+
+    try:
+        _, stderr = process.communicate()
+    finally:
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int):
+            forget_pid(pid)
+    return stderr or b""
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description = "Download one dictation model.")
+    parser.add_argument("--repo-id", required = True)
+    parser.add_argument("--filename", action = "append", required = True)
+    parser.add_argument("--revision")
+    args = parser.parse_args(argv)
+
+    token = os.environ.get("HF_TOKEN") or None
+    from huggingface_hub import hf_hub_download
+
+    for filename in args.filename:
+        hf_hub_download(
+            repo_id = args.repo_id,
+            filename = filename,
+            revision = args.revision,
+            token = token,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

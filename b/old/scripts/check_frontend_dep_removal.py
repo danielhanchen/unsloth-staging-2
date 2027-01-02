@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+"""Guard against breaking npm dependency removals in studio/frontend.
+
+Diffs the current package.json against a git base, finds every package
+that was removed, and confirms each is no longer referenced anywhere
+in the repo. If a removed package is still imported and is not
+transitively resolvable through the new lockfile, exits non-zero with
+file:line citations.
+
+Usage:
+  python scripts/check_frontend_dep_removal.py
+  python scripts/check_frontend_dep_removal.py --base origin/main
+  python scripts/check_frontend_dep_removal.py --base HEAD~1
+  python scripts/check_frontend_dep_removal.py --base-pkg PATH --head-lock PATH
+
+Exit codes:
+  0  every removed dep is safe (no source refs or still resolvable)
+  1  at least one removed dep is referenced and not resolvable
+  2  invocation error (bad args, missing file, git error)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_PKG = "studio/frontend/package.json"
+FRONTEND_LOCK = "studio/frontend/package-lock.json"
+
+DEP_FIELDS = (
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+)
+
+EXPECTED_NOISE_FILES = {
+    "studio/frontend/package.json",
+    "studio/frontend/package-lock.json",
+    "studio/backend/core/data_recipe/oxc-validator/package.json",
+    "studio/backend/core/data_recipe/oxc-validator/package-lock.json",
+}
+
+JS_LIKE_EXT = re.compile(r"\.(ts|tsx|js|jsx|mjs|cjs|html|htm|css|scss|sass|json|jsonc)$")
+SCRIPT_LIKE_EXT = re.compile(r"\.(ts|tsx|js|jsx|mjs|cjs|mdx)$")
+STYLE_EXT = re.compile(r"\.(css|scss|sass)$")
+HTML_EXT = re.compile(r"\.(html|htm)$")
+TS_LIKE_EXT = re.compile(r"\.(ts|tsx|mts|cts|mdx)$")
+COMMAND_LIKE_EXT = re.compile(r"(\.(ya?ml|sh|ps1|bat)$|(^|/)Dockerfile[^/]*$)")
+
+GREP_INCLUDES = [
+    "--include=*.ts",
+    "--include=*.tsx",
+    "--include=*.js",
+    "--include=*.jsx",
+    "--include=*.mjs",
+    "--include=*.cjs",
+    "--include=*.html",
+    "--include=*.htm",
+    "--include=*.css",
+    "--include=*.scss",
+    "--include=*.sass",
+    "--include=*.json",
+    "--include=*.jsonc",
+    "--include=*.md",
+    "--include=*.mdx",
+    "--include=*.py",
+    "--include=*.rs",
+    "--include=*.toml",
+    "--include=*.yml",
+    "--include=*.yaml",
+    "--include=*.sh",
+    "--include=*.ps1",
+    "--include=*.bat",
+    "--include=Dockerfile*",
+]
+GREP_EXCLUDES = [
+    "--exclude-dir=node_modules",
+    "--exclude-dir=dist",
+    "--exclude-dir=.git",
+    "--exclude-dir=__pycache__",
+    "--exclude-dir=target",
+    "--exclude-dir=.next",
+    "--exclude-dir=build",
+    "--exclude-dir=.venv",
+    "--exclude-dir=venv",
+]
+
+PIP_PLAYWRIGHT = re.compile(
+    r"(pip\s+install\s+['\"]?playwright"
+    r"|python\s+-m\s+playwright"
+    r"|from\s+playwright"
+    r"|^\s*import\s+playwright)"
+)
+
+
+@dataclass
+class Hit:
+    file: str
+    line: int
+    kind: str
+    snippet: str
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> str:
+    res = subprocess.run(
+        cmd,
+        cwd = cwd or REPO_ROOT,
+        stdout = subprocess.PIPE,
+        stderr = subprocess.PIPE,
+        text = True,
+    )
+    return res.stdout if res.returncode == 0 else ""
+
+
+def read_pkg_at(base: str, path: str) -> dict:
+    out = run(["git", "show", f"{base}:{path}"])
+    if not out.strip():
+        return {}
+    return json.loads(out)
+
+
+def read_pkg_file(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding = "utf-8"))
+
+
+def all_decl_names(pkg: dict) -> set[str]:
+    names: set[str] = set()
+    for field in DEP_FIELDS:
+        names.update((pkg.get(field) or {}).keys())
+    return names
+
+
+def _resolve_install_path(parent_path: str, name: str, pkgs: dict) -> str | None:
+    """Mirrors Node resolution: walks up nested node_modules from `parent_path`."""
+    parts = parent_path.split("/node_modules/")
+    for i in range(len(parts), 0, -1):
+        prefix = "/node_modules/".join(parts[:i])
+        trial = (prefix + "/node_modules/" if prefix else "node_modules/") + name
+        if trial in pkgs:
+            return trial
+    if f"node_modules/{name}" in pkgs:
+        return f"node_modules/{name}"
+    return None
+
+
+def _deps_of(meta: dict) -> dict:
+    """Optional peers are skipped: they cannot keep a removed top-level dep reachable on their own."""
+    out = {}
+    for field in ("dependencies", "optionalDependencies"):
+        out.update(meta.get(field) or {})
+    peer_meta = meta.get("peerDependenciesMeta") or {}
+    for name, spec in (meta.get("peerDependencies") or {}).items():
+        if (peer_meta.get(name) or {}).get("optional"):
+            continue
+        out[name] = spec
+    return out
+
+
+def reachable_from_head(head_pkg: dict, lock: dict) -> set[str]:
+    """Excludes stale (orphaned) lockfile entries."""
+    pkgs = lock.get("packages", {})
+    if not pkgs:
+        return set()
+    roots = all_decl_names(head_pkg)
+    seen: set[str] = set()
+    frontier: list[str] = []
+    for name in roots:
+        p = _resolve_install_path("", name, pkgs)
+        if p:
+            frontier.append(p)
+    while frontier:
+        path = frontier.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        meta = pkgs.get(path, {})
+        for dep_name in _deps_of(meta):
+            p = _resolve_install_path(path, dep_name, pkgs)
+            if p and p not in seen:
+                frontier.append(p)
+    return seen
+
+
+def classify(pkg: str, file: str, content: str) -> str | None:
+    """Patterns are gated by file type so snippets in Python fixtures or Markdown do not count."""
+    if file in EXPECTED_NOISE_FILES:
+        return None
+
+    esc = re.escape(pkg)
+    sub = r"(?:/[^'\"`]*)?"
+
+    flags_dotall = re.DOTALL | re.MULTILINE
+
+    is_script = bool(SCRIPT_LIKE_EXT.search(file))
+    is_style = bool(STYLE_EXT.search(file))
+    is_html = bool(HTML_EXT.search(file))
+    is_ts = bool(TS_LIKE_EXT.search(file))
+
+    is_json = file.endswith(".json") or file.endswith(".jsonc")
+    if not (is_script or is_style or is_html or is_json):
+        return None
+
+    if is_style and re.search(rf"@import\s+['\"]{esc}{sub}['\"]", content):
+        return "css_import"
+    if is_script and re.search(
+        rf"(?<!@)\bimport\b[^;'\"]*?\bfrom\s+['\"]{esc}{sub}['\"]",
+        content,
+        flags_dotall,
+    ):
+        return "static_import"
+    if is_script and re.search(rf"(?<!@)\bimport\s+['\"]{esc}{sub}['\"]", content):
+        return "side_effect_import"
+    if is_script and re.search(rf"\bimport\(\s*['\"]{esc}{sub}['\"]\s*\)", content):
+        return "dynamic_import"
+    if is_script and re.search(rf"\brequire(?:\.resolve)?\(\s*['\"]{esc}{sub}['\"]\s*\)", content):
+        return "require"
+    if is_script and re.search(
+        rf"\bexport\b[^;'\"]*?\bfrom\s+['\"]{esc}{sub}['\"]",
+        content,
+        flags_dotall,
+    ):
+        return "re_export"
+    # Match pkg as a whole path segment so foo-extra is not counted as foo.
+    html_pkg = rf"{esc}(?:/[^'\"#?]*)?(?=['\"#?])"
+    if is_html and re.search(rf"<script[^>]*src\s*=\s*['\"][^'\"]*/{html_pkg}", content):
+        return "html_script"
+    if is_html and re.search(rf"<link[^>]*href\s*=\s*['\"][^'\"]*/{html_pkg}", content):
+        return "html_link"
+    if is_ts and re.search(rf"///\s*<reference\s+types\s*=\s*['\"]{esc}{sub}['\"]", content):
+        return "tsc_triple_slash"
+    if is_script and re.search(rf"\bnew\s+URL\(\s*['\"]{esc}{sub}['\"]", content):
+        return "new_url"
+    if is_style and re.search(
+        rf"\burl\(\s*['\"]?(?:[^)'\"\s]+/)?{esc}(?:/[^)'\"`]*)?['\"]?\s*\)",
+        content,
+    ):
+        return "css_url"
+    if is_script and re.search(rf"`{esc}{sub}`", content):
+        return "template_literal"
+    if is_script and re.search(rf"@import\(\s*['\"]{esc}{sub}['\"]\s*\)", content):
+        return "jsdoc_import"
+    if not JS_LIKE_EXT.search(file):
+        return None
+    if re.search(rf"['\"]{esc}(?:['\"]|/)", content):
+        return "string_literal"
+    return None
+
+
+def lockfile_root_sync(head_pkg: dict, head_lock: dict) -> list[str]:
+    """Warns when the lockfile's root dep map disagrees with package.json (npm install was not re-run)."""
+    warnings = []
+    if not head_lock:
+        return warnings
+    root = head_lock.get("packages", {}).get("", {})
+    lock_decl = {
+        **(root.get("dependencies") or {}),
+        **(root.get("devDependencies") or {}),
+        **(root.get("peerDependencies") or {}),
+        **(root.get("optionalDependencies") or {}),
+    }
+    pkg_decl = {}
+    for f in DEP_FIELDS:
+        pkg_decl.update(head_pkg.get(f) or {})
+    only_in_lock = set(lock_decl) - set(pkg_decl)
+    only_in_pkg = set(pkg_decl) - set(lock_decl)
+    if only_in_lock:
+        warnings.append(
+            f"lockfile <root> lists deps not in package.json (lockfile stale): {sorted(only_in_lock)}"
+        )
+    if only_in_pkg:
+        warnings.append(
+            f"package.json declares deps not in lockfile <root> (run npm install): {sorted(only_in_pkg)}"
+        )
+    return warnings
+
+
+def types_orphan_warnings(head_pkg: dict) -> list[str]:
+    decl = set()
+    for f in DEP_FIELDS:
+        decl.update((head_pkg.get(f) or {}).keys())
+    warnings = []
+    for name in decl:
+        if not name.startswith("@types/"):
+            continue
+        target = name[len("@types/") :]
+        if "__" in target:
+            scope, sub = target.split("__", 1)
+            target = f"@{scope}/{sub}"
+        if target == "node":
+            continue
+        if target not in decl:
+            warnings.append(
+                f"@types/{target.replace('@', '').replace('/', '__')} present but '{target}' is not declared"
+            )
+    return warnings
+
+
+_PKG_JSON_SKIP_KEYS = {
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+    "bundleDependencies",
+    "bundledDependencies",
+}
+
+_PKG_JSON_OPAQUE_KEYS = {
+    "browserslist",
+    "keywords",
+    "engines",
+    "engineStrict",
+    "packageManager",
+    "volta",
+    "files",
+    "directories",
+    "publishConfig",
+    "config",
+    "main",
+    "module",
+    "browser",
+    "types",
+    "typings",
+    "type",
+    "exports",
+    "imports",
+    "bin",
+    "man",
+    "scripts",  # handled separately via scripts_bin_refs()
+    "repository",
+    "bugs",
+    "homepage",
+    "funding",
+    "author",
+    "contributors",
+    "maintainers",
+    "license",
+    "licenses",
+    "name",
+    "version",
+    "description",
+    "private",
+    "sideEffects",
+    "workspaces",
+}
+
+
+def package_json_extra_refs(pkg: dict, target: str) -> list[str]:
+    """Catches refs outside dep blocks, such as overrides, patchedDependencies and eslintConfig.extends."""
+    target_sub = target + "/"
+    cites: list[str] = []
+
+    def matches(s: object) -> bool:
+        return isinstance(s, str) and (s == target or s.startswith(target_sub))
+
+    def walk(obj: object, path: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if path == "" and k in _PKG_JSON_SKIP_KEYS:
+                    continue
+                if path == "" and k in _PKG_JSON_OPAQUE_KEYS:
+                    continue
+                if matches(k):
+                    cites.append(f"{path}.{k}" if path else k)
+                walk(v, f"{path}.{k}" if path else k)
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                walk(v, f"{path}[{i}]")
+        elif isinstance(obj, str):
+            if matches(obj):
+                cites.append(f"{path}: {obj}")
+
+    walk(pkg, "")
+    return cites
+
+
+def build_bin_to_pkg(head_lock: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not head_lock:
+        return out
+    for path, meta in head_lock.get("packages", {}).items():
+        if not path:
+            continue
+        name = path.split("node_modules/")[-1]
+        bins = meta.get("bin")
+        if isinstance(bins, dict):
+            for binname in bins:
+                out.setdefault(binname, name)
+        elif isinstance(bins, str):
+            out.setdefault(name.split("/")[-1], name)
+    return out
+
+
+_SCRIPT_TOKENIZE = re.compile(r"\s*(?:&&|\|\||;|\|(?!\|))\s*")
+
+# Env wrappers whose wrapped bin follows their flags; script-name runners are handled per chunk.
+_SCRIPT_WRAPPERS = {"cross-env", "dotenv", "dotenvx", "env-cmd"}
+_ENV_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _next_real_bin(words: list[str], idx: int) -> str | None:
+    """Peels env prefixes, package-manager runners and wrapper bins to find the next real CLI binary."""
+    seen_wrappers: set[str] = set()
+    while idx < len(words):
+        while idx < len(words) and _ENV_PREFIX_RE.match(words[idx]):
+            idx += 1
+        if idx >= len(words):
+            return None
+
+        first = words[idx]
+        if first in {"npx", "pnpx", "bunx"} and idx + 1 < len(words):
+            idx += 1
+            continue
+        if first in {"pnpm", "yarn"} and idx + 2 < len(words) and words[idx + 1] in {"exec", "dlx"}:
+            idx += 2
+            continue
+
+        bin_token = first.removeprefix("./node_modules/.bin/").removeprefix("node_modules/.bin/")
+        if bin_token in _SCRIPT_WRAPPERS and bin_token not in seen_wrappers:
+            seen_wrappers.add(bin_token)
+            idx += 1
+            while idx < len(words):
+                tok = words[idx]
+                if tok.startswith("-") and tok != "--":
+                    idx += 1
+                    if (
+                        idx < len(words)
+                        and not words[idx].startswith("-")
+                        and not _ENV_PREFIX_RE.match(words[idx])
+                    ):
+                        idx += 1
+                    continue
+                if tok == "--":
+                    idx += 1
+                    break
+                break
+            continue
+        return bin_token
+    return None
+
+
+def scripts_bin_refs(head_pkg: dict, bin_to_pkg: dict[str, str]) -> dict[str, list[str]]:
+    """Unwraps prefixes and runners, so `cross-env CI=1 biome check` credits `biome`."""
+    import shlex
+
+    scripts = head_pkg.get("scripts", {}) or {}
+    refs: dict[str, list[str]] = {}
+    for script_name, raw_cmd in scripts.items():
+        if not isinstance(raw_cmd, str):
+            continue
+        for chunk in _SCRIPT_TOKENIZE.split(raw_cmd):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            try:
+                words = shlex.split(chunk, posix = True)
+            except ValueError:
+                words = chunk.split()
+            if not words:
+                continue
+            bin_name = _next_real_bin(words, 0)
+            if bin_name is None:
+                continue
+            pkg = bin_to_pkg.get(bin_name)
+            if pkg:
+                refs.setdefault(pkg, []).append(f"scripts.{script_name}: {raw_cmd}")
+    return refs
+
+
+def tsconfig_compiler_types_refs() -> set[str]:
+    """tsc loads compilerOptions.types implicitly, so they count as real uses."""
+    out: set[str] = set()
+    base = REPO_ROOT / "studio/frontend"
+    for name in ("tsconfig.json", "tsconfig.app.json", "tsconfig.node.json"):
+        path = base / name
+        if not path.exists():
+            continue
+        try:
+            text = path.read_text()
+            text = re.sub(r"//[^\n]*", "", text)
+            data = json.loads(text)
+        except (OSError, json.JSONDecodeError):
+            continue
+        types = (data.get("compilerOptions", {}) or {}).get("types", []) or []
+        for t in types:
+            if not isinstance(t, str):
+                continue
+            pkg = t.split("/", 1)[0] if not t.startswith("@") else "/".join(t.split("/", 2)[:2])
+            out.add(pkg)
+    return out
+
+
+def enumerate_dep_usage(head_pkg: dict, head_lock: dict) -> dict[str, list]:
+    """`unused` is a candidate list: verify before deletion."""
+    decl = all_decl_names(head_pkg)
+    bin_to_pkg = build_bin_to_pkg(head_lock) if head_lock else {}
+    script_refs = scripts_bin_refs(head_pkg, bin_to_pkg)
+    tsc_types = tsconfig_compiler_types_refs()
+
+    results: dict[str, list] = {
+        "used": [],
+        "unused": [],
+        "type_pkg_kept": [],
+        "type_pkg_orphan": [],
+    }
+    for name in sorted(decl):
+        if name.startswith("@types/"):
+            target = name[len("@types/") :]
+            if "__" in target:
+                scope, sub = target.split("__", 1)
+                target = f"@{scope}/{sub}"
+            if target == "node":
+                results["type_pkg_kept"].append(name)
+            elif target in decl:
+                results["type_pkg_kept"].append(name)
+            else:
+                results["type_pkg_orphan"].append(name)
+            continue
+        hits = find_usage(name)
+        used = bool(hits)
+        if not used and not name.startswith("@types/") and find_command_usage(name):
+            used = True
+        if not used and name in script_refs:
+            used = True
+        if not used and package_json_extra_refs(head_pkg, name):
+            used = True
+        if not used and name in tsc_types:
+            used = True
+        if used:
+            results["used"].append(name)
+        else:
+            results["unused"].append(name)
+    return results
+
+
+def find_imports_without_decl(head_pkg: dict) -> list[tuple[str, int, str]]:
+    """Reverse check: imports in studio/frontend/src with no matching package.json dep."""
+    decl = set()
+    for f in DEP_FIELDS:
+        decl.update((head_pkg.get(f) or {}).keys())
+    pattern = (
+        r"(?:\bfrom\s+|"
+        r"\bimport\s+(?:\(\s*)?|"
+        r"\brequire(?:\.resolve)?\(\s*)"
+        r"['\"]([^'\"./][^'\"]*)['\"]"
+    )
+    args = [
+        "grep",
+        "-rnE",
+        pattern,
+        "--include=*.ts",
+        "--include=*.tsx",
+        "--include=*.js",
+        "--include=*.jsx",
+        "studio/frontend/src",
+    ]
+    out = run(args)
+    missing = []
+    for line in out.splitlines():
+        m = re.match(r"^(?:\./)?([^:]+):(\d+):(.*)$", line)
+        if not m:
+            continue
+        file, ln, content = m.group(1), int(m.group(2)), m.group(3)
+        for spec_match in re.finditer(pattern, content):
+            spec = spec_match.group(1)
+            if spec.startswith("@"):
+                parts = spec.split("/", 2)
+                pkg_name = "/".join(parts[:2]) if len(parts) >= 2 else spec
+            else:
+                pkg_name = spec.split("/", 1)[0]
+            if pkg_name in decl:
+                continue
+            if pkg_name == "@":
+                continue
+            if pkg_name in {
+                "node:fs",
+                "node:path",
+                "fs",
+                "path",
+                "url",
+                "stream",
+                "crypto",
+                "buffer",
+                "util",
+                "events",
+                "child_process",
+            }:
+                continue
+            missing.append((file, ln, spec))
+    return missing
+
+
+def grep_repo(pat: str) -> list[tuple[str, int, str]]:
+    args = ["grep", "-rnE", pat] + GREP_INCLUDES + GREP_EXCLUDES + ["."]
+    out = run(args)
+    rows = []
+    for line in out.splitlines():
+        m = re.match(r"^(\./)?([^:]+):(\d+):(.*)$", line)
+        if m:
+            rows.append((m.group(2), int(m.group(3)), m.group(4)))
+    return rows
+
+
+_file_lines_cache: dict[str, list[str]] = {}
+
+
+def _read_file(path: str) -> list[str]:
+    if path not in _file_lines_cache:
+        try:
+            _file_lines_cache[path] = Path(path).read_text(errors = "replace").splitlines()
+        except (OSError, UnicodeDecodeError):
+            _file_lines_cache[path] = []
+    return _file_lines_cache[path]
+
+
+def find_usage(pkg: str) -> list[Hit]:
+    rows = grep_repo(re.escape(pkg))
+    hits = []
+    seen_keys: set[tuple[str, str]] = set()
+    for file, lineno, content in rows:
+        if pkg == "playwright" and PIP_PLAYWRIGHT.search(content):
+            continue
+        kind = classify(pkg, file, content)
+        if not kind:
+            # Multi-line window so one-import-per-line formatting still pairs import with from.
+            lines = _read_file(file)
+            lo = max(0, lineno - 26)
+            hi = min(len(lines), lineno + 25)
+            window = "\n".join(lines[lo:hi])
+            kind = classify(pkg, file, window)
+        if kind:
+            key = (file, kind)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            hits.append(Hit(file, lineno, kind, content[:160]))
+    return hits
+
+
+def _candidate_bin_names(pkg: str) -> set[str]:
+    """Scoped npm CLIs expose an unscoped bin (@biomejs/biome -> biome)."""
+    return {pkg, pkg.rsplit("/", 1)[-1]}
+
+
+def find_command_usage(pkg: str) -> list[Hit]:
+    """Limited to COMMAND_LIKE_EXT so `npx foo` in a TS fixture is not mistaken for real use."""
+    bins = sorted(_candidate_bin_names(pkg), key = len, reverse = True)
+    esc_bins = "|".join(re.escape(b) for b in bins)
+    # Not an f-string: the POSIX [[:space:]] classes and literal braces would clash.
+    grep_pat = (
+        r"(^|[[:space:]:;&|(\[])"
+        r"(npx[[:space:]]+|pnpm[[:space:]]+exec[[:space:]]+"
+        r"|yarn[[:space:]]+(dlx[[:space:]]+)?|bunx[[:space:]]+)?"
+        r"(" + esc_bins + r")"
+        r"([[:space:])};|\]]|$)"
+    )
+    py_pat = re.compile(
+        r"(^|[\s:;&|(\[])"
+        r"(?:npx\s+|pnpm\s+exec\s+|yarn\s+(?:dlx\s+)?|bunx\s+)?"
+        r"(" + esc_bins + r")"
+        r"([\s)};|\]]|$)"
+    )
+    hits: list[Hit] = []
+    seen: set[tuple[str, int]] = set()
+    for file, lineno, content in grep_repo(grep_pat):
+        if not COMMAND_LIKE_EXT.search(file):
+            continue
+        if pkg == "playwright" and PIP_PLAYWRIGHT.search(content):
+            continue
+        if not py_pat.search(content):
+            continue
+        key = (file, lineno)
+        if key in seen:
+            continue
+        seen.add(key)
+        hits.append(Hit(file, lineno, "command_bin", content[:160]))
+    return hits
+
+
+def types_target_name(pkg: str) -> str | None:
+    """Decodes scoped names: `@types/foo__bar` -> `@foo/bar`."""
+    if not pkg.startswith("@types/"):
+        return None
+    target = pkg[len("@types/") :]
+    if "__" in target:
+        scope, sub = target.split("__", 1)
+        return f"@{scope}/{sub}"
+    return target
+
+
+def find_types_runtime_usage(pkg: str, tsc_types: set[str]) -> list[Hit]:
+    """A removed `@types/X` must stay if `X` itself is still used."""
+    target = types_target_name(pkg)
+    if target is None:
+        return []
+    hits = find_usage(target)
+    if target in tsc_types:
+        hits.append(
+            Hit(
+                "studio/frontend/tsconfig*.json",
+                0,
+                "tsconfig_types",
+                f'compilerOptions.types includes "{target}"',
+            )
+        )
+    return hits
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description = __doc__, formatter_class = argparse.RawTextHelpFormatter)
+    p.add_argument(
+        "--base",
+        default = "origin/main",
+        help = "git ref to diff against (default: origin/main). "
+        "Examples: HEAD~1, main, a-tag, a-sha.",
+    )
+    p.add_argument("--base-pkg", help = "optional override: read base package.json from this path")
+    p.add_argument(
+        "--base-lock",
+        help = "optional override: read base package-lock.json from this path. "
+        "Used to recover the bin -> package mapping for removed packages so "
+        "scripts.foo still flags as a usage even after the PR drops node_modules/foo.",
+    )
+    p.add_argument(
+        "--head-pkg",
+        default = str(REPO_ROOT / FRONTEND_PKG),
+        help = "head package.json path (default: working tree)",
+    )
+    p.add_argument(
+        "--head-lock",
+        default = str(REPO_ROOT / FRONTEND_LOCK),
+        help = "head lockfile path (default: working tree). "
+        "Reachability analysis runs against this lockfile.",
+    )
+    p.add_argument("--verbose", action = "store_true")
+    p.add_argument(
+        "--strict",
+        action = "store_true",
+        help = "Also fail on hygiene warnings (lockfile sync, "
+        "@types orphans, imports without declared dep, unused deps).",
+    )
+    p.add_argument(
+        "--enumerate-dead",
+        action = "store_true",
+        help = "Print every declared dep that appears unused anywhere "
+        "in the repo. Informational; does not fail unless --strict.",
+    )
+    args = p.parse_args()
+
+    if args.base_pkg:
+        base_pkg = read_pkg_file(Path(args.base_pkg))
+    else:
+        base_pkg = read_pkg_at(args.base, FRONTEND_PKG)
+    head_pkg = read_pkg_file(Path(args.head_pkg))
+    if not base_pkg:
+        print(
+            f"ERROR: could not read base package.json at {args.base}:{FRONTEND_PKG}",
+            file = sys.stderr,
+        )
+        return 2
+    if not head_pkg:
+        print(
+            f"ERROR: could not read head package.json at {args.head_pkg}",
+            file = sys.stderr,
+        )
+        return 2
+
+    head_lock_path = Path(args.head_lock)
+    if not head_lock_path.exists():
+        print(
+            f"ERROR: head lockfile not found at {head_lock_path}",
+            file = sys.stderr,
+        )
+        return 2
+    head_lock = read_pkg_file(head_lock_path)
+
+    # Base lockfile only recovers bin -> package mappings for packages the PR removes.
+    if args.base_lock:
+        base_lock_path = Path(args.base_lock)
+        base_lock = read_pkg_file(base_lock_path) if base_lock_path.exists() else {}
+    else:
+        base_lock = read_pkg_at(args.base, FRONTEND_LOCK)
+
+    base_names = all_decl_names(base_pkg)
+    head_names = all_decl_names(head_pkg)
+    removed = sorted(base_names - head_names)
+
+    # Computed up front so --strict also fails on hygiene-only issues.
+    sync_warns = lockfile_root_sync(head_pkg, head_lock)
+    types_warns = types_orphan_warnings(head_pkg)
+    missing_imports = find_imports_without_decl(head_pkg)
+    enum = enumerate_dep_usage(head_pkg, head_lock) if args.enumerate_dead else None
+
+    def _print_hygiene() -> None:
+        if sync_warns:
+            print("Lockfile sync warnings:")
+            for w in sync_warns:
+                print(f"  - {w}")
+            print()
+        if types_warns:
+            print("@types orphan warnings:")
+            for w in types_warns:
+                print(f"  - {w}")
+            print()
+        if missing_imports:
+            print(f"Imports without a matching package.json dep ({len(missing_imports)}):")
+            for file, ln, spec in missing_imports[:20]:
+                print(f"  - {file}:{ln}  imports '{spec}'")
+            print()
+        if enum is not None:
+            print("Dead-dep enumeration:")
+            if enum["unused"]:
+                print(f"  unused ({len(enum['unused'])}):")
+                for n in enum["unused"]:
+                    print(f"    - {n}")
+            else:
+                print("  unused: none")
+            if enum["type_pkg_orphan"]:
+                print(f"  type_pkg_orphan ({len(enum['type_pkg_orphan'])}):")
+                for n in enum["type_pkg_orphan"]:
+                    print(f"    - {n}")
+            if args.verbose:
+                print(f"  used: {len(enum['used'])}")
+                print(f"  type_pkg_kept: {len(enum['type_pkg_kept'])}")
+            print()
+
+    hygiene_strict_fail = args.strict and (
+        sync_warns
+        or types_warns
+        or missing_imports
+        or (enum is not None and (enum["unused"] or enum["type_pkg_orphan"]))
+    )
+
+    if not removed:
+        print("[OK] no dependencies removed from studio/frontend/package.json")
+        if args.enumerate_dead or sync_warns or types_warns or missing_imports:
+            print()
+            _print_hygiene()
+        if hygiene_strict_fail:
+            print("FAIL (--strict): one or more hygiene warnings present")
+            return 1
+        return 0
+
+    print(f"Checking {len(removed)} removed package(s) from studio/frontend/package.json")
+    print(f"Base: {args.base}    Head: working tree")
+    print()
+
+    reachable_paths = reachable_from_head(head_pkg, head_lock) if head_lock else set()
+    bin_to_pkg = build_bin_to_pkg(head_lock) if head_lock else {}
+    base_bin_to_pkg = build_bin_to_pkg(base_lock) if base_lock else {}
+    removed_set = set(removed)
+    for bin_name, pkg_name in base_bin_to_pkg.items():
+        if pkg_name in removed_set:
+            bin_to_pkg.setdefault(bin_name, pkg_name)
+    script_refs = scripts_bin_refs(head_pkg, bin_to_pkg)
+    tsc_types = tsconfig_compiler_types_refs()
+
+    def reachable_install_paths(name: str) -> tuple[str | None, list[str]]:
+        """Bare imports resolve to the top-level path; nested copies are visible only inside their parent package."""
+        top = f"node_modules/{name}"
+        top_path = top if top in reachable_paths else None
+        nested = sorted(
+            p for p in reachable_paths if p != top and p.endswith(f"/node_modules/{name}")
+        )
+        return top_path, nested
+
+    failures: list[tuple[str, list[Hit]]] = []
+    for name in removed:
+        hits = find_usage(name)
+        hits.extend(find_command_usage(name))
+        hits.extend(find_types_runtime_usage(name, tsc_types))
+        for cite in script_refs.get(name, []):
+            hits.append(Hit("studio/frontend/package.json", 0, "script_bin", cite))
+        for cite in package_json_extra_refs(head_pkg, name):
+            hits.append(Hit("studio/frontend/package.json", 0, "pkg_json_field", cite))
+        top, nested = reachable_install_paths(name)
+        importable_top_level = top is not None
+        # A bare specifier resolves only to top-level node_modules/<name>.
+        if hits and not importable_top_level:
+            status = "FAIL"
+        elif hits and importable_top_level:
+            status = "OK-via-transitive"
+        else:
+            status = "OK"
+        print(f"  [{status}] {name}")
+        if top:
+            print(f"    reachable (top-level): {top}")
+        if nested:
+            print(
+                f"    reachable (nested, NOT importable from src/): {nested[0]}"
+                + (f" (+{len(nested)-1} more)" if len(nested) > 1 else "")
+            )
+        if hits:
+            for h in hits[:5]:
+                print(f"    [{h.kind}] {h.file}:{h.line}  {h.snippet}")
+        if status == "FAIL":
+            failures.append((name, hits))
+        if args.verbose and not hits and not (top or nested):
+            print("    no references, not reachable -- clean removal")
+
+    print()
+
+    _print_hygiene()
+
+    if failures:
+        print(f"FAIL: {len(failures)} removed package(s) still referenced and not resolvable")
+        for name, _ in failures:
+            print(f"  - {name}")
+        return 1
+    if hygiene_strict_fail:
+        print("FAIL (--strict): one or more hygiene warnings present")
+        return 1
+
+    print("PASS: all removed packages are safe to drop")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

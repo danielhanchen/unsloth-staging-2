@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+import types
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SMOKE_DIR = ROOT / "tests" / "kaggle" / "t4_smoke"
+sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+
+from kaggle_t4_ci import build_kernel, legs  # noqa: E402
+
+
+def _driver_source() -> str:
+    names = ("default", "canary")
+    payloads = {
+        f"t4_{legs.LEGS[n].name}.ipynb": build_kernel.build_payload_notebook(
+            SMOKE_DIR, legs.LEGS[n], unsloth_ref = "main", zoo_ref = "main"
+        )
+        for n in names
+    }
+    driver = build_kernel.build_driver(
+        payloads,
+        per_run_timeout = 3600,
+        vram_source = {f"t4_{legs.LEGS[n].name}.ipynb": legs.LEGS[n] for n in names},
+        overlays = {f"t4_{legs.LEGS[n].name}.ipynb": tuple(legs.LEGS[n].overlay) for n in names},
+    )
+    return "".join("".join(c["source"]) for c in driver["cells"])
+
+
+def test_the_venv_is_built_on_the_drivers_own_interpreter():
+    """--system-site-packages is a silent no-op on a different Python, so pin the interpreter."""
+    source = _driver_source()
+    body = source.split("def _make_venv(")[1].split("def run_one(")[0]
+    cmd = re.search(r"venv_cmd = \[([^\]]*)\]", body)
+    assert cmd, "the uv venv command is no longer a literal list; re-read this rule"
+    assert '"--python"' in cmd.group(1) and "sys.executable" in cmd.group(1), (
+        "uv venv runs without --python, so uv's `managed` python-preference "
+        "decides the version. That is how the Default leg came up on 3.13 "
+        "against a 3.12 image and inherited no system site-packages at all: "
+        f"{cmd.group(1)}"
+    )
+
+
+def test_the_system_site_flag_is_still_passed():
+    body = _driver_source().split("def _make_venv(")[1].split("def run_one(")[0]
+    assert '"--system-site-packages"' in body
+
+
+def test_the_resulting_python_version_is_REPORTED():
+    body = _driver_source().split("def _make_venv(")[1].split("def run_one(")[0]
+    sentinel = body.split("_VENV ")[1]
+    assert '"python"' in sentinel, (
+        "the _VENV record does not carry the venv's python version, so the "
+        "next wrong-interpreter run is again only visible by inference"
+    )
+    assert (
+        "sys.version_info" in body
+    ), "nothing compares the venv against the driver's own interpreter"
+
+
+def _overlay_dir_from_generated_source() -> pathlib.Path:
+    source = _driver_source()
+    line = [ln.strip() for ln in source.splitlines() if ln.strip().startswith("_ov_dir = ")]
+    assert len(line) == 1, f"expected one _ov_dir assignment, found {len(line)}"
+    scope = {
+        "VENV_ROOT": pathlib.Path("/tmp/t4ci_venvs"),
+        "pathlib": pathlib,
+        "name": "t4_Default.ipynb",
+    }
+    exec(line[0], scope)  # noqa: S102 - the driver's own line, by design
+    return scope["_ov_dir"]
+
+
+def test_the_overlay_lands_where_dill_will_pickle_by_reference():
+    dill_dill = pytest.importorskip("dill._dill")
+    ov = _overlay_dir_from_generated_source()
+
+    stand_in = types.ModuleType("pyarrow")
+    stand_in.__file__ = str(ov / "pyarrow" / "__init__.py")
+    assert dill_dill._is_builtin_module(stand_in), (
+        f"a package installed at {ov} is pickled BY VALUE by dill, so any leg "
+        "whose overlay carries pyarrow dies in Dataset.from_dict with "
+        "PicklingError: Can't pickle <class 'MonthDayNano'>"
+    )
+
+
+def test_the_mutation_this_rule_exists_for_is_actually_caught():
+    dill_dill = pytest.importorskip("dill._dill")
+    before = types.ModuleType("pyarrow")
+    before.__file__ = "/tmp/t4ci_venvs/overlay_t4_Default/pyarrow/__init__.py"
+    assert not dill_dill._is_builtin_module(before), (
+        "dill no longer distinguishes the two paths, so the fix above may have "
+        "become unnecessary -- re-measure before simplifying it away"
+    )
+
+
+def test_the_path_is_not_merely_a_string_containing_site_packages():
+    """dill pickles modules by value unless the --target ends in site-packages."""
+    ov = _overlay_dir_from_generated_source()
+    assert ov.name == "site-packages", (
+        f"the overlay --target is {ov}, whose last component is {ov.name!r}; "
+        "dill's check is on the installed module's own __file__"
+    )
+
+
+def test_the_overlay_target_flag_uses_that_directory():
+    source = _driver_source()
+    install = source.split('"--target", str(_ov_dir)')
+    assert len(install) == 2, (
+        "the overlay install no longer targets _ov_dir, so the directory the "
+        "rules above check is not where packages land"
+    )
+    assert (
+        'env["PYTHONPATH"] = str(_ov_dir)' in source
+    ), "the overlay is installed somewhere the payload never reads"

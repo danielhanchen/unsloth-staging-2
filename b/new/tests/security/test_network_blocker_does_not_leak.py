@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team.
+
+from __future__ import annotations
+
+import ast
+import socket
+from pathlib import Path
+
+import pytest
+
+CONFTEST = Path(__file__).resolve().parent / "conftest.py"
+
+
+def _network_blocker_decorators():
+    tree = ast.parse(CONFTEST.read_text(encoding = "utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "network_blocker":
+            return node.decorator_list
+    pytest.fail("tests/security/conftest.py no longer defines `network_blocker`")
+
+
+def test_the_blocker_is_not_session_scoped():
+    for decorator in _network_blocker_decorators():
+        for keyword in getattr(decorator, "keywords", []):
+            if keyword.arg != "scope":
+                continue
+            scope = getattr(keyword.value, "value", None)
+            assert scope != "session", (
+                "a session-scoped blocker is restored only when the whole run "
+                "ends, so every later test that touches the network fails"
+            )
+
+
+def test_the_blocker_is_still_autouse():
+    autouse = False
+    for decorator in _network_blocker_decorators():
+        for keyword in getattr(decorator, "keywords", []):
+            if keyword.arg == "autouse":
+                autouse = getattr(keyword.value, "value", False) is True
+    assert autouse, "the scanner suite must be offline by default"
+
+
+def test_the_blocker_is_installed_right_now():
+    from tests.security.conftest import _BlockedSocket
+    assert socket.socket is _BlockedSocket
+
+
+def test_an_outbound_connection_is_refused():
+    with pytest.raises(RuntimeError, match = "network access blocked"):
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("93.184.216.34", 80))
+
+
+def test_loopback_is_still_allowed():
+    from tests.security.conftest import _is_loopback
+
+    assert _is_loopback("127.0.0.1")
+    assert _is_loopback("localhost")
+    assert not _is_loopback("93.184.216.34")
+
+
+def test_the_original_socket_is_what_gets_restored():
+    import tests.security.conftest as C
+    assert (
+        not issubclass(socket.socket, C._BlockedSocket) or socket.socket is C._BlockedSocket
+    ), "socket.socket has been wrapped more than once"
+
+
+def test_the_finalizer_really_restores_the_original():
+    import tests.security.conftest as C
+
+    # Take the base class, since socket.socket here is already the blocker.
+    real = C._BlockedSocket.__bases__[0]
+    assert real is not C._BlockedSocket
+
+    # Unpatch first, or the fixture captures the blocker as the original to restore.
+    outer, socket.socket = socket.socket, real
+    try:
+        generator = C.network_blocker.__wrapped__()
+        next(generator)
+        assert socket.socket is C._BlockedSocket, "setup did not install the guard"
+        next(generator, None)
+        assert socket.socket is real, "teardown did not hand the original back"
+    finally:
+        socket.socket = outer
+
+
+def test_a_later_suite_gets_a_working_socket_back(tmp_path):
+    import subprocess
+    import sys
+    import textwrap
+
+    root = Path(__file__).resolve().parents[2]
+    (tmp_path / "security").mkdir()
+    (tmp_path / "security" / "conftest.py").write_text(
+        textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {str(root)!r})
+        from tests.security.conftest import *          # noqa: F401,F403
+        from tests.security.conftest import network_blocker  # noqa: F401
+    """),
+        encoding = "utf-8",
+    )
+    (tmp_path / "security" / "test_inside.py").write_text(
+        textwrap.dedent("""
+        import socket
+        def test_the_guard_is_on():
+            assert socket.socket.__name__ == "_BlockedSocket"
+    """),
+        encoding = "utf-8",
+    )
+    (tmp_path / "test_zafter.py").write_text(
+        textwrap.dedent("""
+        import socket
+        def test_the_guard_is_gone():
+            assert socket.socket.__name__ != "_BlockedSocket", (
+                "the security suite's socket patch outlived it"
+            )
+    """),
+        encoding = "utf-8",
+    )
+
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(tmp_path),
+            "-q",
+            "-p",
+            "no:randomly",
+            "-p",
+            "no:cacheprovider",
+        ],
+        capture_output = True,
+        text = True,
+        timeout = 300,
+    )
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-2000:]

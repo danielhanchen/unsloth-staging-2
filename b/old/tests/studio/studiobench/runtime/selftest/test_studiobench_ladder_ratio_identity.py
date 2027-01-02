@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""A resume under another chars-per-token ratio silently mixes ladders."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from studiobench.__main__ import (  # noqa: E402
+    LADDER_RATIO_AXIS,
+    LADDER_RATIO_TOLERANCE,
+    _resume_set,
+    ladder_ratio_problems,
+    payload_mark,
+    recorded_identities,
+    recorded_ladder,
+    rollback_session_rows,
+)
+from studiobench.runtime.types import Paths, Recorder  # noqa: E402
+
+CORPUS = "c0ffee"
+
+
+def _ratio(value: float, source: str, provisional: bool) -> dict:
+    return {
+        "chars_per_token": value,
+        "measured": None if provisional else value,
+        "source": source,
+        "provisional": provisional,
+        "reason": "no tokeniser answered" if provisional else None,
+    }
+
+
+def _payload(
+    tmp_path,
+    cells: list,
+    session: str = "sess-1",
+) -> Paths:
+    paths = Paths.under(tmp_path / "out")
+    recorder = Recorder(paths.payload_jsonl, session)
+    recorder.emit(
+        {
+            "row_type": "run_meta",
+            "tier": "standard",
+            "tool_version": "0.1.0",
+            "corpus_hash": CORPUS,
+            "studio_ref": "main",
+            "bundle": {"production": True},
+            "platform": {"system": "Linux"},
+            "started_at": "2026-01-01T00:00:00",
+            "cadence": "field",
+            "rungs": ["1K", "10K", "100K"],
+            "reps": 1,
+            "instrument_level": 0,
+        }
+    )
+    for row in cells:
+        recorder.emit(dict(row))
+    recorder.close()
+    return paths
+
+
+def _cell(rung: str, meta: dict) -> dict:
+    return {
+        "row_type": "cell",
+        "cell_id": f"r{rung}.A0.rep0",
+        "cell": {"arm": "A0", "rep": 0, "tier": "standard", "meta": meta},
+        "completed": True,
+        "fidelity": "ok",
+    }
+
+
+def _rows(paths: Paths) -> list:
+    return [
+        json.loads(line)
+        for line in paths.payload_jsonl.read_text(encoding = "utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _problems(paths: Paths, measured: float) -> list:
+    out: list = []
+    for recorded in recorded_identities(paths.payload_jsonl):
+        for problem in ladder_ratio_problems(recorded, measured):
+            if problem not in out:
+                out.append(problem)
+    return out
+
+
+def test_a_resume_that_sizes_the_ladder_differently_is_refused(tmp_path):
+    """_resume_set skips rungs regardless of ratio, since no cell id carries it."""
+
+    paths = _payload(
+        tmp_path,
+        [
+            _cell(rung, {"ladder_chars_per_token": _ratio(4.0, "whitespace estimate", True)})
+            for rung in ("1K", "10K")
+        ],
+    )
+    assert _resume_set(paths) == {"r1K.A0.rep0", "r10K.A0.rep0"}
+
+    problems = _problems(paths, 3.336)
+    assert len(problems) == 1, problems
+    assert LADDER_RATIO_AXIS in problems[0]
+    assert "4.0" in problems[0] and "3.336" in problems[0]
+
+
+def test_the_ratio_is_read_off_the_cells_a_session_actually_wrote(tmp_path):
+    paths = _payload(
+        tmp_path,
+        [_cell("1K", {"ladder_chars_per_token": _ratio(3.336, "tiktoken/cl100k", False)})],
+    )
+    (recorded,) = recorded_identities(paths.payload_jsonl)
+    assert recorded[LADDER_RATIO_AXIS] == 3.336
+
+
+def test_the_same_ratio_still_resumes(tmp_path):
+    paths = _payload(
+        tmp_path,
+        [_cell("1K", {"ladder_chars_per_token": _ratio(3.336, "tiktoken/cl100k", False)})],
+    )
+    assert _problems(paths, 3.336) == []
+
+
+def test_a_float_that_only_differs_in_the_noise_still_resumes(tmp_path):
+    """Ratios lie on a 0.001 grid and LADDER_RATIO_TOLERANCE is half a step."""
+
+    paths = _payload(
+        tmp_path,
+        [_cell("1K", {"ladder_chars_per_token": _ratio(5.0, "tiktoken/cl100k", False)})],
+    )
+    assert _problems(paths, 5.0 + 1e-7) == []
+    assert _problems(paths, 5.0 - 1e-7) == []
+    assert _problems(paths, 5.001) != []
+    assert LADDER_RATIO_TOLERANCE < 0.001
+
+
+def test_a_payload_that_never_recorded_the_ratio_still_resumes(tmp_path):
+    paths = _payload(tmp_path, [_cell("1K", {})])
+    (recorded,) = recorded_identities(paths.payload_jsonl)
+    assert LADDER_RATIO_AXIS not in recorded
+    assert _problems(paths, 3.336) == []
+    assert ladder_ratio_problems({}, 3.336) == []
+
+
+def test_a_session_that_recorded_no_cell_declares_no_ratio(tmp_path):
+    paths = _payload(tmp_path, [])
+    assert _problems(paths, 3.336) == []
+
+
+@pytest.mark.parametrize("measured", [None])
+def test_an_unmeasurable_ratio_is_not_a_refusal(tmp_path, measured):
+    paths = _payload(
+        tmp_path,
+        [_cell("1K", {"ladder_chars_per_token": _ratio(4.0, "whitespace estimate", True)})],
+    )
+    assert _problems(paths, measured) == []
+
+
+def test_a_refused_resume_rolls_back_every_row_it_wrote(tmp_path):
+    """This refusal comes after the Recorder opens the file, so its rows must be rolled back."""
+
+    paths = _payload(
+        tmp_path,
+        [_cell("1K", {"ladder_chars_per_token": _ratio(3.336, "tiktoken/cl100k", False)})],
+    )
+    before = paths.payload_jsonl.read_bytes()
+    assert recorded_ladder(paths.payload_jsonl) == ["1K", "10K", "100K"]
+
+    mark = payload_mark(paths.payload_jsonl)
+    refused = Recorder(paths.payload_jsonl, "sess-2")
+    refused.gate("instrument_unavailable:rss", False, {"error": "psutil is not installed"})
+    refused.emit(
+        {
+            "row_type": "run_meta",
+            "tier": "standard",
+            "tool_version": "0.1.0",
+            "corpus_hash": CORPUS,
+            "studio_ref": "main",
+            "bundle": {"production": True},
+            "platform": {"system": "Linux"},
+            "started_at": "2026-01-02T00:00:00",
+            "cadence": "field",
+            "rungs": ["1K", "10K", "1M"],
+            "reps": 1,
+            "instrument_level": 0,
+        }
+    )
+    refused.gate("ladder_ratio_measured", False, _ratio(4.0, "whitespace estimate", True))
+    assert paths.payload_jsonl.read_bytes() != before
+    assert "1M" in recorded_ladder(paths.payload_jsonl)
+
+    assert _problems(paths, 4.0) != []
+    refused.close()
+    dropped = rollback_session_rows(paths.payload_jsonl, mark, log = lambda _m: None)
+
+    assert dropped > 0
+    assert paths.payload_jsonl.read_bytes() == before
+    assert recorded_ladder(paths.payload_jsonl) == ["1K", "10K", "100K"]
+    assert [
+        r for r in _rows(paths) if r.get("row_type") == "gate" and r.get("passed") is False
+    ] == []
+    assert {r.get("session_id") for r in _rows(paths)} == {"sess-1"}
+    assert _problems(paths, 3.336) == []
+    assert _resume_set(paths) == {"r1K.A0.rep0"}
+
+
+def test_a_rollback_never_cuts_into_what_it_was_given(tmp_path):
+    paths = _payload(
+        tmp_path,
+        [_cell("1K", {"ladder_chars_per_token": _ratio(3.336, "tiktoken/cl100k", False)})],
+    )
+    before = paths.payload_jsonl.read_bytes()
+    mark = payload_mark(paths.payload_jsonl)
+    assert mark == len(before)
+
+    assert rollback_session_rows(paths.payload_jsonl, mark, log = lambda _m: None) == 0
+    assert rollback_session_rows(paths.payload_jsonl, mark + 4096, log = lambda _m: None) == 0
+    assert paths.payload_jsonl.read_bytes() == before
+
+
+def test_the_mark_of_a_payload_that_does_not_exist_yet_is_its_length(tmp_path):
+    paths = Paths.under(tmp_path / "out")
+    assert payload_mark(paths.payload_jsonl) == 0
+    assert rollback_session_rows(paths.payload_jsonl, 0, log = lambda _m: None) == 0

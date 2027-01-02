@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from studiobench.scene.actions import ACTION_BAR_WAIT_MS, MENU_JS  # noqa: E402
+
+DOM_JS = Path(__file__).resolve().parents[1] / "dom.js"
+
+# Inside ACTION_BAR_WAIT_MS but beyond what a single sample could catch.
+LATE_MOUNT_MS = 400
+
+# Covers only dom.js rounding waitedMs to a tenth; it is not a load tolerance.
+MOUNT_CLOCK_SLACK_MS = 1
+
+HARNESS_JS = r"""
+const fs = require("fs");
+const domSrc = fs.readFileSync(process.argv[2], "utf8");
+const menuSrc = fs.readFileSync(process.argv[3], "utf8");
+const mountAfterMs = Number(process.argv[4]);   // Infinity => the bar never mounts
+const waitMs = Number(process.argv[5]);
+
+// ── the smallest DOM these two files actually touch ────────────────────────────────────────────
+//
+// A node matches a selector when the selector is in its `sel` list. That is enough: dom.js reads
+// the app through a fixed, short list of selectors, and a real matcher here would only be a second
+// implementation to get wrong.
+const node = (sel, attrs, kids) => {
+  const self = {
+    sel: sel,
+    kids: kids || [],
+    getAttribute: (k) => (attrs && k in attrs ? attrs[k] : null),
+    textContent: (attrs && attrs.text) || "",
+    dispatchEvent: (ev) => { if (attrs && attrs.on) attrs.on(ev); return true; },
+  };
+  const all = (s) => {
+    const out = [];
+    for (const k of self.kids) {
+      if (k.sel.indexOf(s) >= 0) out.push(k);
+      for (const g of k.querySelectorAll(s)) out.push(g);
+    }
+    return out;
+  };
+  self.querySelectorAll = all;
+  self.querySelector = (s) => all(s)[0] || null;
+  return self;
+};
+
+// ── one clock, one origin ──────────────────────────────────────────────────────────────────────
+//
+// The bar mounts `mountAfterMs` after THE ACTION FIRST LOOKS FOR IT, and the deadline is armed by
+// that first look rather than by this script loading. The two instants are not the same: between
+// them sit two readFileSync calls, the dom.js eval, two Function compiles and V8's lazy compile of
+// the action body on its first call, all of it charged to whatever else the machine is doing.
+// Armed at load, the deadline would already be part-spent by the time `waitForActionButton` set
+// its own `started`, and the `waitedMs` measured from THAT origin would come back short by the
+// setup cost -- a number about the runner's load rather than about the wait.
+//
+// Arming here instead puts both clocks on one origin, and puts them there in the only order that
+// is safe. `waitForActionButton` stamps `started`, hovers, and only then reads a control; that
+// read is the first call below, so the mount deadline can start level with the action's clock or
+// a hair after it, never before. `waitedMs` therefore cannot come in under `mountAfterMs`, and a
+// loaded machine can only push the sample that ends the wait LATER.
+let started = null;
+const mounted = () => {
+  if (started === null) started = performance.now();
+  return performance.now() - started >= mountAfterMs;
+};
+
+const state = { menuOpen: false, hovers: 0 };
+
+const moreButton = node(["button"], {
+  "aria-label": "More",
+  on: (ev) => {
+    // Radix opens on pointerdown and this is what the action dispatches; anything else must not
+    // open it, because an element.click() that "worked" here would hide a real regression.
+    if (ev && ev.type === "pointerdown") { state.menuOpen = true; notify(); }
+  },
+});
+const bar = node(["button", ".aui-assistant-action-bar-root"], {}, [moreButton]);
+bar.sel = [".aui-assistant-action-bar-root"];
+
+const message = {
+  sel: ['[data-role="assistant"]'],
+  getAttribute: () => null,
+  textContent: "the reply",
+  dispatchEvent: (ev) => { if (ev && ev.type === "pointerover") state.hovers += 1; return true; },
+  querySelectorAll: (s) => (mounted() ? bar.querySelectorAll(s).concat(
+    bar.sel.indexOf(s) >= 0 ? [bar] : []) : []),
+  querySelector: (s) => (mounted() ? (bar.sel.indexOf(s) >= 0 ? bar
+    : bar.querySelector(s)) : null),
+};
+
+const menuItems = [node([".aui-action-bar-more-item"], {}), node([".aui-action-bar-more-item"], {})];
+const menu = node([".aui-action-bar-more-content"], {}, menuItems);
+
+const body = { sel: ["body"], querySelector: () => null, querySelectorAll: () => [] };
+const document = {
+  body: body,
+  // `isRunning()` is read off the composer's Stop button. It stays up until the bar mounts,
+  // exactly as it does in the app: both are driven by the same "the thread is generating" state.
+  querySelector: (s) => document.querySelectorAll(s)[0] || null,
+  querySelectorAll: (s) => {
+    if (s === '[data-role="assistant"]') return [message];
+    if (s === 'button[aria-label="Stop generating"]') return mounted() ? [] : [{}];
+    if (s === ".aui-action-bar-more-content") return state.menuOpen ? [menu] : [];
+    if (s === ".aui-action-bar-more-item") return state.menuOpen ? menuItems : [];
+    return [];
+  },
+  dispatchEvent: (ev) => {
+    if (ev && ev.key === "Escape") { state.menuOpen = false; notify(); }
+    return true;
+  },
+};
+
+// MutationObserver delivers on a microtask checkpoint after the mutation; the action relies on the
+// flag being set by the time its next paint resolves, so notifying the callbacks when the shimmed
+// DOM changes is the same contract.
+const observers = [];
+class MutationObserver {
+  constructor(cb) { this.cb = cb; }
+  observe() { observers.push(this); }
+  disconnect() { const i = observers.indexOf(this); if (i >= 0) observers.splice(i, 1); }
+}
+const notify = () => { for (const o of observers.slice()) o.cb(); };
+
+class PointerEvent { constructor(type, init) { this.type = type; Object.assign(this, init || {}); } }
+class KeyboardEvent { constructor(type, init) { this.type = type; Object.assign(this, init || {}); } }
+const getComputedStyle = () => ({ pointerEvents: "auto" });
+
+const window = {};
+// The real one is frames.js's rAF promise. A timer is the same shape and does not need a compositor.
+window.__sbNextPaint = () => new Promise((r) => setTimeout(r, 16));
+// dom.js's follow sampler survives a navigation by writing itself to sessionStorage on `pagehide`,
+// so installing it REGISTERS a listener. Nothing here ever fires it -- the registration only has to
+// not throw -- and the read side is already inside its own try/catch, which is why sessionStorage
+// itself does not need shimming.
+window.addEventListener = () => {};
+
+(new Function("window", "document", "PointerEvent", domSrc))(window, document, PointerEvent);
+
+const menuFn = (new Function(
+  "window", "document", "PointerEvent", "KeyboardEvent", "MutationObserver", "getComputedStyle",
+  "return (" + menuSrc + ")",
+))(window, document, PointerEvent, KeyboardEvent, MutationObserver, getComputedStyle);
+
+menuFn({ timeoutMs: 4000, waitForButtonMs: waitMs }).then((out) => {
+  out.hovers = state.hovers;
+  console.log(JSON.stringify(out));
+  process.exit(0);
+}, (err) => { console.error(String((err && err.stack) || err)); process.exit(1); });
+"""
+
+
+def _node() -> str:
+    exe = shutil.which("node") or shutil.which("nodejs")
+    if exe is None:
+        pytest.skip(
+            "node is not installed, so the shipped dom.js and MENU_JS could not be evaluated; "
+            "this is NOT MEASURED rather than passing"
+        )
+    return exe
+
+
+def run_menu(mount_after_ms: float, wait_ms: int = ACTION_BAR_WAIT_MS) -> dict:
+    exe = _node()
+    with tempfile.TemporaryDirectory() as tmp:
+        harness = Path(tmp) / "harness.js"
+        harness.write_text(HARNESS_JS, encoding = "utf-8")
+        menu = Path(tmp) / "menu.js"
+        menu.write_text(MENU_JS, encoding = "utf-8")
+        got = subprocess.run(
+            [exe, str(harness), str(DOM_JS), str(menu), str(mount_after_ms), str(wait_ms)],
+            capture_output = True,
+            text = True,
+            timeout = 120,
+        )
+    if got.returncode != 0:
+        raise AssertionError(f"the MENU_JS harness failed: {got.stderr.strip()[-1200:]}")
+    return json.loads(got.stdout)
+
+
+def test_a_control_that_arrives_late_is_waited_for_rather_than_reported_missing():
+    out = run_menu(LATE_MOUNT_MS)
+    assert out["ran"] is True, out
+    # The harness arms the mount deadline off the same clock, so the bound is tight.
+    assert out["waitedMs"] >= LATE_MOUNT_MS - MOUNT_CLOCK_SLACK_MS, out
+    assert out["waitedMs"] < ACTION_BAR_WAIT_MS, out
+    assert out["openMs"] is not None and out["closeMs"] is not None, out
+    assert out["items"] == 2, out
+
+
+def test_the_wait_is_bounded_and_a_control_that_never_appears_still_reports_not_run():
+    out = run_menu(float("inf"), wait_ms = 300)
+    assert out["ran"] is False, out
+    assert out["waitedMs"] >= 250, out
+    assert "STILL GENERATING" in out["reason"], out
+    assert out["running"] is True, out
+
+
+def test_a_settled_reply_costs_the_action_nothing():
+    out = run_menu(0)
+    assert out["ran"] is True, out
+    assert out["waitedMs"] < 50, out
+    assert out["hovers"] >= 1, out

@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import pytest
+
+from core.inference.external_provider import (
+    _replace_openai_citation_markers,
+    _rewrite_citation_markers_partial,
+)
+
+
+# Private-use codepoints.
+CITE_START = ""
+CITE_STOP = ""
+CITE_DELIM = ""
+
+
+def _marker(source_id: str, locator: str | None = None) -> str:
+    payload = f"{CITE_START}cite{CITE_DELIM}{source_id}"
+    if locator:
+        payload = f"{payload}{CITE_DELIM}{locator}"
+    return f"{payload}{CITE_STOP}"
+
+
+def _has_marker_codepoints(text: str) -> bool:
+    return any(c in text for c in (CITE_START, CITE_STOP, CITE_DELIM))
+
+
+def test_passthrough_when_no_marker_present():
+    text = "Plain text with no citation markers."
+    assert _replace_openai_citation_markers(text, []) == text
+
+
+def test_marker_rewritten_to_link_when_annotation_known():
+    text = f"The capital is Paris {_marker('turn0view0')}."
+    citations = [
+        {
+            "source_id": "turn0view0",
+            "url": "https://example.com/paris",
+            "title": "Paris",
+        },
+    ]
+    out = _replace_openai_citation_markers(text, citations)
+    assert not _has_marker_codepoints(out)
+    assert "[[1]](https://example.com/paris)" in out
+
+
+def test_unknown_source_marker_dropped_silently():
+    text = f"Foo {_marker('turn9view9')} bar."
+    out = _replace_openai_citation_markers(text, [])
+    assert not _has_marker_codepoints(out)
+    assert "E202" not in out
+    assert "turn9view9" not in out
+    assert "Foo" in out and "bar" in out
+
+
+def test_multiple_concatenated_markers_resolved_in_order():
+    markers = "".join(_marker(f"turn{i}view{j}") for i, j in [(1, 0), (1, 1), (3, 0)])
+    text = f"All animals ranked. {markers}"
+    citations = [
+        {"source_id": "turn1view0", "url": "https://a.example/dog", "title": "Dog"},
+        {"source_id": "turn1view1", "url": "https://a.example/cat", "title": "Cat"},
+        {"source_id": "turn3view0", "url": "https://a.example/tiger", "title": "Tiger"},
+    ]
+    out = _replace_openai_citation_markers(text, citations)
+    assert "[[1]](https://a.example/dog)" in out
+    assert "[[2]](https://a.example/cat)" in out
+    assert "[[3]](https://a.example/tiger)" in out
+    assert not _has_marker_codepoints(out)
+
+
+def test_marker_with_locator_resolves():
+    text = f"See {_marker('turn2file0', 'L8-L13')}."
+    citations = [
+        {"source_id": "turn2file0", "url": "https://example.com/doc.txt"},
+    ]
+    out = _replace_openai_citation_markers(text, citations)
+    assert "[[1]](https://example.com/doc.txt)" in out
+    assert "L8-L13" not in out
+    assert not _has_marker_codepoints(out)
+
+
+def test_mixed_known_and_unknown_markers():
+    known = _marker("turn0view0")
+    unknown = _marker("turn0view99")
+    text = f"Known {known} and unknown {unknown}."
+    citations = [
+        {"source_id": "turn0view0", "url": "https://example.com/known"},
+    ]
+    out = _replace_openai_citation_markers(text, citations)
+    assert "[[1]](https://example.com/known)" in out
+    assert "Known" in out and "unknown" in out
+    assert not _has_marker_codepoints(out)
+    assert "E202" not in out
+
+
+def test_empty_text_returns_verbatim():
+    assert _replace_openai_citation_markers("", []) == ""
+
+
+def test_idempotent_on_pre_stripped_text():
+    text = "citeturn1view0 plain"
+    assert _replace_openai_citation_markers(text, []) == text
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [
+        {"url": "https://example.com/a"},
+        {"source_id": None, "url": "https://example.com/b"},
+        {"source_id": "", "url": "https://example.com/c"},
+    ],
+)
+def test_citation_without_source_id_does_not_crash(citation):
+    text = f"X {_marker('turnXviewY')} Y"
+    out = _replace_openai_citation_markers(text, [citation])
+    assert not _has_marker_codepoints(out)
+    assert "turnXviewY" not in out
+
+
+def test_multiple_source_id_aliases_resolve_to_same_url():
+    """Codex P1 regression: every alias for a URL must resolve, not just the first."""
+    a = _marker("turn0view0")
+    b = _marker("turn0view0_span_1")
+    c = _marker("turn0view0_span_2")
+    text = f"Triple {a}{b}{c} cite."
+    citations = [
+        {
+            "source_ids": ["turn0view0", "turn0view0_span_1", "turn0view0_span_2"],
+            "url": "https://example.com/paris",
+            "title": "Paris",
+        },
+    ]
+    out = _replace_openai_citation_markers(text, citations)
+    assert out.count("[[1]](https://example.com/paris)") == 3
+    assert not _has_marker_codepoints(out)
+
+
+def test_source_ids_list_and_legacy_source_id_both_resolve():
+    legacy = _marker("legacy_id")
+    alias = _marker("alias_id")
+    text = f"Both {legacy} and {alias} work."
+    citations = [
+        {
+            "source_id": "legacy_id",
+            "source_ids": ["alias_id"],
+            "url": "https://example.com/doc",
+        },
+    ]
+    out = _replace_openai_citation_markers(text, citations)
+    assert out.count("[[1]](https://example.com/doc)") == 2
+    assert not _has_marker_codepoints(out)
+
+
+# url_citation annotations arrive on a later SSE event, so has_unresolved defers emission.
+
+
+def test_partial_known_marker_resolves_and_clears_unresolved():
+    text = f"Foo {_marker('s1')} bar."
+    out, unresolved = _rewrite_citation_markers_partial(
+        text,
+        [{"source_id": "s1", "url": "https://example.com/a"}],
+    )
+    assert "[[1]](https://example.com/a)" in out
+    assert unresolved is False
+    assert not _has_marker_codepoints(out)
+
+
+def test_partial_unknown_marker_preserves_verbatim_and_flags():
+    text = f"Foo {_marker('s1')} bar."
+    out, unresolved = _rewrite_citation_markers_partial(text, [])
+    assert unresolved is True
+    # Codepoints must remain so a follow-up pass can re-parse.
+    assert _has_marker_codepoints(out)
+    assert "Foo" in out and "bar." in out
+
+
+def test_partial_resolves_after_late_annotation():
+    text = f"See {_marker('s1')} for details."
+    out1, unresolved1 = _rewrite_citation_markers_partial(text, [])
+    assert unresolved1 is True
+    citations = [{"source_id": "s1", "url": "https://example.com/x"}]
+    out2, unresolved2 = _rewrite_citation_markers_partial(out1, citations)
+    assert unresolved2 is False
+    assert "[[1]](https://example.com/x)" in out2
+    assert not _has_marker_codepoints(out2)
+
+
+def test_partial_multi_source_partial_resolution_keeps_marker_pending():
+    """One unresolved id keeps the whole marker verbatim until end-of-stream flush."""
+    cite = f"{CITE_START}cite{CITE_DELIM}known{CITE_DELIM}locator{CITE_STOP}"
+    text = f"Pre {cite} post."
+    citations = [{"source_id": "known", "url": "https://example.com/y"}]
+    out, unresolved = _rewrite_citation_markers_partial(text, citations)
+    assert unresolved is True
+    assert cite in out
+    forced = _replace_openai_citation_markers(out, citations)
+    assert "[[1]](https://example.com/y)" in forced
+    assert "locator" not in forced
+    assert not _has_marker_codepoints(forced)
+
+
+def test_partial_idempotent_on_marker_free_text():
+    text = "Plain text."
+    out, unresolved = _rewrite_citation_markers_partial(text, [])
+    assert out == text
+    assert unresolved is False
+
+
+def test_partial_mixed_known_and_pending_markers_flags_unresolved():
+    known = _marker("known")
+    pending = _marker("pending")
+    text = f"{known} {pending}"
+    citations = [{"source_id": "known", "url": "https://example.com/k"}]
+    out, unresolved = _rewrite_citation_markers_partial(text, citations)
+    assert unresolved is True
+    assert "[[1]](https://example.com/k)" in out
+    assert CITE_START in out and "pending" in out

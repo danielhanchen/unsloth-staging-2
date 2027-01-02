@@ -1,0 +1,80 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+# The shared icon is kept while any "Unsloth Studio*.lnk" remains, reciprocal of uninstall.ps1.
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+UNINSTALL_SH="$SCRIPT_DIR/../../scripts/uninstall.sh"
+PASS=0
+FAIL=0
+
+_TMP_ROOT=$(mktemp -d)
+trap 'rm -rf "$_TMP_ROOT"' EXIT
+
+assert_file()   { _l="$1"; [ -f "$2" ] && { echo "  PASS: $_l"; PASS=$((PASS+1)); } || { echo "  FAIL: $_l (missing $2)"; FAIL=$((FAIL+1)); }; }
+assert_nofile() { _l="$1"; [ -f "$2" ] && { echo "  FAIL: $_l (unexpected $2)"; FAIL=$((FAIL+1)); } || { echo "  PASS: $_l"; PASS=$((PASS+1)); }; }
+assert_dir()    { _l="$1"; [ -d "$2" ] && { echo "  PASS: $_l"; PASS=$((PASS+1)); } || { echo "  FAIL: $_l (missing dir $2)"; FAIL=$((FAIL+1)); }; }
+assert_nodir()  { _l="$1"; [ -d "$2" ] && { echo "  FAIL: $_l (unexpected dir $2)"; FAIL=$((FAIL+1)); } || { echo "  PASS: $_l"; PASS=$((PASS+1)); }; }
+
+FUNC_FILE=$(mktemp "$_TMP_ROOT/func.XXXXXX")
+sed -n '/_drop_shared_icon_if_unused() {/,/^[[:space:]]*}$/p' "$UNINSTALL_SH" > "$FUNC_FILE"
+# shellcheck disable=SC1090
+. "$FUNC_FILE"
+
+make_user() {
+    _u=$(mktemp -d "$_TMP_ROOT/user.XXXXXX")
+    mkdir -p "$_u/AppData/Local/Unsloth Studio"
+    : > "$_u/AppData/Local/Unsloth Studio/unsloth.ico"
+    if [ -n "${1:-}" ]; then
+        mkdir -p "$_u/$(dirname "$1")"
+        : > "$_u/$1"
+    fi
+    echo "$_u"
+}
+ICO='AppData/Local/Unsloth Studio/unsloth.ico'
+DIR='AppData/Local/Unsloth Studio'
+SM='AppData/Roaming/Microsoft/Windows/Start Menu/Programs'
+
+u=$(make_user "$SM/Unsloth Studio.lnk")
+_drop_shared_icon_if_unused "$u"
+assert_file "native Start Menu shortcut -> icon kept" "$u/$ICO"
+assert_dir  "native Start Menu shortcut -> dir kept"  "$u/$DIR"
+
+u=$(make_user "Desktop/Unsloth Studio.lnk")
+_drop_shared_icon_if_unused "$u"
+assert_file "native Desktop shortcut -> icon kept" "$u/$ICO"
+
+u=$(make_user "Desktop/Unsloth Studio (WSL - OtherDistro).lnk")
+_drop_shared_icon_if_unused "$u"
+assert_file "other WSL distro shortcut -> icon kept" "$u/$ICO"
+
+u=$(make_user "OneDrive/Desktop/Unsloth Studio.lnk")
+_drop_shared_icon_if_unused "$u"
+assert_file "OneDrive Desktop shortcut -> icon kept" "$u/$ICO"
+
+u=$(make_user)
+_drop_shared_icon_if_unused "$u"
+assert_nofile "no shortcut -> icon removed" "$u/$ICO"
+assert_nodir  "no shortcut -> empty dir removed" "$u/$DIR"
+
+u=$(make_user)
+: > "$u/$DIR/launch-studio.ps1"
+_drop_shared_icon_if_unused "$u"
+assert_nofile "no shortcut -> icon removed (non-empty dir)" "$u/$ICO"
+assert_dir    "non-empty dir kept" "$u/$DIR"
+
+u=$(mktemp -d "$_TMP_ROOT/user.XXXXXX")
+if _drop_shared_icon_if_unused "$u"; then
+    echo "  PASS: missing data dir -> no-op"; PASS=$((PASS+1))
+else
+    echo "  FAIL: missing data dir errored"; FAIL=$((FAIL+1))
+fi
+
+u=$(make_user "Desktop/Some Other App.lnk")
+_drop_shared_icon_if_unused "$u"
+assert_nofile "unrelated shortcut -> icon still removed" "$u/$ICO"
+
+echo ""
+echo "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]

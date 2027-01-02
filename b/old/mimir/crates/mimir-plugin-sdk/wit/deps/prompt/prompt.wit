@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:prompt@3.0.0;
+
+interface skill-handlers {
+    resource lazy-skill { constructor(); }
+}
+
+interface prompt-context {
+    enum section-stability { stable, request-local }
+    /// An unlisted skill is hidden from the model's list but stays readable by its exact name.
+    enum skill-listing { listed, unlisted }
+    /// Retain the resource to keep its contribution. Drop withdraws it.
+    resource section {
+        update: func(content: string, stability: section-stability, order: s32) -> result<_, string>;
+    }
+    resource skill {
+        update: func(description: string, order: s32, listing: skill-listing) -> result<_, string>;
+    }
+    add-section: func(name: string, content: string, stability: section-stability, order: s32) -> result<section, string>;
+    add-skill: func(name: string, description: string, order: s32, listing: skill-listing) -> result<skill, string>;
+}
+
+interface lazy-skill-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use skill-handlers.{lazy-skill};
+    record prompt-request { name: string, path: option<string> }
+    get-handler: func() -> lazy-skill;
+    load-skill: async func(handler: borrow<lazy-skill>, context: borrow<call-context>, request: prompt-request) -> result<string, string>;
+}

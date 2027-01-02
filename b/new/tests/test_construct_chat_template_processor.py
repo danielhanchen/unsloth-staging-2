@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+import ast
+import os
+
+CHAT_TEMPLATES_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "unsloth",
+    "chat_templates.py",
+)
+
+_BODY = next(
+    node.body
+    for node in ast.parse(open(CHAT_TEMPLATES_PATH, encoding = "utf-8").read()).body
+    if isinstance(node, ast.FunctionDef) and node.name == "construct_chat_template"
+)
+
+
+def _unwrap_branch():
+    found = [
+        node
+        for node in _BODY
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(stmt, ast.Assign)
+            and any(getattr(target, "id", None) == "tokenizer" for target in stmt.targets)
+            for stmt in node.body
+        )
+    ]
+    assert len(found) == 1, "could not find the processor unwrap in construct_chat_template"
+    return found[0]
+
+
+def _run(tokenizer):
+    namespace = {"tokenizer": tokenizer, "ProcessorMixin": _ProcessorMixin}
+    exec(
+        compile(ast.Module(body = [_unwrap_branch()], type_ignores = []), CHAT_TEMPLATES_PATH, "exec"),
+        namespace,
+    )
+    return namespace["tokenizer"]
+
+
+class _ProcessorMixin:
+    pass
+
+
+class _FakeTokenizer:
+    def get_vocab(self):
+        return {"<eos>": 0}
+
+
+class _FakeProcessor(_ProcessorMixin):
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+
+class _FakeTokenizerBackend(_FakeTokenizer):
+    """A backend may have `.tokenizer` without being a processor."""
+
+    def __init__(self):
+        self.tokenizer = object()
+
+
+def test_processor_is_unwrapped_to_its_inner_tokenizer():
+    tokenizer = _FakeTokenizer()
+    unwrapped = _run(_FakeProcessor(tokenizer))
+    assert unwrapped is tokenizer
+    assert unwrapped.get_vocab() == {"<eos>": 0}
+
+
+def test_a_plain_tokenizer_is_left_alone():
+    tokenizer = _FakeTokenizer()
+    assert _run(tokenizer) is tokenizer
+
+
+def test_a_tokenizer_backend_with_a_tokenizer_attribute_is_left_alone():
+    tokenizer = _FakeTokenizerBackend()
+    assert _run(tokenizer) is tokenizer
+
+
+def test_the_unwrap_precedes_every_tokenizer_shaped_use():
+    # get_vocab() raised here, so the unwrap must stay above it.
+    unwrap = _unwrap_branch()
+    uses = [
+        node.lineno
+        for node in ast.walk(ast.Module(body = _BODY, type_ignores = []))
+        if isinstance(node, ast.Attribute)
+        and getattr(node.value, "id", None) == "tokenizer"
+        and node.attr in ("get_vocab", "name_or_path", "bos_token", "eos_token")
+    ]
+    assert uses, "construct_chat_template no longer uses the tokenizer as a tokenizer"
+    assert unwrap.lineno < min(uses)

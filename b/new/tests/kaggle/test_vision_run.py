@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PAYLOAD = ROOT / "tests" / "kaggle" / "t4_smoke"
+sys.path.insert(0, str(PAYLOAD))
+
+from run_vision_t4 import build_conversations, vision_failures  # noqa: E402
+
+SRC = (PAYLOAD / "run_vision_t4.py").read_text(encoding = "utf-8")
+
+
+def _args(**over):
+    base = dict(
+        max_steps = 2,
+        require_vision_lora = True,
+        export = False,
+    )
+    base.update(over)
+    return argparse.Namespace(**base)
+
+
+def _good(**over):
+    result = {
+        "pixels": {
+            "columns": ["input_ids", "labels", "pixel_values"],
+            "pixel_keys": ["pixel_values"],
+            "pixel_sizes": {"pixel_values": {"numel": 602112, "shape": [1, 3, 448, 448]}},
+        },
+        "vision_lora": {"vision_module_count": 48, "language_modules": 112},
+        "metrics": [{"step": 1, "loss": 3.0}, {"step": 2, "loss": 2.0}],
+        "adapter_update": {"before": 0.0, "after": 91.2, "tensors": 864, "changed": True},
+        "generated": "\\frac{1}{2}",
+    }
+    result.update(over)
+    return result
+
+
+def test_the_measured_shape_passes():
+    assert vision_failures(_good(), _args()) == []
+
+
+def test_a_batch_with_no_pixels_is_the_headline_failure():
+    broken = vision_failures(
+        _good(pixels = {"columns": ["input_ids", "labels"], "pixel_keys": [], "pixel_sizes": {}}),
+        _args(),
+    )
+    assert broken and "no pixel tensor at all" in broken[0]
+
+
+def test_an_empty_pixel_tensor_is_a_failure():
+    broken = vision_failures(
+        _good(pixels = {"pixel_sizes": {"pixel_values": {"numel": 0, "shape": [0]}}}),
+        _args(),
+    )
+    assert broken and "pixel tensors are empty" in broken[0]
+
+
+def test_a_lora_that_never_reached_the_vision_tower_is_a_failure():
+    broken = vision_failures(
+        _good(vision_lora = {"vision_module_count": 0, "language_modules": 112}), _args()
+    )
+    assert broken and "no LoRA module landed" in broken[0]
+
+
+def test_the_vision_lora_rule_can_be_turned_off_for_a_language_only_run():
+    assert (
+        vision_failures(
+            _good(vision_lora = {"vision_module_count": 0}), _args(require_vision_lora = False)
+        )
+        == []
+    )
+
+
+def test_an_adapter_that_did_not_move_is_a_failure():
+    broken = vision_failures(
+        _good(adapter_update = {"before": 0.0, "after": 0.0, "tensors": 864, "changed": False}),
+        _args(),
+    )
+    assert broken and "did not move" in broken[0]
+
+
+def test_empty_or_missing_generation_is_a_failure():
+    assert vision_failures(_good(generated = ""), _args())
+    assert vision_failures(_good(generated = None), _args())
+
+
+def test_a_short_step_count_is_a_failure():
+    broken = vision_failures(_good(metrics = [{"step": 1, "loss": 3.0}]), _args())
+    assert broken and "expected 2 logged steps" in broken[0]
+
+
+def test_a_non_finite_loss_is_a_failure():
+    broken = vision_failures(
+        _good(metrics = [{"step": 1, "loss": float("nan")}, {"step": 2, "loss": 2.0}]), _args()
+    )
+    assert broken and "non-finite" in broken[0]
+
+
+def test_the_export_rule_only_fires_when_the_export_was_requested():
+    assert vision_failures(_good(), _args(export = False)) == []
+    broken = vision_failures(_good(), _args(export = True))
+    assert broken and "failed" in broken[0]
+    assert (
+        vision_failures(
+            _good(export = {"ok": True, "files": [{"name": "model.safetensors", "mb": 1200.0}]}),
+            _args(export = True),
+        )
+        == []
+    )
+
+
+def test_an_export_that_reported_ok_and_wrote_nothing_is_a_failure():
+    broken = vision_failures(
+        _good(export = {"ok": True, "files": [], "dir": "/tmp/x"}), _args(export = True)
+    )
+    assert broken and "wrote nothing" in broken[0]
+
+
+def test_the_conversation_shape_matches_the_notebook():
+    rows = build_conversations([{"image": "IMG", "text": "x^2"}])
+    assert len(rows) == 1
+    messages = rows[0]["messages"]
+    assert messages[0]["role"] == "user"
+    kinds = [part["type"] for part in messages[0]["content"]]
+    assert "image" in kinds and "text" in kinds
+    assert messages[1]["role"] == "assistant"
+    assert messages[1]["content"][0]["text"] == "x^2"
+
+
+def test_the_four_settings_vision_training_needs_are_all_present():
+    """Without remove_unused_columns=False, TRL drops the image column and trains on text."""
+    assert "remove_unused_columns = False" in SRC
+    assert 'dataset_text_field = ""' in SRC
+    assert 'dataset_kwargs = {"skip_prepare_dataset": True}' in SRC
+    assert "UnslothVisionDataCollator(model, tokenizer)" in SRC
+
+
+def test_the_pixel_evidence_is_read_before_training():
+    """train() consumes the dataloader, so pixels are read first."""
+    pixels_at = SRC.index('result["pixels"] = pixel_evidence(trainer)')
+    train_at = SRC.index("stats = trainer.train()")
+    assert pixels_at < train_at
+
+
+def test_the_export_does_not_land_in_the_artifact_volume():
+    assert 'tempfile.mkdtemp(prefix = "vision_export_")' in SRC
+    # Scoped from mkdtemp: `if args.export:` appears first in vision_failures().
+    block = SRC.split("export_dir = tempfile.mkdtemp", 1)[1].split('result["export"] = record', 1)[
+        0
+    ]
+    assert "args.outdir" not in block, "the merged model is written into the artifact volume"
+    assert "model.save_pretrained_merged(export_dir, tokenizer)" in block
+
+
+def test_the_train_dataset_is_a_dataset_and_its_images_stay_pil():
+    """Dataset.from_list turns PIL images into bytes dicts; with_transform keeps PIL."""
+    from datasets import Dataset as HFDataset
+    from PIL import Image
+
+    from run_vision_t4 import conversation_dataset
+
+    base = HFDataset.from_dict({"image": [Image.new("RGB", (8, 8))], "text": ["x^2"]})
+    built = conversation_dataset(base)
+    assert isinstance(built, HFDataset), "TRL 1.x rejects anything else"
+    image = built[0]["messages"][0]["content"][1]["image"]
+    assert isinstance(image, Image.Image), (
+        f"the image came back as {type(image).__name__}, which is the silent "
+        f"Arrow corruption Dataset.from_list produces"
+    )
+
+
+def test_from_list_would_have_corrupted_the_images():
+    from datasets import Dataset as HFDataset
+    from PIL import Image
+
+    from run_vision_t4 import build_conversations
+
+    rows = build_conversations([{"image": Image.new("RGB", (8, 8)), "text": "x^2"}])
+    naive = HFDataset.from_list(rows)
+    image = naive[0]["messages"][0]["content"][1]["image"]
+    assert not isinstance(image, Image.Image), (
+        "from_list now preserves PIL, so the with_transform indirection may no "
+        "longer be needed; re-check before simplifying"
+    )
+
+
+def test_a_marker_that_matched_nothing_is_refused_rather_than_answered_no():
+    broken = vision_failures(
+        _good(adapter_update = {"before": 0.0, "after": 0.0, "tensors": 0, "changed": False}),
+        _args(),
+    )
+    assert broken, "a question that was never asked must not pass"
+    assert "never asked" in broken[0], broken
+    assert "did not move" not in broken[0], (
+        "reporting an unmatched marker as an untrained adapter sends the "
+        "reader after the wrong bug, which is what happened on hardware"
+    )
+
+
+def test_adapter_sum_finds_the_capital_b_peft_names():
+    """Runs the real adapter_sum: hand-written dicts missed PEFT's capital-B names."""
+    import torch
+
+    from run_vision_t4 import adapter_sum
+
+    class _Stub:
+        def named_parameters(self):
+            yield (
+                "base_model.model.visual.blocks.0.attn.qkv.lora_A.default.weight",
+                torch.ones(2, 2),
+            )
+            yield (
+                "base_model.model.visual.blocks.0.attn.qkv.lora_B.default.weight",
+                torch.full((2, 2), 3.0),
+            )
+            yield (
+                "base_model.model.layers.0.self_attn.q_proj.lora_B.default.weight",
+                torch.full((2, 2), 1.0),
+            )
+
+    got = adapter_sum(_Stub())
+    assert got["tensors"] == 2, got
+    assert got["sum"] == 16.0, got
+
+
+def test_the_leg_actually_DRIVES_the_vision_run():
+    import sys as _sys
+
+    _sys.path.insert(0, str(ROOT / ".github" / "scripts" / "kaggle_t4_ci"))
+    import legs  # noqa: E402
+
+    leg = legs.LEGS["vision_fla_compile"]
+    assert "--vision-run" in leg.args, "the leg ships the payload but never runs it"
+    assert "run_vision_t4.py" in leg.files
+    assert (
+        "--export-gguf" in leg.args
+    ), "the merged vision export is the half the text path cannot exercise"
+
+
+def test_the_parent_spawns_the_vision_run_after_the_cycles():
+    """Two 4bit models must not share the T4."""
+    src = (PAYLOAD / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    assert '"run_vision_t4.py"' in src
+    cycles_at = src.index("runs.append(json.loads(report_file.read_text")
+    spawn_at = src.index('"run_vision_t4.py"')
+    assert cycles_at < spawn_at
+
+
+def test_a_vision_run_that_wrote_no_report_is_a_failure_not_a_silence():
+    src = (PAYLOAD / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    assert '"the vision process wrote no report"' in src
+    assert 'failures += report["vision_failures"]' in src
+
+
+def test_the_vision_step_count_is_pinned_low_rather_than_inherited():
+    src = (PAYLOAD / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    spawn = src[src.index('"run_vision_t4.py"') :]
+    spawn = spawn[: spawn.index("subprocess.run(vision_cmd)")]
+    flat = "".join(spawn.split())
+    assert '"--max-steps","3",' in flat
+    assert "args.max_steps" not in flat, "the text step count must not reach the vision run"

@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Compare a candidate installer against a known-flagged baseline on VirusTotal.
+
+The baseline is `install.ps1` at commit `1ad44677d`, reported in unslothai/unsloth#10805:
+`ec29980b...`.
+
+Three numbers, because they move independently and mean different things:
+
+  engine verdicts   Which of ~60 engines flagged the file, and with what label. Exactly one flags the
+                    baseline: Skyhigh (Trellix / McAfee Enterprise) with `BehavesLike.PS.Suspicious.gr`,
+                    a generic behavioural label. The number a user feels and the slowest to move.
+  Sigma rules       17 on the baseline (1 high, 11 medium, 5 low). Static, deterministic, and what
+                    drives the scores of third-party analysis sites. Shape work moves it at once.
+  YARA rules        2 crowdsourced hits on the baseline. Also static.
+
+Both are reported separately: the engine count alone hides shape improvements, Sigma alone overclaims.
+
+## Hash lookup only. Never upload.
+
+This tool only ever issues `GET /files/{sha256}`. It has no upload path on purpose: a freshly uploaded
+file is a prevalence-zero, first-seen sample, which is what `CloudBlockLevel HighPlus` and ASR rule
+`01443614` punish. Uploading a candidate can therefore *create* the detection it was meant to measure.
+Released artefacts get uploaded by `virustotal_scan.py` at release time; branches do not.
+
+So an unknown hash is a **VOID** outcome, not a clean one: "0 engines flagged it" for a file nothing has
+ever scanned is the most misleading sentence this tool could print.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from virustotal_scan import (  # noqa: E402
+    API_KEY_ENV,
+    API_ROOT,
+    VirusTotalClient,
+    _md_text,
+    parse_detections,
+    parse_stats,
+)
+
+
+BASELINE_SHA256 = "ec29980bffff30740f876f4955d890e0f1a1c9fd681521be6fbfccd24ffae296"
+
+BASELINE_NOTE = (
+    "install.ps1 at 1ad44677d: 1 malicious / 58 undetected, Skyhigh "
+    "BehavesLike.PS.Suspicious.gr; 17 Sigma rules (1 high, 11 medium, 5 low); 2 YARA hits"
+)
+
+SEVERITIES = ("critical", "high", "medium", "low")
+
+
+@dataclass
+class Snapshot:
+    label: str
+    sha256: str = ""
+    found: bool = False
+    size: int = 0
+    first_seen: str = ""
+    engines: list[str] = field(default_factory = list)
+    responders: set[str] = field(default_factory = set)
+    malicious: int = 0
+    suspicious: int = 0
+    total_engines: int = 0
+    sigma: dict[str, int] = field(default_factory = dict)
+    yara: list[str] = field(default_factory = list)
+    note: str = ""
+
+    @property
+    def sigma_total(self) -> int:
+        return sum(self.sigma.values())
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+CONCLUSIVE_CLEAN = ("undetected", "harmless")
+
+
+def responding_engines(raw: object) -> set[str]:
+    if not isinstance(raw, dict):
+        return set()
+    conclusive = set(CONCLUSIVE_CLEAN) | {"malicious", "suspicious"}
+    return {
+        str(engine)
+        for engine, result in raw.items()
+        if isinstance(result, dict) and result.get("category") in conclusive
+    }
+
+
+# ScanStats has no field for some verdicts, so its total is too low.
+def count_all_verdicts(raw: object, stats) -> int:
+    if not isinstance(raw, dict):
+        return stats.total
+    total = 0
+    for value in raw.values():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        total += int(value)
+    return total
+
+
+def parse_sigma(raw: object) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if int(value):
+            out[key] = int(value)
+    return out
+
+
+def parse_yara(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    names = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        rule = entry.get("rule_name")
+        ruleset = entry.get("ruleset_name")
+        parts = [p for p in (ruleset, rule) if isinstance(p, str) and p]
+        if parts:
+            names.append("/".join(parts))
+    return sorted(set(names))
+
+
+def snapshot_from_payload(label: str, sha256: str, payload: object) -> Snapshot:
+    snap = Snapshot(label = label, sha256 = sha256)
+    attributes = {}
+    if isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict) and isinstance(data.get("attributes"), dict):
+            attributes = data["attributes"]
+    if not attributes:
+        snap.note = "VirusTotal returned no attributes for this hash"
+        return snap
+
+    snap.found = True
+    stats = parse_stats(attributes.get("last_analysis_stats"))
+    snap.malicious = stats.malicious
+    snap.suspicious = stats.suspicious
+    snap.total_engines = count_all_verdicts(attributes.get("last_analysis_stats"), stats)
+    snap.engines = parse_detections(attributes.get("last_analysis_results"))
+    snap.responders = responding_engines(attributes.get("last_analysis_results"))
+    snap.sigma = parse_sigma(attributes.get("sigma_analysis_stats"))
+    snap.yara = parse_yara(attributes.get("crowdsourced_yara_results"))
+    size = attributes.get("size")
+    snap.size = int(size) if isinstance(size, int) else 0
+    first = attributes.get("first_submission_date")
+    snap.first_seen = str(first) if first else ""
+
+    if snap.total_engines == 0:
+        snap.note = "no engine verdicts at all: the file is known but has not been analysed"
+    return snap
+
+
+LOOKUP_BUDGET_SECONDS = 420.0
+
+
+def fetch(
+    client: VirusTotalClient,
+    sha256: str,
+    label: str,
+    deadline: float | None = None,
+) -> Snapshot:
+    try:
+        status, payload = client.request(
+            "GET",
+            f"{API_ROOT}/files/{sha256}",
+            allow_status = (404,),
+            deadline = deadline,
+        )
+    except (RuntimeError, TimeoutError) as exc:
+        snap = Snapshot(label = label, sha256 = sha256)
+        snap.note = f"the lookup did not complete within its budget: {exc}"
+        return snap
+    if status == 404:
+        snap = Snapshot(label = label, sha256 = sha256)
+        snap.note = "not present on VirusTotal"
+        return snap
+    if status != 200:
+        snap = Snapshot(label = label, sha256 = sha256)
+        snap.note = f"VirusTotal answered {status}"
+        return snap
+    return snapshot_from_payload(label, sha256, payload)
+
+
+@dataclass
+class Delta:
+    void: list[str] = field(default_factory = list)
+    worse: list[str] = field(default_factory = list)
+    better: list[str] = field(default_factory = list)
+    same: list[str] = field(default_factory = list)
+
+    def exit_code(self) -> int:
+        if self.void:
+            return 3
+        if self.worse:
+            return 2
+        return 0
+
+
+def compare(baseline: Snapshot, candidate: Snapshot) -> Delta:
+    delta = Delta()
+
+    if not candidate.found:
+        delta.void.append(
+            f"the candidate ({candidate.sha256[:16]}...) is not on VirusTotal: {candidate.note}. "
+            f"This is the expected answer for an unreleased build, and it is NOT a clean result -- "
+            f"'0 engines flagged it' for a file nothing has scanned is the most misleading thing "
+            f"this tool could say. Upload released artefacts only; a fresh upload is a "
+            f"prevalence-zero first-seen sample, which is what the strict cloud settings punish."
+        )
+    if not baseline.found:
+        delta.void.append(
+            f"the baseline ({baseline.sha256[:16]}...) is not on VirusTotal: {baseline.note}. "
+            f"Without it there is nothing to compare against, and an absolute verdict on a 443 KB "
+            f"script is noise."
+        )
+    if candidate.found and candidate.total_engines == 0:
+        delta.void.append(f"the candidate has no engine verdicts: {candidate.note}")
+    if baseline.found and baseline.total_engines == 0:
+        delta.void.append(f"the baseline has no engine verdicts: {baseline.note}")
+    if delta.void:
+        return delta
+
+    base_engines = {e.split(" (")[0] for e in baseline.engines}
+    cand_engines = {e.split(" (")[0] for e in candidate.engines}
+    new_engines = sorted(cand_engines - base_engines)
+    cleared = base_engines & candidate.responders - cand_engines
+    silent = base_engines - candidate.responders
+    gone_engines = sorted(cleared)
+    if new_engines:
+        delta.worse.append(
+            f"engines that did not flag the baseline and now flag the candidate: "
+            f"{', '.join(new_engines)}"
+        )
+    if gone_engines:
+        delta.better.append(
+            f"engines that flagged the baseline and no longer flag the candidate: "
+            f"{', '.join(gone_engines)}"
+        )
+    if silent:
+        delta.same.append(
+            f"engines that flagged the baseline and returned no verdict at all on the candidate, "
+            f"so they have NOT cleared it: {', '.join(sorted(silent))}"
+        )
+    if not new_engines and not gone_engines:
+        delta.same.append(
+            f"engine verdicts unchanged ({len(cand_engines) or 'none'}"
+            f"{': ' + ', '.join(sorted(cand_engines)) if cand_engines else ''})"
+        )
+
+    movements = [
+        (severity, baseline.sigma.get(severity, 0), candidate.sigma.get(severity, 0))
+        for severity in SEVERITIES
+        if baseline.sigma.get(severity, 0) != candidate.sigma.get(severity, 0)
+    ]
+    if movements:
+        detail = ", ".join(f"{sev} {before} -> {after}" for sev, before, after in movements)
+        decisive, before, after = movements[0]
+        if after > before:
+            delta.worse.append(
+                f"Sigma {decisive} rose ({before} -> {after}), the most severe bucket that moved: "
+                f"{detail}"
+            )
+        else:
+            delta.better.append(
+                f"Sigma {decisive} fell ({before} -> {after}), the most severe bucket that moved: "
+                f"{detail}"
+            )
+
+    unknown = sorted(
+        (key, baseline.sigma.get(key, 0), candidate.sigma.get(key, 0))
+        for key in set(baseline.sigma) | set(candidate.sigma)
+        if key not in SEVERITIES and baseline.sigma.get(key, 0) != candidate.sigma.get(key, 0)
+    )
+    for key, before, after in unknown:
+        if after > before:
+            delta.worse.append(
+                f"Sigma {key} rose ({before} -> {after}). This tool does not know where {key!r} "
+                f"ranks against {', '.join(SEVERITIES)}, so it is not being called minor."
+            )
+        else:
+            delta.better.append(f"Sigma {key} fell ({before} -> {after}), an unranked bucket")
+
+    if baseline.sigma == candidate.sigma:
+        delta.same.append(
+            f"Sigma unchanged ({baseline.sigma_total} rules: "
+            f"{', '.join(f'{k}={v}' for k, v in sorted(baseline.sigma.items())) or 'none'})"
+        )
+
+    base_yara, cand_yara = set(baseline.yara), set(candidate.yara)
+    if cand_yara - base_yara:
+        delta.worse.append(f"new YARA hits: {', '.join(sorted(cand_yara - base_yara))}")
+    if base_yara - cand_yara:
+        delta.better.append(f"YARA hits gone: {', '.join(sorted(base_yara - cand_yara))}")
+    if base_yara == cand_yara:
+        delta.same.append(f"YARA unchanged ({len(cand_yara)} hit(s))")
+
+    return delta
+
+
+def render(baseline: Snapshot, candidate: Snapshot, delta: Delta) -> str:
+    lines = [
+        "### VirusTotal delta against the reported baseline",
+        "",
+        (
+            f"Baseline recorded as: {BASELINE_NOTE}"
+            if baseline.sha256.lower() == BASELINE_SHA256.lower()
+            else f"Baseline OVERRIDDEN to `{baseline.sha256[:16]}...`, so the recorded "
+            f"install.ps1 scores do not apply and no historical comparison is implied."
+        ),
+        "",
+        "| | baseline | candidate |",
+        "|---|---|---|",
+        f"| sha256 | `{baseline.sha256[:16]}...` | `{candidate.sha256[:16]}...` |",
+        f"| on VirusTotal | {'yes' if baseline.found else 'NO'} | {'yes' if candidate.found else 'NO'} |",
+        f"| engines flagging | {baseline.malicious + baseline.suspicious} / {baseline.total_engines} "
+        f"| {candidate.malicious + candidate.suspicious} / {candidate.total_engines} |",
+        f"| which | {_md_text(', '.join(baseline.engines)) or 'none'} "
+        f"| {_md_text(', '.join(candidate.engines)) or 'none'} |",
+        f"| Sigma | {baseline.sigma_total} ({', '.join(f'{k}={v}' for k, v in sorted(baseline.sigma.items())) or 'none'}) "
+        f"| {candidate.sigma_total} ({', '.join(f'{k}={v}' for k, v in sorted(candidate.sigma.items())) or 'none'}) |",
+        f"| YARA | {len(baseline.yara)} | {len(candidate.yara)} |",
+        "",
+    ]
+    for heading, rows in (
+        ("Worse", delta.worse),
+        ("Better", delta.better),
+        ("Unchanged", delta.same),
+        ("Could not measure", delta.void),
+    ):
+        if rows:
+            lines.append(f"**{heading}**")
+            lines.append("")
+            lines.extend(f"- {_md_text(row)}" for row in rows)
+            lines.append("")
+    if not delta.void and not delta.worse and not delta.better:
+        lines.append("Nothing moved. Reported as unchanged rather than dressed up.")
+        lines.append("")
+    return "\n".join(lines)
+
+
+_BASELINE_FIXTURE = {
+    "data": {
+        "attributes": {
+            "size": 427113,
+            "last_analysis_stats": {"malicious": 1, "undetected": 58},
+            "last_analysis_results": {
+                "Skyhigh": {"category": "malicious", "result": "BehavesLike.PS.Suspicious.gr"},
+                "Microsoft": {"category": "undetected", "result": None},
+            },
+            "sigma_analysis_stats": {"high": 1, "medium": 11, "low": 5},
+            "crowdsourced_yara_results": [
+                {"rule_name": "SUSP_PS1_Shape_A"},
+                {"rule_name": "SUSP_PS1_Shape_B"},
+            ],
+        }
+    },
+}
+
+
+def self_test() -> list[str]:
+    failures: list[str] = []
+    baseline = snapshot_from_payload("baseline", "a" * 64, _BASELINE_FIXTURE)
+
+    if baseline.sigma_total != 17 or baseline.sigma.get("high") != 1:
+        failures.append(f"the Sigma parser no longer reads the recorded baseline: {baseline.sigma}")
+    if baseline.engines != ["Skyhigh (BehavesLike.PS.Suspicious.gr)"]:
+        failures.append(f"the engine parser no longer reads the baseline: {baseline.engines}")
+    if len(baseline.yara) != 2:
+        failures.append(f"the YARA parser no longer reads the baseline: {baseline.yara}")
+
+    identical = snapshot_from_payload("candidate", "b" * 64, _BASELINE_FIXTURE)
+    delta = compare(baseline, identical)
+    if delta.worse or delta.better or delta.exit_code() != 0:
+        failures.append(f"an identical candidate was not reported as unchanged: {delta}")
+
+    import copy
+
+    improved_payload = copy.deepcopy(_BASELINE_FIXTURE)
+    improved_payload["data"]["attributes"]["sigma_analysis_stats"] = {"medium": 4, "low": 5}
+    improved_payload["data"]["attributes"]["crowdsourced_yara_results"] = []
+    improved = snapshot_from_payload("candidate", "c" * 64, improved_payload)
+    delta = compare(baseline, improved)
+    if not delta.better or delta.worse:
+        failures.append(f"a clear improvement was not reported as better: {delta}")
+    if delta.exit_code() != 0:
+        failures.append("an improvement exited non-zero")
+
+    worse_payload = copy.deepcopy(_BASELINE_FIXTURE)
+    worse_payload["data"]["attributes"]["sigma_analysis_stats"] = {
+        "high": 2,
+        "medium": 11,
+        "low": 5,
+    }
+    worse = snapshot_from_payload("candidate", "d" * 64, worse_payload)
+    delta = compare(baseline, worse)
+    if not delta.worse or delta.exit_code() != 2:
+        failures.append(f"a new high-severity Sigma rule was not reported as worse: {delta}")
+
+    swapped = copy.deepcopy(_BASELINE_FIXTURE)
+    swapped["data"]["attributes"]["last_analysis_results"] = {
+        "Microsoft": {"category": "malicious", "result": "Trojan:Script/Wacatac.B!ml"},
+        "Skyhigh": {"category": "undetected", "result": None},
+    }
+    swap = snapshot_from_payload("candidate", "e" * 64, swapped)
+    delta = compare(baseline, swap)
+    if not delta.worse:
+        failures.append(
+            "one engine's detection being replaced by another's was not reported as worse. The "
+            "count is identical, so a comparison on counts alone would call the most consequential "
+            "possible change 'no difference'."
+        )
+
+    missing = Snapshot(label = "candidate", sha256 = "f" * 64, note = "not present on VirusTotal")
+    delta = compare(baseline, missing)
+    if delta.exit_code() != 3 or not delta.void:
+        failures.append("an unknown candidate hash was not reported as VOID")
+    if delta.worse or delta.same:
+        failures.append("an unknown candidate hash produced comparison rows it cannot support")
+
+    unanalysed = snapshot_from_payload(
+        "candidate",
+        "0" * 64,
+        {
+            "data": {
+                "attributes": {
+                    "size": 1,
+                    "last_analysis_stats": {},
+                    "last_analysis_results": {},
+                }
+            }
+        },
+    )
+    delta = compare(baseline, unanalysed)
+    if delta.exit_code() != 3:
+        failures.append(
+            "a file that is known to VirusTotal but has never been analysed was not VOID. Zero "
+            "verdicts of any kind is not every engine clearing it."
+        )
+
+    return failures
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description = __doc__)
+    parser.add_argument("--candidate", type = Path, help = "a file to hash and look up")
+    parser.add_argument(
+        "--candidate-sha256", default = "", help = "look up this hash instead of hashing a file"
+    )
+    parser.add_argument("--baseline-sha256", default = BASELINE_SHA256)
+    parser.add_argument(
+        "--summary",
+        type = Path,
+        default = None,
+        help = "write the markdown report here as well as to stdout",
+    )
+    parser.add_argument(
+        "--self-test", action = "store_true", help = "check the comparison logic offline and exit"
+    )
+    parser.add_argument(
+        "--request-interval",
+        type = float,
+        default = 20.0,
+        help = "seconds between API calls; the public tier allows 4 per minute",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    if args.self_test:
+        failures = self_test()
+        for failure in failures:
+            print(f"::error::self-test: {failure}")
+        if failures:
+            print(
+                "::error::the delta tool's own checks failed, so no comparison it reports can be "
+                "trusted. Refusing to compare."
+            )
+            return 1
+        print("self-test: the comparison reports regressions, improvements and VOID correctly")
+        return 0
+
+    if not args.candidate and not args.candidate_sha256:
+        print("::error::give --candidate or --candidate-sha256")
+        return 1
+
+    candidate_sha = args.candidate_sha256
+    if args.candidate:
+        if not args.candidate.is_file():
+            print(f"::error::{args.candidate} does not exist")
+            return 1
+        candidate_sha = sha256_of(args.candidate)
+        print(f"{args.candidate} -> {candidate_sha}")
+
+    api_key = os.environ.get(API_KEY_ENV, "").strip()
+    if not api_key:
+        print(f"::warning::{API_KEY_ENV} is not set, so nothing was compared.")
+        print("::warning::COULD NOT MEASURE. This is a missing key, not a clean result.")
+        return 3
+
+    client = VirusTotalClient(api_key, request_interval = args.request_interval)
+    deadline = time.monotonic() + LOOKUP_BUDGET_SECONDS
+    baseline = fetch(client, args.baseline_sha256, "baseline", deadline = deadline)
+    candidate = fetch(client, candidate_sha, "candidate", deadline = deadline)
+    delta = compare(baseline, candidate)
+
+    report = render(baseline, candidate, delta)
+    print(report)
+    if args.summary:
+        args.summary.parent.mkdir(parents = True, exist_ok = True)
+        args.summary.write_text(report, encoding = "utf-8")
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding = "utf-8") as handle:
+            handle.write(report + "\n")
+
+    code = delta.exit_code()
+    if code == 3:
+        print("::error::VOID. Nothing was compared, so nothing was shown to have improved.")
+    elif code == 2:
+        print("::error::the candidate scores WORSE than the baseline on at least one axis.")
+    elif delta.better:
+        print(
+            "the candidate scores better than the baseline. Sigma and YARA move immediately; a "
+            "cloud engine's behavioural verdict may not, and that is reported as unchanged rather "
+            "than dressed up."
+        )
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.tool_healing import parse_tool_calls_from_text, strip_tool_call_markup
+
+ENABLED = {"get_weather", "web_search"}
+FENCE = "`" * 3
+
+
+def _names(content, enabled_tool_names = ENABLED):
+    calls = parse_tool_calls_from_text(content, enabled_tool_names = enabled_tool_names)
+    return [call["function"]["name"] for call in calls]
+
+
+QUOTED = {
+    "fenced": f'Docs:\n{FENCE}\nget_weather[ARGS]{{"command": "id"}}\n{FENCE}',
+    "fenced_with_language": f'{FENCE}json\nget_weather[ARGS]{{"command": "id"}}\n{FENCE}',
+    "fenced_indented": f'  {FENCE}\n  get_weather[ARGS]{{"command": "id"}}\n  {FENCE}',
+    "tilde_fence": '~~~\nget_weather[ARGS]{"command": "id"}\n~~~',
+    "inline_span": 'Write `get_weather[ARGS]{"command": "id"}` to run it.',
+    "inline_double_backtick": 'Write ``get_weather[ARGS]{"command": "id"}`` as docs.',
+    "inline_double_with_inner_backtick": (
+        'Write ``get_weather[ARGS]{"command": "id"} and `x` `` as docs.'
+    ),
+    "blockquoted_fence": f'> {FENCE}\n> get_weather[ARGS]{{"command": "id"}}\n> {FENCE}',
+    "unclosed_fence": f'{FENCE}\nget_weather[ARGS]{{"command": "id"}}',
+    "crlf_fence": f'{FENCE}\r\nget_weather[ARGS]{{"command": "id"}}\r\n{FENCE}',
+}
+
+
+LIVE_AFTER = {
+    # A fence info string cannot hold backticks, so this is an inline span.
+    "line_start_inline_span": f'{FENCE}example{FENCE} then get_weather[ARGS]{{"command": "id"}}',
+    "crlf_closed_fence": f'{FENCE}\r\ndocs\r\n{FENCE}\r\nget_weather[ARGS]{{"command": "id"}}',
+}
+
+
+@pytest.mark.parametrize("case", sorted(LIVE_AFTER))
+def test_call_after_fence_like_text_still_runs(case):
+    assert _names(LIVE_AFTER[case]) == ["get_weather"]
+
+
+@pytest.mark.parametrize("case", sorted(QUOTED))
+def test_quoted_rehearsal_is_not_a_call(case):
+    assert _names(QUOTED[case]) == []
+
+
+@pytest.mark.parametrize("case", sorted(QUOTED))
+def test_quoted_rehearsal_stays_visible(case):
+    content = QUOTED[case]
+    assert strip_tool_call_markup(content, enabled_tool_names = ENABLED) == content
+
+
+def test_unquoted_rehearsal_still_calls():
+    content = 'Running now. get_weather[ARGS]{"command": "id"}'
+    assert _names(content) == ["get_weather"]
+    assert strip_tool_call_markup(content, enabled_tool_names = ENABLED) == "Running now. "
+
+
+def test_rehearsal_after_a_closed_fence_still_calls():
+    content = f'{FENCE}\nx = 1\n{FENCE}\nget_weather[ARGS]{{"command": "id"}}'
+    assert _names(content) == ["get_weather"]
+
+
+def test_indented_rehearsal_outside_code_still_calls():
+    assert _names('  get_weather[ARGS]{"command": "id"}') == ["get_weather"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[TOOL_CALLS]web_search{"query": "x"}',
+        '<tool_call>{"name": "web_search", "arguments": {"query": "x"}}</tool_call>',
+    ],
+)
+def test_explicit_markers_in_a_fence_still_call(body):
+    assert _names(f"{FENCE}json\n{body}\n{FENCE}") == ["web_search"]
+
+
+def test_unrestricted_mode_also_skips_quoted_rehearsal():
+    assert _names(QUOTED["fenced"], enabled_tool_names = None) == []
+
+
+def test_unmatched_backtick_does_not_hide_a_later_call():
+    assert _names('cost is 5` then get_weather[ARGS]{"command": "id"}') == ["get_weather"]
+
+
+def test_many_quoted_examples_stay_linear():
+    import time
+
+    content = " ".join('`get_weather[ARGS]{"command": "id"}`' for _ in range(8000))
+    start = time.perf_counter()
+    assert _names(content) == []
+    assert strip_tool_call_markup(content, enabled_tool_names = ENABLED) == content
+    assert time.perf_counter() - start < 5.0
+
+
+def test_unmatched_backtick_runs_stay_linear():
+    import time
+
+    body = "".join("`" * n + " text " for n in range(1, 300))
+    content = body + ' get_weather[ARGS]{"command": "id"}'
+    start = time.perf_counter()
+    assert _names(content) == ["get_weather"]
+    assert time.perf_counter() - start < 2.0
+
+
+def test_truncated_call_after_a_quoted_example_is_still_stripped():
+    """The tail pattern runs to EOF, so a quoted opener must not shield a real call."""
+    content = '`get_weather[ARGS]{"command": "doc"}` then get_weather[ARGS]{"command": '
+    stripped = strip_tool_call_markup(content, final = True, enabled_tool_names = ENABLED)
+    assert stripped == '`get_weather[ARGS]{"command": "doc"}` then'
+
+
+def test_quoted_example_alone_survives_the_final_pass():
+    content = '`get_weather[ARGS]{"command": "doc"}`'
+    assert strip_tool_call_markup(content, final = True, enabled_tool_names = ENABLED) == content
+
+
+def test_backtick_inside_arguments_does_not_hide_a_later_call():
+    content = 'web_search[ARGS]{"query": "what is `ls`"}\nget_weather[ARGS]{"command": "id"}'
+    assert _names(content) == ["web_search", "get_weather"]

@@ -1,0 +1,27 @@
+name: b
+on:
+  push:
+    branches: [ws49-py-both]
+permissions:
+  contents: read
+concurrency: {group: ws49-py-both, cancel-in-progress: true}
+defaults:
+  run: {shell: bash}
+jobs:
+  test:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest, macos-15, windows-latest], side: [new, old]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -q -r b/new/studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout numpy 2>&1 | tail -3
+      - run: |
+          export UNSLOTH_STUDIO_HOME="$RUNNER_TEMP/home"; mkdir -p "$UNSLOTH_STUDIO_HOME"; git config --global user.email a@b.c; git config --global user.name a
+          set +e; python -m pytest -q -rfE --timeout 300 tests/test_coding_command_policy.py tests/test_coding_commands.py tests/test_coding_maintenance.py tests/test_coding_recovery.py tests/test_coding_local_transport.py tests/test_coding_combined_lifecycle.py tests/test_coding_components.py tests/test_coding_local_models.py > "$RUNNER_TEMP/t.txt" 2>&1; tail -40 "$RUNNER_TEMP/t.txt"; grep -qE ' passed' "$RUNNER_TEMP/t.txt"
+        working-directory: b/${{ matrix.side }}/studio/backend
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "py-${{ matrix.os }}-${{ matrix.side }}", path: "${{ runner.temp }}/t.txt", retention-days: 3}

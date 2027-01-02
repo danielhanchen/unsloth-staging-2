@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import ast
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+_backend_root = Path(__file__).resolve().parent.parent
+_models_src = _backend_root / "routes" / "models.py"
+
+
+def _load_safe_is_dir():
+    tree = ast.parse(_models_src.read_text(encoding = "utf-8"))
+    fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_safe_is_dir"
+    )
+    module = ast.Module(body = [fn], type_ignores = [])
+    ns: dict = {"Path": Path, "os": os}
+    exec(compile(module, f"<extracted {_models_src}>", "exec"), ns)
+    return ns["_safe_is_dir"]
+
+
+safe_is_dir = _load_safe_is_dir()
+
+_skip_as_root = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason = "root bypasses filesystem permission bits",
+)
+
+
+def test_helper_exists_in_source():
+    assert callable(safe_is_dir)
+
+
+def test_readable_dir_is_true(tmp_path):
+    assert safe_is_dir(tmp_path) is True
+
+
+def test_missing_path_is_false(tmp_path):
+    assert safe_is_dir(tmp_path / "does-not-exist") is False
+
+
+def test_file_is_false(tmp_path):
+    f = tmp_path / "weights.gguf"
+    f.write_bytes(b"x")
+    assert safe_is_dir(f) is False
+
+
+@_skip_as_root
+def test_mode000_dir_itself_is_still_a_dir(tmp_path):
+    """Filtering out unreadable dirs is the caller's os.access check, not this helper's job."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        assert safe_is_dir(locked) is True
+    finally:
+        os.chmod(locked, 0o755)
+
+
+@_skip_as_root
+def test_path_under_unreadable_parent_returns_false_not_raises(tmp_path):
+    parent = tmp_path / "ollama"
+    parent.mkdir()
+    os.chmod(parent, 0o000)
+    try:
+        assert safe_is_dir(parent / ".ollama" / "models") is False
+    finally:
+        os.chmod(parent, 0o755)
+
+
+@_skip_as_root
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason = "is_dir() only propagates PermissionError on Python >= 3.12",
+)
+def test_demonstrates_the_underlying_stdlib_regression(tmp_path):
+    parent = tmp_path / "ollama"
+    parent.mkdir()
+    os.chmod(parent, 0o000)
+    try:
+        with pytest.raises(PermissionError):
+            Path(parent / ".ollama" / "models").is_dir()
+    finally:
+        os.chmod(parent, 0o755)

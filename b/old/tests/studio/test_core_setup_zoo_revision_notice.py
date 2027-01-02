@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+"""Under set -e an assignment takes the lookup's status, so a failure must not end the step."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+import textwrap
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+_REPO = Path(__file__).resolve().parents[2]
+_ACTION = _REPO / ".github" / "actions" / "core-cpu-setup" / "action.yml"
+
+_MISSING = [tool for tool in ("bash", "timeout") if shutil.which(tool) is None]
+
+pytestmark = pytest.mark.skipif(
+    bool(_MISSING),
+    reason = f"needs {' and '.join(_MISSING)} to execute the extracted block",
+)
+
+
+def _clone_step() -> dict:
+    steps = yaml.safe_load(_ACTION.read_text(encoding = "utf-8"))["runs"]["steps"]
+    for step in steps:
+        if "run" in step and "unsloth-zoo" in step["run"]:
+            return step
+    raise AssertionError(f"no unsloth_zoo clone step in {_ACTION}")
+
+
+def _revision_notice_block() -> str:
+    body = _clone_step()["run"]
+    start = body.index('head="$(')
+    block = body[start:]
+    # A ${{ }} left in would run as literal text and test the wrong thing.
+    assert "${{" not in block, f"unexpected GitHub expression in the notice block:\n{block}"
+    return block
+
+
+def test_the_step_declares_the_shell_flags_this_test_reproduces():
+    body = _clone_step()["run"]
+    flags = [line.strip() for line in body.splitlines() if line.strip().startswith("set -")]
+    assert flags, "the clone step no longer sets shell flags; re-point this test"
+    assert any("e" in f.split()[1] and "pipefail" in f for f in flags), flags
+    assert _clone_step().get("shell") == "bash", _clone_step().get("shell")
+
+
+def _lookup_timeout_seconds() -> int:
+    block = _revision_notice_block()
+    found = re.search(r"timeout\s+(\d+)\s+git ls-remote", block)
+    assert found, f"the lookup is no longer bounded by `timeout`:\n{block}"
+    seconds = int(found.group(1))
+    assert 0 < seconds <= 30, f"an unreasonable bound for a diagnostic: {seconds}s"
+    return seconds
+
+
+def _run_notice(
+    tmp_path: Path,
+    *,
+    git_exit: int,
+    git_stdout: str,
+    git_sleep: int = 0,
+) -> subprocess.CompletedProcess:
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    git = stub_dir / "git"
+    git.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "ls-remote" ]; then\n'
+        f"  sleep {git_sleep}\n"
+        # %b, not %s: repr escapes tabs, and cut -f1 needs a real tab.
+        f"  printf '%b' {git_stdout!r}\n"
+        f"  exit {git_exit}\n"
+        "fi\n"
+        "echo 0000000000000000000000000000000000000000\n",
+        encoding = "utf-8",
+    )
+    git.chmod(0o755)
+
+    script = tmp_path / "notice.sh"
+    script.write_text(
+        "set -euxo pipefail\n"
+        'RUNNER_TEMP="$1"\n'
+        + textwrap.dedent(_revision_notice_block())
+        + "\necho NOTICE_BLOCK_SURVIVED\n",
+        encoding = "utf-8",
+    )
+    env = {
+        "PATH": f"{stub_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    return subprocess.run(
+        ["bash", str(script), str(tmp_path)],
+        capture_output = True,
+        text = True,
+        timeout = 60,
+        env = env,
+    )
+
+
+def test_a_failing_remote_lookup_does_not_end_the_step(tmp_path):
+    proc = _run_notice(tmp_path, git_exit = 128, git_stdout = "")
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, (
+        "a failing git ls-remote ended the step. Under `set -euxo pipefail` the pipeline's "
+        "status becomes the assignment's, so the lookup has to absorb its own failure "
+        f"inside the substitution:\n{combined[-2000:]}"
+    )
+    assert "NOTICE_BLOCK_SURVIVED" in proc.stdout, combined[-2000:]
+    assert "::warning" not in combined, (
+        "an unanswerable lookup must stay quiet rather than claim the revision is stale:\n"
+        + combined[-2000:]
+    )
+
+
+def test_a_lookup_that_answers_nothing_also_stays_quiet(tmp_path):
+    proc = _run_notice(tmp_path, git_exit = 0, git_stdout = "")
+    assert proc.returncode == 0, (proc.stdout + proc.stderr)[-2000:]
+    assert "::warning" not in proc.stdout + proc.stderr
+
+
+def test_a_revision_behind_main_is_reported(tmp_path):
+    proc = _run_notice(
+        tmp_path,
+        git_exit = 0,
+        git_stdout = "1111111111111111111111111111111111111111\trefs/heads/main\n",
+    )
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined[-2000:]
+    assert "::warning" in combined, f"a stale revision produced no warning:\n{combined[-2000:]}"
+    assert "1111111111111111111111111111111111111111" in combined, combined[-2000:]
+
+
+def test_the_matching_revision_is_not_reported_as_stale(tmp_path):
+    same = "0000000000000000000000000000000000000000"
+    proc = _run_notice(tmp_path, git_exit = 0, git_stdout = f"{same}\trefs/heads/main\n")
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined[-2000:]
+    assert (
+        "::warning" not in combined
+    ), f"the pinned revision equals main and was still called stale:\n{combined[-2000:]}"
+
+
+def test_the_lookup_absorbs_its_failure_inside_the_substitution():
+    """|| true after the paren silences only the assignment, so it must be inside."""
+    block = _revision_notice_block()
+    lookup = re.search(r'head="\$\((.*?)\)"', block, flags = re.S)
+    assert lookup, f"the resolved-revision lookup changed shape:\n{block}"
+    assert "|| true" in lookup.group(1), (
+        "the lookup must absorb its own failure inside the command substitution, not "
+        f"after it:\n{lookup.group(0)}"
+    )
+
+
+def test_a_hanging_remote_lookup_does_not_hold_the_step(tmp_path):
+    bound = _lookup_timeout_seconds()
+    began = time.monotonic()
+    proc = _run_notice(tmp_path, git_exit = 0, git_stdout = "", git_sleep = bound * 6)
+    elapsed = time.monotonic() - began
+
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 0, combined[-2000:]
+    assert "NOTICE_BLOCK_SURVIVED" in proc.stdout, combined[-2000:]
+    assert elapsed < bound + 20, (
+        f"the block took {elapsed:.1f}s against a {bound}s bound, so the lookup is not "
+        "actually bounded and a stalled connection would hold the step open"
+    )
+    assert "::warning" not in combined, (
+        "a lookup that never answered must stay quiet rather than claim staleness:\n"
+        + combined[-2000:]
+    )
+
+
+def test_the_warning_does_not_prescribe_a_remedy_that_cannot_work(tmp_path):
+    proc = _run_notice(
+        tmp_path,
+        git_exit = 0,
+        git_stdout = "1111111111111111111111111111111111111111\trefs/heads/main\n",
+    )
+    combined = proc.stdout + proc.stderr
+    warning = next((line for line in combined.splitlines() if "::warning" in line), None)
+    assert warning is not None, combined[-2000:]
+    lowered = warning.lower()
+    assert "pinned" in lowered or "deliberate" in lowered, (
+        "the warning tells the reader to re-run without allowing that the ref may have "
+        f"been pinned on purpose, which re-running will not change:\n{warning}"
+    )
+    # main may advance between resolve-zoo-ref and this step, even on a first attempt.
+    assert (
+        "advanced" in lowered
+    ), f"the warning does not allow for main moving after the resolve job:\n{warning}"
+    assert (
+        "re-run all jobs" in lowered
+    ), f"the warning no longer names the remedy for the stale-re-run case:\n{warning}"
+
+
+def test_the_suite_that_runs_this_guard_triggers_on_the_action_it_guards():
+    text = (_REPO / ".github" / "workflows" / "workflow-trigger-lint.yml").read_text(
+        encoding = "utf-8"
+    )
+    assert Path(__file__).name in text, "the unfiltered workflow no longer runs this file"
+    workflow = yaml.safe_load(text)
+    triggers = workflow.get(True) or workflow.get("on")
+    assert not (triggers["pull_request"] or {}).get("paths"), triggers["pull_request"]

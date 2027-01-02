@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+/* Forces layout: probe runs are never scored. */
+(function () {
+	"use strict";
+
+	var PREFIX = "CVPOT ";
+	var MESSAGE_SELECTOR = "[data-message-id]";
+	var VIEWPORT_SELECTOR = ".aui-thread-viewport";
+	var SAMPLE_MS = 2000;
+	var MAX_ROOTS_SCANNED = 60;
+	var MAX_DESCENDANTS_PER_ROOT = 40;
+	/* Padding-only height means size zero; match fallback first. */
+	var ROLE_PX = {
+		assistant: { fallback: 300, padding: 18 },
+		user: { fallback: 60, padding: 40 }
+	};
+	function targetHeight(px, which) {
+		return (which === "fallback" ? px.fallback : 0) + px.padding;
+	}
+	var PX_EPS = 2;
+
+	if (typeof window === "undefined" || !window.document) {
+		return;
+	}
+	if (window.__cvPotInstalled) {
+		return;
+	}
+	window.__cvPotInstalled = true;
+
+	var doc = window.document;
+	var watched = [];
+	var watchedSet = typeof WeakSet === "function" ? new WeakSet() : null;
+	var recOf = typeof WeakMap === "function" ? new WeakMap() : null;
+	var ev = { stateChange: 0, skip: 0, unskip: 0, watchers: 0, listenerErrors: 0 };
+	var seq = 0;
+
+	function computed(el, prop) {
+		try {
+			var s = window.getComputedStyle(el);
+			return s ? String(s.getPropertyValue(prop) || "").trim() : "";
+		} catch (e) {
+			return "";
+		}
+	}
+
+	function all(selector, scope) {
+		try {
+			var root = scope || doc;
+			var list = root.querySelectorAll(selector);
+			var out = [];
+			for (var i = 0; i < list.length; i++) {
+				out.push(list[i]);
+			}
+			return out;
+		} catch (e) {
+			return [];
+		}
+	}
+
+	function rect(el) {
+		try {
+			return el.getBoundingClientRect();
+		} catch (e) {
+			return null;
+		}
+	}
+
+	function intersects(a, b) {
+		if (!a || !b) {
+			return false;
+		}
+		return a.bottom > b.top && a.top < b.bottom && a.right > b.left && a.left < b.right;
+	}
+
+	function watch(el) {
+		try {
+			if (watchedSet) {
+				if (watchedSet.has(el)) {
+					return;
+				}
+				watchedSet.add(el);
+			} else if (el.__cvPotWatched) {
+				return;
+			} else {
+				el.__cvPotWatched = true;
+			}
+			var rec = { el: el, skipped: null, events: 0 };
+			el.addEventListener("contentvisibilityautostatechange", function (e) {
+				ev.stateChange += 1;
+				rec.events += 1;
+				if (e && e.skipped) {
+					ev.skip += 1;
+					rec.skipped = true;
+				} else {
+					ev.unskip += 1;
+					rec.skipped = false;
+				}
+			});
+			watched.push(rec);
+			if (recOf) {
+				recOf.set(el, rec);
+			} else {
+				el.__cvPotRec = rec;
+			}
+			ev.watchers += 1;
+		} catch (e) {
+			ev.listenerErrors += 1;
+		}
+	}
+
+	/* KNOWN FALSE NEGATIVE: Chromium boxes locked subtrees; use ev_skip. */
+	function descendantBoxes(el, cap) {
+		var kids;
+		try {
+			kids = el.querySelectorAll("*");
+		} catch (e) {
+			return -1;
+		}
+		var limit = Math.min(kids.length, cap);
+		var n = 0;
+		for (var i = 0; i < limit; i++) {
+			try {
+				if (kids[i].getClientRects().length > 0) {
+					n += 1;
+				}
+			} catch (e2) {
+				/* counts as boxless */
+			}
+		}
+		return n;
+	}
+
+	/* `null` is no transition seen, not "rendered". */
+	function skippedState(el) {
+		var rec = null;
+		try {
+			rec = recOf ? recOf.get(el) : el.__cvPotRec;
+		} catch (e) {
+			rec = null;
+		}
+		return rec ? rec.skipped : null;
+	}
+
+	function roleOf(el) {
+		try {
+			return String(el.getAttribute("data-role") || "");
+		} catch (e) {
+			return "";
+		}
+	}
+
+	function percentile(sorted, q) {
+		if (sorted.length === 0) {
+			return 0;
+		}
+		var i = Math.min(sorted.length - 1, Math.max(0, Math.round((sorted.length - 1) * q)));
+		return sorted[i];
+	}
+
+	function sample() {
+		seq += 1;
+		var roots = all(MESSAGE_SELECTOR);
+		var i;
+		for (i = 0; i < roots.length; i++) {
+			watch(roots[i]);
+		}
+
+		var vp = null;
+		try {
+			vp = doc.querySelector(VIEWPORT_SELECTOR);
+		} catch (e) {
+			vp = null;
+		}
+		var vpRect = vp ? rect(vp) : null;
+
+		var out = {
+			seq: seq,
+			origin: String(window.location.origin || ""),
+			href_thread: String(window.location.hash || window.location.pathname || ""),
+			messages: roots.length,
+			cvAuto: 0,
+			cvVisible: 0,
+			armedOffscreen: 0,
+			offUnrendered: 0,
+			offRendered: 0,
+			armedOnscreen: 0,
+			onRendered: 0,
+			onUnrendered: 0,
+			skippedNow: 0,
+			fallbackBite: 0,
+			paddingOnly: 0,
+			droppedDetached: 0,
+			scanned: 0,
+			codeBlocks: 0,
+			codeBlocksAuto: 0
+		};
+
+		var heights = [];
+		var scanned = 0;
+		for (i = 0; i < roots.length; i++) {
+			var el = roots[i];
+			var cv = computed(el, "content-visibility");
+			if (cv === "auto") {
+				out.cvAuto += 1;
+			} else if (cv === "visible") {
+				out.cvVisible += 1;
+			}
+			if (out.cis === undefined) {
+				out.cis = computed(el, "contain-intrinsic-size");
+				out.cis_role = roleOf(el);
+			}
+			var r = rect(el);
+			if (r) {
+				heights.push(Math.round(r.height));
+				var px = ROLE_PX[roleOf(el)];
+				if (cv === "auto" && px && skippedState(el) === true) {
+					if (Math.abs(r.height - targetHeight(px, "fallback")) <= PX_EPS) {
+						out.fallbackBite += 1;
+					} else if (Math.abs(r.height - targetHeight(px, "padding")) <= PX_EPS) {
+						out.paddingOnly += 1;
+					}
+				}
+			}
+			if (cv === "auto" && r && vpRect && scanned < MAX_ROOTS_SCANNED) {
+				scanned += 1;
+				var hasOwnBox = r.width > 0 || r.height > 0;
+				var boxes = descendantBoxes(el, MAX_DESCENDANTS_PER_ROOT);
+				var off = !intersects(r, vpRect);
+				if (off) {
+					out.armedOffscreen += 1;
+					if (hasOwnBox && boxes === 0) {
+						out.offUnrendered += 1;
+					} else if (boxes > 0) {
+						out.offRendered += 1;
+					}
+				} else {
+					out.armedOnscreen += 1;
+					if (boxes > 0) {
+						out.onRendered += 1;
+					} else {
+						out.onUnrendered += 1;
+					}
+				}
+			}
+		}
+		out.scanned = scanned;
+
+		var blocks = all('[data-streamdown="code-block"]');
+		out.codeBlocks = blocks.length;
+		for (i = 0; i < blocks.length; i++) {
+			if (computed(blocks[i], "content-visibility") === "auto") {
+				out.codeBlocksAuto += 1;
+			}
+		}
+
+		var live = [];
+		for (i = 0; i < watched.length; i++) {
+			var wel = watched[i].el;
+			var connected = false;
+			try {
+				connected = wel.isConnected !== false && doc.contains(wel);
+			} catch (e) {
+				connected = false;
+			}
+			if (!connected) {
+				out.droppedDetached += 1;
+				continue;
+			}
+			live.push(watched[i]);
+			if (watched[i].skipped === true) {
+				out.skippedNow += 1;
+			}
+		}
+		watched = live;
+
+		heights.sort(function (a, b) {
+			return a - b;
+		});
+		out.h_min = heights.length ? heights[0] : 0;
+		out.h_p50 = percentile(heights, 0.5);
+		out.h_max = heights.length ? heights[heights.length - 1] : 0;
+		out.h_list = heights.slice(0, 24);
+		out.h_sum = 0;
+		for (i = 0; i < heights.length; i++) {
+			out.h_sum += heights[i];
+		}
+
+		if (vp) {
+			try {
+				out.vp_scrollHeight = vp.scrollHeight;
+				out.vp_clientHeight = vp.clientHeight;
+				out.vp_scrollTop = Math.round(vp.scrollTop);
+			} catch (e) {
+				/* absent: zero means collapse */
+			}
+		}
+
+		out.ev_stateChange = ev.stateChange;
+		out.ev_skip = ev.skip;
+		out.ev_unskip = ev.unskip;
+		out.ev_watchers = ev.watchers;
+		out.ev_listenerErrors = ev.listenerErrors;
+
+		try {
+			window.console.log(PREFIX + JSON.stringify(out));
+		} catch (e) {
+			/* no remedy */
+		}
+	}
+
+	window.__cvPotSample = sample;
+
+	/* Watch roots at insertion: off-screen roots fire their only event once. */
+	function adoptAll() {
+		var roots = all(MESSAGE_SELECTOR);
+		for (var i = 0; i < roots.length; i++) {
+			watch(roots[i]);
+		}
+	}
+
+	function adoptAdded(records) {
+		for (var i = 0; i < records.length; i++) {
+			var added = records[i].addedNodes;
+			for (var j = 0; j < (added ? added.length : 0); j++) {
+				var node = added[j];
+				if (!node || node.nodeType !== 1) {
+					continue;
+				}
+				try {
+					if (typeof node.matches === "function" && node.matches(MESSAGE_SELECTOR)) {
+						watch(node);
+					}
+				} catch (e) {
+					ev.listenerErrors += 1;
+				}
+				var inner = all(MESSAGE_SELECTOR, node);
+				for (var k = 0; k < inner.length; k++) {
+					watch(inner[k]);
+				}
+			}
+		}
+	}
+
+	try {
+		if (typeof window.MutationObserver === "function") {
+			new window.MutationObserver(adoptAdded).observe(doc, {
+				childList: true,
+				subtree: true
+			});
+		} else {
+			ev.listenerErrors += 1;
+		}
+	} catch (e) {
+		ev.listenerErrors += 1;
+	}
+
+	adoptAll();
+	try {
+		window.setInterval(sample, SAMPLE_MS);
+	} catch (e) {
+		/* reports nothing */
+	}
+})();

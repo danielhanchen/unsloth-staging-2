@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import types as _types
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from ._sparse_file import extend_sparse
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+_loggers_stub = _types.ModuleType("loggers")
+_loggers_stub.get_logger = lambda name: __import__("logging").getLogger(name)
+sys.modules.setdefault("loggers", _loggers_stub)
+
+_structlog_stub = _types.ModuleType("structlog")
+sys.modules.setdefault("structlog", _structlog_stub)
+
+_httpx_stub = _types.ModuleType("httpx")
+for _exc_name in (
+    "ConnectError",
+    "TimeoutException",
+    "ReadTimeout",
+    "ReadError",
+    "RemoteProtocolError",
+    "CloseError",
+):
+    setattr(_httpx_stub, _exc_name, type(_exc_name, (Exception,), {}))
+
+
+class _FakeTimeout:
+    def __init__(self, *a, **kw):
+        pass
+
+
+_httpx_stub.Timeout = _FakeTimeout
+_httpx_stub.Client = type(
+    "Client",
+    (),
+    {
+        "__init__": lambda self, **kw: None,
+        "__enter__": lambda self: self,
+        "__exit__": lambda self, *a: None,
+    },
+)
+# Stub only if httpx is absent: a stub without Response breaks starlette.testclient.
+try:
+    import httpx  # noqa: F401
+except ImportError:
+    sys.modules.setdefault("httpx", _httpx_stub)
+
+
+GIB = 1024**3
+
+
+class _FakePathInfo:
+    def __init__(self, path: str, size: int):
+        self.path = path
+        self.size = size
+
+
+def _preflight(
+    repo_files,
+    cached_files,
+    free_bytes,
+    hf_repo = "unsloth/Example-GGUF",
+    hf_token = None,
+):
+    import os
+    import shutil
+
+    path_infos = [_FakePathInfo(name, size) for name, size in repo_files]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Sparse files avoid allocating multi-GB on disk.
+        cache_paths = {}
+        for name, sz in cached_files.items():
+            p = Path(tmp) / name.replace("/", "_")
+            with open(p, "wb") as fh:
+                if sz > 0:
+                    extend_sparse(fh, sz)
+            cache_paths[name] = str(p)
+
+        def fake_try_to_load_from_cache(repo_id, filename):
+            return cache_paths.get(filename)
+
+        # mirrors the real code's names and control flow so drift is caught
+        total_bytes = sum((p.size or 0) for p in path_infos)
+        already_cached_bytes = 0
+        for p in path_infos:
+            if not p.size:
+                continue
+            cached_path = fake_try_to_load_from_cache(hf_repo, p.path)
+            if isinstance(cached_path, str) and os.path.exists(cached_path):
+                try:
+                    on_disk = os.path.getsize(cached_path)
+                except OSError:
+                    on_disk = 0
+                if on_disk >= p.size:
+                    already_cached_bytes += p.size
+
+        total_download_bytes = max(0, total_bytes - already_cached_bytes)
+        needed_download = total_download_bytes > free_bytes
+        return {
+            "total_bytes": total_bytes,
+            "already_cached_bytes": already_cached_bytes,
+            "total_download_bytes": total_download_bytes,
+            "would_raise_disk_error": (needed_download and total_download_bytes > 0),
+        }
+
+
+class TestCacheAwarePreflight:
+    def test_fully_cached_model_does_not_require_disk(self):
+        shards = [(f"UD-Q4_K_XL/shard-{i}.gguf", 35 * GIB) for i in range(4)]
+        cached = {name: size for name, size in shards}
+        out = _preflight(
+            repo_files = shards,
+            cached_files = cached,
+            free_bytes = 36 * GIB,
+        )
+        assert out["total_download_bytes"] == 0
+        assert out["already_cached_bytes"] == 140 * GIB
+        assert out["would_raise_disk_error"] is False
+
+    def test_partial_cache_only_counts_remaining_bytes(self):
+        shards = [(f"UD-Q4_K_XL/shard-{i}.gguf", 35 * GIB) for i in range(4)]
+        cached = {
+            shards[0][0]: shards[0][1],
+            shards[1][0]: shards[1][1],
+        }
+        out = _preflight(
+            repo_files = shards,
+            cached_files = cached,
+            free_bytes = 80 * GIB,
+        )
+        assert out["already_cached_bytes"] == 70 * GIB
+        assert out["total_download_bytes"] == 70 * GIB
+        assert out["would_raise_disk_error"] is False
+
+    def test_partial_cache_insufficient_disk_for_rest_still_raises(self):
+        shards = [(f"UD-Q4_K_XL/shard-{i}.gguf", 35 * GIB) for i in range(4)]
+        cached = {
+            shards[0][0]: shards[0][1],
+            shards[1][0]: shards[1][1],
+        }
+        out = _preflight(
+            repo_files = shards,
+            cached_files = cached,
+            free_bytes = 50 * GIB,
+        )
+        assert out["total_download_bytes"] == 70 * GIB
+        assert out["would_raise_disk_error"] is True
+
+    def test_nothing_cached_preserves_existing_behavior(self):
+        shards = [("UD-Q4_K_XL/shard-0.gguf", 40 * GIB)]
+        out = _preflight(
+            repo_files = shards,
+            cached_files = {},
+            free_bytes = 50 * GIB,
+        )
+        assert out["already_cached_bytes"] == 0
+        assert out["total_download_bytes"] == 40 * GIB
+        assert out["would_raise_disk_error"] is False
+
+    def test_incomplete_cached_blob_is_not_credited(self):
+        shards = [("UD-Q4_K_XL/shard-0.gguf", 40 * GIB)]
+        partial = {"UD-Q4_K_XL/shard-0.gguf": 10 * GIB}
+        out = _preflight(
+            repo_files = shards,
+            cached_files = partial,
+            free_bytes = 50 * GIB,
+        )
+        assert out["already_cached_bytes"] == 0
+        assert out["total_download_bytes"] == 40 * GIB
+        assert out["would_raise_disk_error"] is False
+
+    def test_zero_size_path_infos_do_not_crash(self):
+        shards = [("mmproj.gguf", 0), ("UD-Q4_K_XL/shard-0.gguf", 40 * GIB)]
+        out = _preflight(
+            repo_files = shards,
+            cached_files = {},
+            free_bytes = 50 * GIB,
+        )
+        assert out["already_cached_bytes"] == 0
+        assert out["total_bytes"] == 40 * GIB

@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Each --branch install is allowed 45 minutes, which the watchdog must not cut short."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from studiobench import __main__ as cli  # noqa: E402
+from studiobench.runtime import browser as browser_mod  # noqa: E402
+from studiobench.runtime import lifecycle  # noqa: E402
+
+INSTALL_BUDGET_S = 45 * 60
+
+
+class _StopBeforeInstalling(RuntimeError):
+    pass
+
+
+class _FakeWatchdog:
+    def cancel(self) -> None:
+        pass
+
+
+def _armed_deadline(monkeypatch, tmp_path, argv):
+    seen: list[float] = []
+
+    def _capture(
+        deadline_s,
+        label = "studiobench",
+        log = print,
+    ):
+        seen.append(float(deadline_s))
+        return _FakeWatchdog()
+
+    def _no_install(*_args, **_kwargs):
+        raise _StopBeforeInstalling("the test stops here")
+
+    def _no_attach(base_url, *_args, **_kwargs):
+        raise _StopBeforeInstalling("the test stops here")
+
+    monkeypatch.setattr(browser_mod, "install_wall_clock_watchdog", _capture)
+    monkeypatch.setattr(lifecycle, "install_studio", _no_install)
+    monkeypatch.setattr(lifecycle, "wait_for_healthz", _no_attach)
+
+    args = cli.parse_args([*argv, "--out", str(tmp_path / "out")])
+    with pytest.raises(_StopBeforeInstalling):
+        cli.run(args, ab_ref = args.ab)
+    assert len(seen) == 1
+    return seen[0]
+
+
+def test_a_self_managed_ab_watchdog_covers_both_installs(monkeypatch, tmp_path):
+    deadline = _armed_deadline(
+        monkeypatch, tmp_path, ["--tier", "fast", "--branch", "main", "--ab", "fix"]
+    )
+    assert deadline >= cli.TIER_BUDGET_S["fast"] * 3 + 2 * INSTALL_BUDGET_S
+
+
+def test_an_attached_run_adds_no_install_budget(monkeypatch, tmp_path):
+    deadline = _armed_deadline(
+        monkeypatch,
+        tmp_path,
+        [
+            "--tier",
+            "fast",
+            "--attach",
+            "http://127.0.0.1:5401",
+            "--attach-b",
+            "http://127.0.0.1:5402",
+            "--ab",
+            "fix",
+        ],
+    )
+    assert deadline == cli.TIER_BUDGET_S["fast"] * 3
+
+
+def _planned_film_s(tier: str, rungs: int, reps: int, arms: int) -> float:
+    from studiobench.scene.schedule import SCENES
+    return SCENES[tier].duration_ms / 1000.0 * rungs * reps * arms
+
+
+def test_a_standard_ab_at_four_reps_is_not_hard_exited_part_way_through(monkeypatch, tmp_path):
+    deadline = _armed_deadline(
+        monkeypatch,
+        tmp_path,
+        [
+            "--tier",
+            "standard",
+            "--reps",
+            "4",
+            "--attach",
+            "http://127.0.0.1:5401",
+            "--attach-b",
+            "http://127.0.0.1:5402",
+            "--ab",
+            "fix",
+        ],
+    )
+    film_s = _planned_film_s("standard", rungs = 3, reps = 4, arms = 2)
+    assert film_s == pytest.approx(5832)
+    assert deadline > cli.TIER_BUDGET_S["standard"] * 3
+    assert deadline > film_s
+
+
+def test_a_rung_override_the_tier_never_had_is_covered(monkeypatch, tmp_path):
+    deadline = _armed_deadline(
+        monkeypatch,
+        tmp_path,
+        [
+            "--tier",
+            "standard",
+            "--rungs",
+            "1K,10K,100K,500K,1M",
+            "--reps",
+            "3",
+            "--attach",
+            "http://127.0.0.1:5401",
+            "--attach-b",
+            "http://127.0.0.1:5402",
+            "--ab",
+            "fix",
+        ],
+    )
+    assert deadline > _planned_film_s("standard", rungs = 5, reps = 3, arms = 2)
+
+
+def test_the_scaled_deadline_is_still_capped(monkeypatch, tmp_path):
+    deadline = _armed_deadline(
+        monkeypatch,
+        tmp_path,
+        [
+            "--tier",
+            "full",
+            "--reps",
+            "500",
+            "--attach",
+            "http://127.0.0.1:5401",
+            "--attach-b",
+            "http://127.0.0.1:5402",
+            "--ab",
+            "fix",
+        ],
+    )
+    assert deadline == cli.WATCHDOG_MAX_MEASUREMENT_S
+
+
+def test_a_single_arm_tier_ladder_keeps_its_documented_budget(monkeypatch, tmp_path):
+    for tier in ("fast", "quick", "standard", "full"):
+        deadline = _armed_deadline(
+            monkeypatch, tmp_path, ["--tier", tier, "--attach", "http://127.0.0.1:5401"]
+        )
+        assert deadline == cli.TIER_BUDGET_S[tier] * 3, tier
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

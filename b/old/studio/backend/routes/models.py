@@ -1,0 +1,5301 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import asyncio
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
+import functools
+import json
+import os
+import sys
+import time
+import weakref
+from pathlib import Path
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from typing import Annotated, Callable, List, Literal, Optional
+from loggers import get_logger
+from utils.lazy_model import BaseModel
+from utils.scan_memo import in_scan_memo
+
+# Dependency-light leaf (PEP 562 package init): no llama.cpp / torch import chain.
+from core.inference.memory_contract import (
+    EMPTY_BREAKDOWN,
+    build_memory_estimate,
+    project_kv_cache_estimate,
+)
+from core.inference.diffusion_prequant import cached_hosted_files_are_the_model
+from core.inference.model_ids import display_model_name
+from hub.schemas.inventory import LocalArtifactKind, ScanFolderInfo
+from hub.services.models import account_access
+from hub.services.models import catalog_classification as _catalog_classification
+from utils import gguf_archs as _gguf_archs
+from hub.services.models.catalog_classification import (
+    _cached_repo_task,
+    _is_sd_cpp_companion_repo,
+    _repo_gguf_task,
+    _repo_has_pipeline_index,
+    _repo_is_diffusers,
+)
+from hub.services.models.common import (
+    _diffusers_pipeline_artifact_kind,
+    _is_decision_folder,
+    _is_diffusers_pipeline_dir,
+    _is_model_directory,
+)
+from hub.services.models.folder_browser import _is_path_inside_allowlist
+
+_AMBIGUOUS_DIFFUSION_GGUF_ARCHS = _catalog_classification._AMBIGUOUS_DIFFUSION_GGUF_ARCHS
+_DIFFUSION_GGUF_ARCHS = _catalog_classification._DIFFUSION_GGUF_ARCHS
+_TASK_CLASSIFY_WALK_SECONDS = _catalog_classification._TASK_CLASSIFY_WALK_SECONDS
+_UNSUPPORTED_DIFFUSION_GGUF_ARCHS = _catalog_classification._UNSUPPORTED_DIFFUSION_GGUF_ARCHS
+_UNSUPPORTED_DIFFUSION_TASK = _catalog_classification._UNSUPPORTED_DIFFUSION_TASK
+_SPEECH_GGUF_ARCHS = _catalog_classification._SPEECH_GGUF_ARCHS
+_SPEECH_TASK = _catalog_classification._SPEECH_TASK
+_VIDEO_GEN_TASK = _catalog_classification._VIDEO_GEN_TASK
+_VIDEO_GGUF_ARCHS = _catalog_classification._VIDEO_GGUF_ARCHS
+_arch_to_task = _catalog_classification._arch_to_task
+_gguf_architecture = _catalog_classification._gguf_architecture
+_gguf_folder_task = _catalog_classification._gguf_folder_task
+_hf_cache_snapshot_repo_id = _catalog_classification._hf_cache_snapshot_repo_id
+_is_trailing_split_shard = _catalog_classification._is_trailing_split_shard
+_local_family_needles = _catalog_classification._local_family_needles
+_local_is_diffusers = _catalog_classification._local_is_diffusers
+_local_model_can_chat = _catalog_classification._local_model_can_chat
+_local_model_task = _catalog_classification._local_model_task
+_task_classify_sort_key = _catalog_classification._task_classify_sort_key
+# core.inference.llama_cpp imports this; without it the probe wrongly reports buildable.
+_video_family_buildable = _catalog_classification._video_family_buildable
+# Kept importable for downstream users of routes.models.
+_H3_DENOISER_GGUF_PREFIXES = _catalog_classification._H3_DENOISER_GGUF_PREFIXES
+_LOADABLE_MEDIA_GGUF_TASKS = _catalog_classification._LOADABLE_MEDIA_GGUF_TASKS
+_MAX_TASK_CLASSIFY_GGUFS = _catalog_classification._MAX_TASK_CLASSIFY_GGUFS
+_PLACEHOLDER_DIFFUSION_GGUF_ARCHS = _catalog_classification._PLACEHOLDER_DIFFUSION_GGUF_ARCHS
+_TASK_CLASSIFY_READ_SECONDS = _catalog_classification._TASK_CLASSIFY_READ_SECONDS
+_gguf_family_buildable = _catalog_classification._gguf_family_buildable
+_diffusion_gguf_family_hints = _catalog_classification._diffusion_gguf_family_hints
+_is_h3_bundle_gguf_hint = _catalog_classification._is_h3_bundle_gguf_hint
+SPEECH_GGUF_ARCHS = _gguf_archs.SPEECH_GGUF_ARCHS
+is_speech_gguf_architecture = _gguf_archs.is_speech_gguf_architecture
+from utils.account_context import account_thread
+from utils.utils import canonical_model_repo_id, log_and_http_error
+
+import re as _re
+
+_VALID_REPO_ID = _re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+class CachedModelRepo(BaseModel):
+    repo_id: str
+    size_bytes: int
+    last_modified: Optional[float] = None
+    # "text-to-image" for cached diffusers image repos; declared here or response_model drops it.
+    task: Optional[str] = None
+    audio_type: Optional[str] = None
+    # Cancelled or partial download: pickers must not treat it as usable.
+    partial: Optional[bool] = None
+    # Diffusion-tagged repo with NO top-level model_index.json: needs from_single_file + a filename.
+    single_file: Optional[bool] = None
+    # response_model drops undeclared fields; pickers filter on these.
+    companion: Optional[bool] = None
+    # Snapshot path for a copy the bare repo id cannot reach (legacy cache while another is active).
+    load_id: Optional[str] = None
+    model_format: Optional[str] = None
+    artifact_kind: Optional[LocalArtifactKind] = None
+    # False for an encoder-only repo (embedding/CLIP/ViT).
+    can_chat: Optional[bool] = None
+    diffusers: Optional[bool] = None
+
+
+class CachedModelsResponse(BaseModel):
+    cached: List[CachedModelRepo]
+
+
+def _is_valid_repo_id(repo_id: str) -> bool:
+    return bool(_VALID_REPO_ID.fullmatch(repo_id))
+
+
+def _normalize_hf_token(hf_token) -> Optional[str]:
+    if not isinstance(hf_token, str):
+        return None
+    # Not str.strip(): that returns a plain str, dropping the UI-session marker.
+    return normalize_token(hf_token)
+
+
+def _safe_is_dir(path) -> bool:
+    """``Path.is_dir()`` returning ``False`` instead of raising: Python >= 3.12 propagates
+    ``PermissionError``, and folder-scan endpoints probe root-owned system locations."""
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
+from utils.paths.scan_folder_health import (
+    annotate_scan_folders,
+    refresh_failed_scan_folders,
+)
+
+from utils.hidden_models import (
+    _HF_REPO_ID_RE,
+    _existing_resolved_path,
+    _safe_resolve,
+    decision_api_repo_ids,
+    is_hidden_model as _is_hidden_model,
+)
+
+
+def _cached_decision_repo_ids() -> set[str]:
+    """Empty for managed accounts, as the cache is shared."""
+    if account_access.managed_account():
+        return set()
+    return {
+        repo.repo_id.lower()
+        for cache in _all_hf_cache_scans()
+        for repo in cache.repos
+        if str(repo.repo_type) == "model"
+        and any(_is_decision_folder(revision.snapshot_path) for revision in repo.revisions)
+    }
+
+
+def hidden_model_matchers() -> tuple[list[str], list[str], list[str]]:
+    """Hide a local-path embedder by exact path only, never by basename substring."""
+    from core.rag import config as rag_config
+
+    needles = [
+        # The exact .gguf filename avoids hiding unrelated *-GGUF repos.
+        "ggml-org/models",
+        "stories260k.gguf",
+    ]
+    exact_ids = sorted(
+        decision_api_repo_ids() | _cached_decision_repo_ids() | {rag_config.RERANK_REPO.lower()}
+    )
+    exact_paths: list[str] = []
+    for model in (
+        rag_config.effective_embedding_model(),
+        rag_config.effective_gguf_repo(),
+    ):
+        # Check for a local path first: "models/embedder" also matches the repo-id regex.
+        existing_path = _existing_resolved_path(model)
+        if existing_path:
+            exact_paths.append(existing_path.lower())
+        elif _HF_REPO_ID_RE.match(model):
+            exact_ids.append(model.lower())
+        else:
+            resolved = _safe_resolve(Path(model).expanduser())
+            if resolved:
+                exact_paths.append(resolved.lower())
+    return needles, exact_ids, exact_paths
+
+
+backend_path = Path(__file__).parent.parent.parent
+if str(backend_path) not in sys.path:
+    sys.path.insert(0, str(backend_path))
+
+from auth.authentication import (
+    allow_ambient_hf_token,
+    authenticated_via_api_key,
+    get_current_subject,
+)
+from hub.dependencies import get_hf_token, get_request_hf_token
+from hub.utils.hf_tokens import (
+    HfTokenArg,
+    cache_reads_authorized,
+    cached_read_refused,
+    hf_token_arg,
+    is_anonymous,
+    normalize_token,
+)
+from hub.utils.host_paths import (
+    host_paths_visible,
+    redact_host_paths,
+    redact_inventory_host_paths,
+    resolve_host_path_reference,
+    scrub_paths,
+)
+from hub.utils.mlx_variants import looks_like_mlx_repo
+from utils.utils import anonymous_and_offline
+
+
+_UNAUTHORIZED_OFFLINE = (
+    "This request cannot be authorized without network access, and this repository is not in "
+    "the local cache."
+)
+
+# "unauthorized" alone reads as a broken credential, which a repo refusing this caller is not.
+_UNAUTHORIZED_CACHED_MODEL = (
+    "This model is cached on this host, but this repository does not authorize this caller to "
+    "read it."
+)
+
+
+def _resolve_hub_token(header_token: HfTokenArg, query_token: Optional[str]) -> HfTokenArg:
+    """Header wins over query token; rebuild sentinel, never the raw parameter, or ambient token returns"""
+    header_token = account_access.account_hf_token(header_token)
+    header_explicit = _normalize_hf_token(header_token)
+    if header_explicit:
+        return header_explicit
+    query_explicit = _normalize_hf_token(query_token)
+    if query_explicit:
+        # normalize_token cannot create the UI-session marker, so use the header's caller class.
+        return hf_token_arg(query_explicit, allow_ambient_token = not is_anonymous(header_token))
+    return False if is_anonymous(header_token) else None
+
+
+try:
+    from utils.models import (
+        scan_trained_models,
+        scan_exported_models,
+        get_base_model_from_checkpoint,
+        load_model_defaults,
+        get_base_model_from_lora,
+        is_vision_model,
+        is_embedding_model,
+        scan_checkpoints,
+        ModelConfig,
+    )
+    from utils.models.model_config import (
+        _extract_quant_label,
+        _is_big_endian_gguf_path,
+        _is_imatrix_path,
+        _is_mtp_drafter,
+        has_nested_export,
+        is_audio_input_type,
+        decision_layout,
+        is_decision_model,
+    )
+    from core.inference.orchestrator import peek_inference_backend
+    from utils.paths import (
+        is_local_path,
+        normalize_path,
+        outputs_root,
+        exports_root,
+        resolve_cached_repo_id_case,
+        resolve_output_dir,
+        resolve_export_dir,
+    )
+except ImportError:
+    parent_backend = backend_path.parent / "backend"
+    if str(parent_backend) not in sys.path:
+        sys.path.insert(0, str(parent_backend))
+    from utils.models import (
+        scan_trained_models,
+        scan_exported_models,
+        get_base_model_from_checkpoint,
+        load_model_defaults,
+        get_base_model_from_lora,
+        is_vision_model,
+        is_embedding_model,
+        scan_checkpoints,
+        ModelConfig,
+    )
+    from utils.models.model_config import (
+        _extract_quant_label,
+        _is_big_endian_gguf_path,
+        _is_imatrix_path,
+        _is_mtp_drafter,
+        has_nested_export,
+        is_audio_input_type,
+        decision_layout,
+        is_decision_model,
+    )
+    from core.inference.orchestrator import peek_inference_backend
+    from utils.paths import (
+        is_local_path,
+        normalize_path,
+        outputs_root,
+        exports_root,
+        resolve_cached_repo_id_case,
+        resolve_output_dir,
+        resolve_export_dir,
+    )
+
+from models import (
+    CheckpointInfo,
+    CheckpointListResponse,
+    LocalModelInfo,
+    LocalModelListResponse,
+    ModelCheckpoints,
+    ModelDetails,
+    LoRAScanResponse,
+    LoRAInfo,
+    ModelListResponse,
+)
+from models.models import (
+    AddScanFolderRequest,
+    BrowseEntry,
+    BrowseFoldersResponse,
+    BrowsePlace,
+    ExportSizeResponse,
+    GgufVariantsResponse,
+    ModelType,
+)
+from models.responses import (
+    LoRABaseModelResponse,
+    VisionCheckResponse,
+    EmbeddingCheckResponse,
+)
+from utils.paths.path_utils import is_appledouble_metadata, is_network_or_device_path
+
+router = APIRouter()
+logger = get_logger(__name__)
+
+# Zero means native length, and llama.cpp pads KV to 256.
+_MIN_PRICED_CONTEXT = 256
+
+
+def derive_model_type(
+    is_vision: bool,
+    audio_type: Optional[str],
+    is_embedding: bool = False,
+    is_decision: bool = False,
+) -> ModelType:
+    if is_decision:
+        return "decision"
+    if is_embedding:
+        return "embeddings"
+    if audio_type is not None:
+        return "audio"
+    if is_vision:
+        return "vision"
+    return "text"
+
+
+def _resolve_hf_cache_dir() -> Path:
+    from utils.hf_cache_settings import get_hf_cache_paths
+    return get_hf_cache_paths().hub_cache
+
+
+_WEIGHT_BIN_PREFIXES = ("pytorch_model", "model", "adapter_model", "consolidated")
+
+
+def _is_weight_bin(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(".bin") and low.startswith(_WEIGHT_BIN_PREFIXES)
+
+
+@in_scan_memo
+def collect_local_models(
+    models_root: Path,
+    *,
+    custom_folders: Optional[list[dict]] = None,
+    sources: Optional[tuple] = None,
+    materialize_ollama_links: bool = True,
+    folded: Optional[list] = None,
+) -> list:
+    """The Model Hub inventory rows, shared by /v1/models, the model resolver and the media index so they
+    cannot drift; models_root is caller-validated. ``folded`` receives the rows the listing drops as copies
+    of a listed one. Blocks, so call it off the event loop."""
+    from storage.studio_db import list_scan_folders
+    from hub.services.models import local_inventory
+
+    if custom_folders is None:
+        try:
+            custom_folders = list_scan_folders()
+        except Exception as e:
+            logger.warning("Could not load custom scan folders: %s", e)
+            custom_folders = []
+    rows = local_inventory._collect_models_from_default_sources(
+        models_root,
+        sources or local_inventory._local_inventory_sources(),
+        custom_folders,
+        materialize_ollama_links = materialize_ollama_links,
+    )
+    rows = _without_format_labels(
+        [_with_scan_model_id(row) for row in local_inventory._filter_hidden_models(rows)]
+    )
+    listed = local_inventory._dedupe_local_models(rows)
+    # Keep the preferred entry first without moving a repo ahead of another model's aliases.
+    by_hf_repo: dict[str, list[int]] = {}
+    for i, row in enumerate(listed):
+        if row.source == "hf_cache" and row.model_id:
+            by_hf_repo.setdefault(row.model_id.strip().lower(), []).append(i)
+    for slots in by_hf_repo.values():
+        if len(slots) < 2:
+            continue
+        preferred = sorted((listed[i] for i in slots), key = lambda row: row.active_cache is not True)
+        for i, row in zip(slots, preferred):
+            listed[i] = row
+    if folded is not None:
+        kept = {id(row) for row in listed}
+        folded.extend(row for row in rows if id(row) not in kept)
+    return listed
+
+
+def _with_scan_model_id(model):
+    """The Hub drops a custom folder row's model id, but requests and /v1/models use it."""
+    scan_model_id = getattr(model, "_scan_model_id", None)
+    if model.model_id or not scan_model_id:
+        return model
+    return model.model_copy(update = {"model_id": scan_model_id})
+
+
+def _without_format_labels(models: list) -> list:
+    """A "(GGUF)"-style suffix is the Hub's only when the base is the folder or repo name."""
+    from pathlib import PurePath
+
+    from hub.services.models.common import _format_label
+
+    rows = []
+    for model in models:
+        label = f" ({_format_label(model.model_format)})"
+        base = model.display_name[: -len(label)] if model.display_name.endswith(label) else None
+        names = {PurePath(model.path or "").name, (model.model_id or "").rsplit("/", 1)[-1]}
+        if base and base in names:
+            model = model.model_copy(update = {"display_name": base})
+        rows.append(model)
+    return rows
+
+
+def _one_row_per_id(models: list) -> List[LocalModelInfo]:
+    """Pickers key rows by id, so only the first row (the GGUF one) is kept."""
+    fields = set(LocalModelInfo.model_fields)
+    seen: set[str] = set()
+    rows = []
+    for model in models:
+        if model.id in seen:
+            continue
+        seen.add(model.id)
+        rows.append(LocalModelInfo.model_validate(model.model_dump(include = fields)))
+    return rows
+
+
+async def _invalidate_local_scans() -> None:
+    """Every successful delete must call this; runs off the loop because the lock stalls."""
+    from core.inference.local_model_resolver import invalidate_index
+    await asyncio.to_thread(invalidate_index)
+
+
+@router.get("/local", response_model = LocalModelListResponse)
+async def list_local_models(
+    models_dir: str = Query(
+        default = "./models", description = "Directory to scan for local model folders"
+    ),
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """List local model candidates from the models dir, HF caches, LM Studio, Hermes, Ollama.
+
+    Redacted as ``/api/hub/local`` is: this router mirrors it over the same scan roots, so
+    leaving it alone recovers the layout that route hides.
+    """
+    from hub.services.models import local_inventory
+
+    sources = await asyncio.to_thread(local_inventory._local_inventory_sources)
+    hf_cache_dir = sources.hf_cache_dir
+    legacy_hf = sources.legacy_hf
+    hf_default = sources.hf_default
+    lm_dirs = sources.lm_dirs
+
+    # Only trusted Path objects touch the FS; the user string is for matching only.
+    allowed_roots: list[Path] = [Path("./models").resolve(), hf_cache_dir]
+    if _safe_is_dir(legacy_hf):
+        allowed_roots.append(legacy_hf)
+    if _safe_is_dir(hf_default):
+        allowed_roots.append(hf_default)
+    try:
+        from utils.paths import studio_root, outputs_root
+        allowed_roots.extend([studio_root(), outputs_root()])
+    except Exception:
+        pass
+
+    from utils.paths.storage_roots import share_outside_account
+
+    if share_outside_account(models_dir, *allowed_roots):
+        raise HTTPException(status_code = 403, detail = "Directory not allowed")
+    requested = os.path.realpath(os.path.expanduser(models_dir))
+    models_root = None
+    for root in allowed_roots:
+        root_str = os.path.realpath(str(root))
+        if requested == root_str or requested.startswith(root_str + os.sep):
+            models_root = root  # trusted root, not the user-supplied path
+            break
+    if models_root is None:
+        raise HTTPException(
+            status_code = 403,
+            detail = "Directory not allowed",
+        )
+
+    try:
+        # This route's readers open an Ollama row's id as a file, so list the .gguf link.
+        listing = await local_inventory.list_local_models_response(
+            str(models_root), materialize_ollama_links = True, sources = sources
+        )
+        return redact_inventory_host_paths(
+            LocalModelListResponse(
+                models_dir = str(models_root),
+                hf_cache_dir = str(hf_cache_dir),
+                lmstudio_dirs = [str(d) for d in lm_dirs],
+                hermes_dirs = [str(d) for d in sources.hermes_dirs],
+                models = _one_row_per_id(_without_format_labels(listing.models)),
+            ),
+            via_api_key = via_api_key,
+        )
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to list local models",
+            event = "models.list_local_models_failed",
+            log = logger,
+        )
+
+
+@router.get("/scan-folders")
+async def get_scan_folders(
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """List all registered custom model scan folders. Redacted like ``/api/hub/scan-folders``."""
+    from storage.studio_db import list_scan_folders
+
+    folders = await asyncio.to_thread(list_scan_folders)
+    await asyncio.to_thread(refresh_failed_scan_folders, folders)
+    return redact_inventory_host_paths(
+        {"folders": annotate_scan_folders(folders)}, via_api_key = via_api_key
+    )
+
+
+@router.post("/scan-folders", response_model = ScanFolderInfo, status_code = 201)
+async def add_scan_folder_endpoint(
+    body: AddScanFolderRequest,
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """Register a new directory to scan for local models. Redacted like the GET above.
+
+    The listings hide the normalized absolute path; submitting ``.`` here and reading the answer
+    recovered the server's working directory.
+    """
+    if account_access.managed_account():
+        body = body.model_copy(update = {"path": account_access.private_directory(body.path, "")})
+    from storage.studio_db import add_scan_folder_with_status
+
+    try:
+        folder, inserted = await asyncio.to_thread(
+            add_scan_folder_with_status, body.path, body.recursive
+        )
+    except ValueError as e:
+        logger.warning("Scan folder rejected: %s (path=%s)", e, body.path)
+        rejection_message = str(e)
+        raise HTTPException(status_code = 400, detail = rejection_message)
+    logger.info("Scan folder added: %s", folder.get("path"))
+    if inserted:
+        from core.inference.local_model_resolver import invalidate_index, warm_index_soon
+        await asyncio.to_thread(invalidate_index)
+        warm_index_soon()
+    return redact_inventory_host_paths(folder, via_api_key = via_api_key)
+
+
+@router.delete("/scan-folders/{folder_id}")
+async def remove_scan_folder_endpoint(
+    folder_id: int, current_subject: str = Depends(get_current_subject)
+):
+    """Remove a registered custom scan folder."""
+    from storage.studio_db import remove_scan_folder
+
+    removed = await asyncio.to_thread(remove_scan_folder, folder_id)
+    if removed:
+        logger.info("Scan folder removed: id=%s", folder_id)
+        from core.inference.local_model_resolver import invalidate_index, warm_index_soon
+
+        await asyncio.to_thread(invalidate_index)
+        warm_index_soon()
+    return {"ok": True}
+
+
+def _dir_has_downloaded_model(directory: Path, max_entries: int = 4000) -> bool:
+    from hub.services.models import ollama_mlx
+
+    # A failed pull can leave a manifest with no blob.
+    visited = 0
+    manifests = directory / "manifests"
+    blobs = directory / "blobs"
+    try:
+        if _safe_is_dir(manifests) and _safe_is_dir(blobs):
+            for m in manifests.rglob("*"):
+                visited += 1
+                if visited > max_entries:
+                    break
+                if not m.is_file():
+                    continue
+                try:
+                    manifest = json.loads(m.read_text(encoding = "utf-8-sig"))
+                except (json.JSONDecodeError, OSError, ValueError):
+                    continue
+                # Skip valid-JSON non-objects, or the chip probe raises.
+                if not isinstance(manifest, dict):
+                    continue
+                layers = manifest.get("layers") or []
+                if not isinstance(layers, list):
+                    continue
+                for layer in layers:
+                    if not isinstance(layer, dict):
+                        continue
+                    media_type = layer.get("mediaType")
+                    # MLX-format tags count only where Studio can load them.
+                    if media_type != "application/vnd.ollama.image.model" and not (
+                        media_type == ollama_mlx.TENSOR_MEDIA_TYPE and ollama_mlx.mlx_host()
+                    ):
+                        continue
+                    digest = layer.get("digest", "")
+                    if (
+                        isinstance(digest, str)
+                        and digest
+                        and (blobs / digest.replace(":", "-")).is_file()
+                    ):
+                        return True
+    except OSError:
+        pass
+    # Not rglob: a hidden subtree could exhaust the visit budget.
+    queue = [directory]
+    visited = 0
+    while queue:
+        current = queue.pop(0)
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            visited += 1
+            if visited > max_entries:
+                return False
+            try:
+                if entry.is_dir():
+                    if not entry.name.startswith("."):
+                        queue.append(entry)
+                else:
+                    low = entry.name.lower()
+                    if is_appledouble_metadata(entry):
+                        continue
+                    # Imatrix-only folders aren't listed, so counting one gives an empty chip.
+                    if low.endswith(".gguf") and not _is_imatrix_path(entry.name):
+                        return True
+                    if low.endswith(".safetensors"):
+                        return True
+                    # PyTorch checkpoints; gate by name so tokenizer.bin and friends don't count as weights.
+                    if _is_weight_bin(entry.name):
+                        return True
+            except OSError:
+                continue
+    return False
+
+
+@router.get("/recommended-folders")
+async def get_recommended_folders(current_subject: str = Depends(get_current_subject)):
+    """Return well-known model directories that hold a downloaded model.
+
+    Lightweight alternative to ``browse-folders`` for the frontend's
+    one-click "Recommended" chips. Only paths that actually contain
+    weights are returned, so an empty LM Studio/Ollama scaffold no longer
+    shows up as a suggestion.
+    """
+    account_access.require_installation_owner()
+    from utils.paths.storage_roots import lmstudio_model_dirs
+
+    folders: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if p is None:
+            return
+        try:
+            resolved = str(p.resolve())
+        except OSError:
+            return
+        if resolved in seen:
+            return
+        if (
+            _safe_is_dir(resolved)
+            and os.access(resolved, os.R_OK | os.X_OK)
+            and _dir_has_downloaded_model(Path(resolved))
+        ):
+            seen.add(resolved)
+            folders.append(resolved)
+
+    try:
+        for p in lmstudio_model_dirs():
+            _add(p)
+    except Exception as e:
+        logger.warning("Failed to scan for LM Studio model directories: %s", e)
+
+    ollama_env = os.environ.get("OLLAMA_MODELS")
+    if ollama_env:
+        _add(Path(ollama_env).expanduser())
+    for candidate in (
+        Path.home() / ".ollama" / "models",
+        Path("/usr/share/ollama/.ollama/models"),
+        Path("/var/lib/ollama/.ollama/models"),
+    ):
+        _add(candidate)
+
+    return {"folders": folders}
+
+
+_BROWSE_MODEL_HINT_PROBE = 64
+# Hard cap on subdirectory entries so browsing ``/usr/lib`` can't stat-storm the process.
+_BROWSE_ENTRY_CAP = 2000
+_BROWSE_VISIT_CAP = 50_000
+
+
+def _count_model_files(directory: Path, cap: int = 200) -> int:
+    n = 0
+    visited = 0
+    try:
+        for f in directory.iterdir():
+            visited += 1
+            if visited > cap:
+                break
+            try:
+                if f.is_file():
+                    low = f.name.lower()
+                    if low.endswith((".gguf", ".safetensors")):
+                        n += 1
+            except OSError:
+                continue
+    except PermissionError as e:
+        logger.debug("browse-folders: permission denied counting %s: %s", directory, e)
+        return 0
+    except OSError as e:
+        logger.debug("browse-folders: OS error counting %s: %s", directory, e)
+        return 0
+    return n
+
+
+def _has_direct_model_signal(directory: Path) -> bool:
+    """True if an immediate child signals a model: a GGUF/safetensors/config.json file or a
+    ``models--*`` subdir (HF cache). Bounded by ``_BROWSE_MODEL_HINT_PROBE``."""
+    try:
+        it = directory.iterdir()
+    except OSError:
+        return False
+    try:
+        for i, child in enumerate(it):
+            if i >= _BROWSE_MODEL_HINT_PROBE:
+                break
+            try:
+                name = child.name
+                if child.is_file():
+                    low = name.lower()
+                    if low.endswith((".gguf", ".safetensors")) and not is_appledouble_metadata(
+                        child
+                    ):
+                        return True
+                    if low in ("config.json", "adapter_config.json"):
+                        return True
+                elif child.is_dir() and name.startswith("models--"):
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _looks_like_model_dir(directory: Path) -> bool:
+    if directory.name.startswith("models--"):
+        return True
+    if _has_direct_model_signal(directory):
+        return True
+    try:
+        it = directory.iterdir()
+    except OSError:
+        return False
+    try:
+        for i, child in enumerate(it):
+            if i >= _BROWSE_MODEL_HINT_PROBE:
+                break
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            if child.name.startswith("models--"):
+                return True
+            if _has_direct_model_signal(child):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _build_browse_allowlist(
+    media_roots: Optional[list[Path]] = None, drive_roots: Optional[list[Path]] = None
+) -> list[Path]:
+    from utils.paths import (
+        hf_default_cache_dir,
+        legacy_hf_cache_dir,
+        well_known_model_dirs,
+    )
+    from utils.paths import external_media
+    from storage.studio_db import list_scan_folders
+
+    candidates: list[Path] = []
+
+    def _add(p: Optional[Path]) -> None:
+        if p is None:
+            return
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return
+        if _safe_is_dir(resolved):
+            candidates.append(resolved)
+
+    _add(Path.home())
+    if media_roots is None:
+        media_roots = [
+            *external_media.linux_external_mount_roots(),
+            *external_media.macos_volume_roots(),
+        ]
+    if drive_roots is None:
+        drive_roots = external_media.windows_drive_roots()
+    for p in media_roots:
+        _add(p)
+    for p in drive_roots:
+        _add(p)
+    _add(_resolve_hf_cache_dir())
+    try:
+        _add(hf_default_cache_dir())
+    except Exception:  # noqa: BLE001 -- best-effort
+        pass
+    try:
+        _add(legacy_hf_cache_dir())
+    except Exception:  # noqa: BLE001 -- best-effort
+        pass
+    try:
+        from utils.paths import (
+            exports_root,
+            outputs_root,
+            studio_root,
+        )
+
+        _add(studio_root())
+        _add(outputs_root())
+        _add(exports_root())
+    except Exception as exc:  # noqa: BLE001 -- best-effort
+        logger.debug("browse-folders: Unsloth roots unavailable: %s", exc)
+    try:
+        for folder in list_scan_folders():
+            p = folder.get("path")
+            if p:
+                _add(Path(p))
+    except Exception as exc:  # noqa: BLE001 -- best-effort
+        logger.debug("browse-folders: could not load scan folders: %s", exc)
+    try:
+        for p in well_known_model_dirs():
+            _add(p)
+    except Exception as exc:  # noqa: BLE001 -- best-effort
+        logger.debug("browse-folders: well-known dirs unavailable: %s", exc)
+
+    seen: set[str] = set()
+    deduped: list[Path] = []
+    for p in candidates:
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(p)
+    return deduped
+
+
+def _normalize_browse_request_path(path: Optional[str], exact: bool = False) -> str:
+    if path is None or not path.strip():
+        return os.path.normpath(str(Path.home()))
+
+    # A picked folder is exact: "sample " and "sample" can both exist.
+    expanded = os.path.expanduser(path if exact else path.strip())
+    drive, tail = os.path.splitdrive(expanded)
+    if drive.endswith(":") and not tail:
+        # Windows reads a bare "C:" as the folder last used on that drive.
+        expanded = drive + os.sep
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(str(Path.cwd()), expanded)
+    return os.path.normpath(expanded)
+
+
+def _browse_relative_parts(requested_path: str, root: Path) -> Optional[list[str]]:
+    root_text = os.path.normpath(str(root))
+    try:
+        rel_text = os.path.relpath(requested_path, root_text)
+    except ValueError:
+        return None
+
+    if rel_text == ".":
+        return []
+    if rel_text == ".." or rel_text.startswith(f"..{os.sep}"):
+        return None
+
+    parts = [part for part in rel_text.split(os.sep) if part not in ("", ".")]
+    altsep = os.altsep
+    for part in parts:
+        if part == ".." or os.sep in part or (altsep and altsep in part):
+            return None
+    return parts
+
+
+def _match_browse_child(
+    current: Path,
+    name: str,
+    exact: bool = False,
+) -> Optional[Path]:
+    folded = name.casefold()
+    loose: list[Path] = []
+    try:
+        for child in current.iterdir():
+            if child.name == name:
+                return child
+            if child.name.casefold() == folded:
+                loose.append(child)
+    except PermissionError:
+        raise HTTPException(
+            status_code = 403,
+            detail = f"Permission denied reading {current.name}",
+        ) from None
+    except OSError as exc:
+        logger.warning("browse-folders: could not read %s: %s", current, exc, exc_info = True)
+        raise HTTPException(
+            status_code = 500,
+            detail = f"Could not read {os.path.basename(str(current))}",
+        ) from exc
+    # Where case matters, "app" is not the "App" that was picked.
+    if exact and not os.path.exists(current / name):
+        return None
+    return loose[0] if len(loose) == 1 else None
+
+
+def _resolve_browse_target(
+    path: Optional[str],
+    allowed_roots: list[Path],
+    exact: bool = False,
+) -> Path:
+    from storage.studio_db import (
+        contains_sensitive_path_component,
+        is_denied_system_path,
+    )
+
+    requested_path = _normalize_browse_request_path(path, exact)
+    resolved_roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for root in sorted(allowed_roots, key = lambda p: len(str(p)), reverse = True):
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        key = str(resolved)
+        if key in seen_roots:
+            continue
+        seen_roots.add(key)
+        resolved_roots.append(resolved)
+
+    if not any(_browse_relative_parts(requested_path, root) is not None for root in resolved_roots):
+        # A path spelled through a symlinked root matches only once resolved.
+        if not is_network_or_device_path(requested_path):
+            try:
+                real = os.path.realpath(requested_path)
+            except (OSError, ValueError):
+                real = requested_path
+            if not is_network_or_device_path(real):
+                requested_path = real
+
+    for root in resolved_roots:
+        parts = _browse_relative_parts(requested_path, root)
+        if parts is None:
+            continue
+
+        current = root
+        for part in parts:
+            child = _match_browse_child(current, part, exact)
+            if child is None:
+                raise HTTPException(
+                    status_code = 404,
+                    detail = f"Path does not exist: {os.path.basename(requested_path)}",
+                )
+            try:
+                resolved_child = child.resolve()
+            except OSError as exc:
+                logger.warning(
+                    "browse-folders: invalid path component %r under %s: %s",
+                    part,
+                    current,
+                    exc,
+                    exc_info = True,
+                )
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "Invalid path",
+                ) from exc
+            if not _is_path_inside_allowlist(resolved_child, resolved_roots):
+                raise HTTPException(
+                    status_code = 403,
+                    detail = (
+                        "That folder is outside the places Unsloth can browse. Pick one under "
+                        "your home folder, or add it as a custom model folder first."
+                    ),
+                )
+            if contains_sensitive_path_component(str(resolved_child)):
+                raise HTTPException(
+                    status_code = 403,
+                    detail = "Credential or configuration directories are not browseable.",
+                )
+            if is_denied_system_path(str(resolved_child)):
+                raise HTTPException(
+                    status_code = 403,
+                    detail = "System directories are not browseable.",
+                )
+            current = resolved_child
+
+        if contains_sensitive_path_component(str(current)):
+            raise HTTPException(
+                status_code = 403,
+                detail = "Credential or configuration directories are not browseable.",
+            )
+        # Covers the zero-component case: the requested path is itself an allowlist root.
+        if is_denied_system_path(str(current)):
+            raise HTTPException(
+                status_code = 403,
+                detail = "System directories are not browseable.",
+            )
+        if not current.is_dir():
+            raise HTTPException(
+                status_code = 400,
+                detail = f"Not a directory: {os.path.basename(str(current))}",
+            )
+        return current
+
+    raise HTTPException(
+        status_code = 403,
+        detail = (
+            "That folder is outside the places Unsloth can browse. Pick one under "
+            "your home folder, or add it as a custom model folder first."
+        ),
+    )
+
+
+def _browse_scope(path: Optional[str]):
+    from utils.paths import external_media
+    from utils.paths.storage_roots import workspace_root
+
+    managed = account_access.managed_account()
+    if managed:
+        path = account_access.private_directory(path or str(workspace_root()), "")
+    media_roots = (
+        []
+        if managed
+        else [
+            *external_media.linux_external_mount_roots(),
+            *external_media.macos_volume_roots(),
+        ]
+    )
+    drive_roots = [] if managed else external_media.windows_drive_roots()
+    allowed_roots = (
+        [workspace_root().resolve()]
+        if managed
+        else _build_browse_allowlist(media_roots, drive_roots)
+    )
+    return path, managed, media_roots, drive_roots, allowed_roots
+
+
+def _resolve_logged_browse_target(path: Optional[str], allowed_roots: list[Path]) -> Path:
+    try:
+        return _resolve_browse_target(path, allowed_roots)
+    except HTTPException:
+        if path is not None and path.strip():
+            logger.warning(
+                "browse-folders: rejected path %r (normalized=%s)",
+                path,
+                _normalize_browse_request_path(path),
+            )
+        raise
+
+
+# Sync def so FastAPI threadpools it: a dead mapped drive would stall the loop.
+@router.get("/browse-folders", response_model = BrowseFoldersResponse)
+def browse_folders(
+    path: Optional[str] = Query(
+        None,
+        description = (
+            "Directory to list. If omitted, defaults to the current user's "
+            "home directory. Tilde (`~`) and relative paths are expanded. "
+            "Must resolve inside the allowlist of browseable roots (HOME, "
+            "HF cache, Unsloth dirs, registered scan folders, well-known "
+            "model dirs)."
+        ),
+    ),
+    show_hidden: bool = Query(
+        False,
+        description = "Include entries whose name starts with a dot",
+    ),
+    current_subject: str = Depends(get_current_subject),
+    model_hints: bool = Query(
+        True,
+        description = "Probe each folder for model files. Pickers that do not show the hint turn it off.",
+    ),
+):
+    """List immediate subdirectories of *path* for the Custom Folders picker.
+
+    Lets the frontend render a modal folder browser without a native OS
+    dialog. Read-only: enumerates visible subdirectories so the user can
+    click to a folder and hand the string to POST /api/models/scan-folders.
+
+    Sandbox: bounded to :func:`_build_browse_allowlist`; paths outside it
+    return 403, and symlinks are resolved via ``os.path.realpath`` first
+    so traversal can't escape. Sorting: model-bearing dirs, then plain,
+    then hidden (if ``show_hidden=true``).
+    """
+    from utils.paths import hf_default_cache_dir, well_known_model_dirs
+    from storage.studio_db import (
+        contains_sensitive_path_component,
+        is_denied_system_path,
+        list_scan_folders,
+    )
+
+    path, managed, media_roots, drive_roots, allowed_roots = _browse_scope(path)
+    target = _resolve_logged_browse_target(path, allowed_roots)
+
+    names: list[str] = []
+    truncated = False
+    visited = 0
+    try:
+        it = os.scandir(target)
+    except PermissionError:
+        raise HTTPException(
+            status_code = 403,
+            detail = f"Permission denied reading {os.path.basename(str(target))}",
+        )
+    except OSError as exc:
+        logger.warning("browse-folders: could not read %s: %s", target, exc, exc_info = True)
+        raise HTTPException(
+            status_code = 500,
+            detail = f"Could not read {os.path.basename(str(target))}",
+        )
+
+    try:
+        with it:
+            for child in it:
+                visited += 1
+                if visited > _BROWSE_VISIT_CAP:
+                    truncated = True
+                    break
+                try:
+                    if not child.is_dir():
+                        continue
+                except OSError:
+                    continue
+                name = child.name
+                if name.startswith(".") and not show_hidden:
+                    continue
+                if contains_sensitive_path_component(name):
+                    continue
+                try:
+                    resolved_child = os.path.realpath(child.path)
+                except (OSError, ValueError):
+                    resolved_child = child.path
+                if is_denied_system_path(resolved_child):
+                    continue
+                names.append(name)
+    except PermissionError as exc:
+        logger.debug(
+            "browse-folders: permission denied during enumeration of %s: %s",
+            target,
+            exc,
+        )
+        truncated = True
+    except OSError as exc:
+        logger.warning("browse-folders: partial enumeration of %s: %s", target, exc)
+        truncated = True
+
+    names.sort(key = str.lower)
+    if len(names) > _BROWSE_ENTRY_CAP:
+        truncated = True
+        del names[_BROWSE_ENTRY_CAP:]
+    entries = [
+        BrowseEntry(
+            name = name,
+            has_models = bool(model_hints) and _looks_like_model_dir(target / name),
+            hidden = name.startswith("."),
+        )
+        for name in names
+    ]
+
+    def _sort_key(e: BrowseEntry) -> tuple[int, str]:
+        bucket = 0 if e.has_models else (2 if e.hidden else 1)
+        return (bucket, e.name.lower())
+
+    entries.sort(key = _sort_key)
+
+    # Parent is None at the filesystem root or outside allowed roots.
+    parent: Optional[str]
+    if target.parent == target or not _is_path_inside_allowlist(target.parent, allowed_roots):
+        parent = None
+    else:
+        parent = str(target.parent)
+
+    places: list[BrowsePlace] = []
+    seen_sug: set[str] = set()
+
+    def _add_sug(
+        p: Optional[Path],
+        label: Optional[str] = None,
+        kind: str = "models",
+    ) -> None:
+        if p is None:
+            return
+        try:
+            resolved = str(p.resolve())
+        except OSError:
+            return
+        if resolved in seen_sug:
+            return
+        # Drop denied system dirs so no chip 403s; drive roots stay.
+        if is_denied_system_path(resolved):
+            return
+        if _safe_is_dir(resolved):
+            seen_sug.add(resolved)
+            trimmed = resolved.rstrip("\\/")
+            name = os.path.basename(trimmed) or ("Computer" if resolved == os.sep else resolved)
+            if name.lower() in ("models", "hub"):
+                name = f"{os.path.basename(os.path.dirname(trimmed)).lstrip('.')}/{name}"
+            places.append(BrowsePlace(path = resolved, label = label or name, kind = kind))
+
+    if managed:
+        for root in allowed_roots:
+            _add_sug(root, "Workspace", "home")
+    else:
+        home = Path.home()
+        _add_sug(home, "Home", "home")
+        for name in ("Desktop", "Documents", "Downloads"):
+            _add_sug(home / name, kind = "user")
+        for p in (*media_roots, *drive_roots):
+            _add_sug(p, p.name or None, "drive")
+        try:
+            _add_sug(hf_default_cache_dir(), "Hugging Face cache")
+        except Exception:
+            pass
+        try:
+            for folder in list_scan_folders():
+                _add_sug(Path(folder.get("path", "")))
+        except Exception as exc:
+            logger.debug("browse-folders: could not load scan folders: %s", exc)
+        try:
+            for p in well_known_model_dirs():
+                _add_sug(p)
+        except Exception as exc:
+            logger.debug("browse-folders: could not load well-known dirs: %s", exc)
+
+    return BrowseFoldersResponse(
+        current = str(target),
+        parent = parent,
+        entries = entries,
+        suggestions = [place.path for place in places],
+        places = places,
+        truncated = truncated,
+        model_files_here = _count_model_files(target) if model_hints else 0,
+    )
+
+
+class BrowseFolderCreate(BaseModel):
+    parent: str
+    name: str
+
+
+_NEW_FOLDER_NAME_RE = _re.compile(r'\A[^<>:"/\\|?*\x00-\x1f]{1,255}\Z')
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{n}" for n in range(1, 10)}
+    | {f"lpt{n}" for n in range(1, 10)}
+)
+
+
+def _valid_new_folder_name(name: str) -> bool:
+    if name in (".", "..") or name != name.strip() or name.endswith("."):
+        return False
+    if name.split(".", 1)[0].lower() in _WINDOWS_DEVICE_NAMES:
+        return False
+    return bool(_NEW_FOLDER_NAME_RE.match(name))
+
+
+@router.post("/browse-folders", response_model = BrowseFoldersResponse)
+def create_browse_folder(
+    payload: BrowseFolderCreate, current_subject: str = Depends(get_current_subject)
+):
+    """Create one empty folder inside a browseable directory, for the picker's New folder button."""
+    from storage.studio_db import contains_sensitive_path_component
+    from utils.account_context import via_api_key_context
+    from utils.paths import exports_root, outputs_root, studio_root
+    from utils.paths.path_utils import is_path_within
+
+    if via_api_key_context():
+        raise HTTPException(status_code = 403, detail = "Folders are created from the Unsloth UI.")
+    name = payload.name
+    if not _valid_new_folder_name(name) or contains_sensitive_path_component(name):
+        raise HTTPException(status_code = 400, detail = "That folder name cannot be used.")
+    parent, managed, _media, _drives, allowed_roots = _browse_scope(payload.parent)
+    target = _resolve_logged_browse_target(parent, allowed_roots)
+    created = target / name
+    if not managed:
+        inside_studio = is_path_within(created, studio_root())
+        saves_here = any(is_path_within(created, root) for root in (outputs_root(), exports_root()))
+        if inside_studio and not saves_here:
+            raise HTTPException(
+                status_code = 403,
+                detail = "Folders cannot be created inside Unsloth's own data folder.",
+            )
+    try:
+        os.mkdir(created)
+    except FileExistsError:
+        raise HTTPException(status_code = 409, detail = f"{name} already exists.") from None
+    except PermissionError:
+        raise HTTPException(
+            status_code = 403, detail = f"Permission denied creating a folder in {target.name}"
+        ) from None
+    except OSError as exc:
+        logger.warning("browse-folders: could not create %s: %s", created, exc)
+        raise HTTPException(status_code = 500, detail = f"Could not create {name}") from exc
+    return browse_folders(str(created), name.startswith("."), current_subject, False)
+
+
+@router.get("/list")
+async def list_models(current_subject: str = Depends(get_current_subject)):
+    """List available models: default plus currently loaded."""
+    try:
+        from core.inference.defaults import get_default_models
+
+        # Listing suggestions must not construct the runtime or probe hardware.
+        inference_backend = peek_inference_backend()
+        default_models = await asyncio.to_thread(
+            lambda: inference_backend.default_models
+            if inference_backend is not None
+            else get_default_models(detect_hardware = False)
+        )
+        if account_access.managed_account():
+            default_models = [
+                m
+                for m in default_models
+                if await asyncio.to_thread(account_access.model_visible, m)
+            ]
+
+        from core.inference import model_slots
+        from routes.inference import _llama_status_model_ids, get_llama_cpp_backend
+
+        def _orchestrator_models(orchestrator) -> list[ModelDetails]:
+            entries = []
+            for model_name, model_data in orchestrator.models.items():
+                _is_vision = model_data.get("is_vision", False)
+                _audio_type = model_data.get("audio_type")
+                entries.append(
+                    ModelDetails(
+                        id = model_name,
+                        name = display_model_name(model_name),
+                        is_vision = _is_vision,
+                        is_lora = model_data.get("is_lora", False),
+                        is_mlx = model_data.get("is_mlx", False),
+                        is_audio = model_data.get("is_audio", False),
+                        audio_type = _audio_type,
+                        has_audio_input = model_data.get("has_audio_input", False),
+                        model_type = derive_model_type(_is_vision, _audio_type),
+                    )
+                )
+            return entries
+
+        def _gguf_model(llama_backend) -> list[ModelDetails]:
+            if not (llama_backend.is_loaded and llama_backend.model_identifier):
+                return []
+            display_id, _reported_identifier = _llama_status_model_ids(llama_backend)
+            return [
+                ModelDetails(
+                    id = llama_backend.model_identifier,
+                    name = display_model_name(display_id or llama_backend.model_identifier),
+                    is_gguf = True,
+                    is_vision = llama_backend.is_vision,
+                    is_audio = getattr(llama_backend, "_is_audio", False),
+                    audio_type = getattr(llama_backend, "_audio_type", None),
+                    has_audio_input = bool(getattr(llama_backend, "_has_audio_input", False)),
+                )
+            ]
+
+        loaded_models = []
+        hide_resident = account_access.resident_hidden(
+            "chat", getattr(inference_backend, "active_model_name", None)
+        )
+        if not hide_resident and inference_backend is not None:
+            loaded_models += _orchestrator_models(inference_backend)
+
+        llama_backend = get_llama_cpp_backend()
+        hide_resident = hide_resident or account_access.resident_hidden(
+            "chat", getattr(llama_backend, "model_identifier", None)
+        )
+        if not hide_resident:
+            loaded_models += _gguf_model(llama_backend)
+
+        for slot in model_slots.visible():
+            loaded_models += _orchestrator_models(slot.orchestrator)
+            loaded_models += model_slots.in_slot(slot, lambda: _gguf_model(slot.llama))
+
+        all_models = []
+        seen_ids = set()
+        loaded_by_id = {model_info.id: model_info for model_info in loaded_models}
+
+        for model_id in default_models:
+            if model_id not in seen_ids:
+                model_info = loaded_by_id.get(model_id) or ModelDetails(
+                    id = model_id,
+                    name = display_model_name(model_id),
+                    is_gguf = model_id.upper().endswith("-GGUF"),
+                    is_mlx = looks_like_mlx_repo(model_id),
+                )
+                all_models.append(model_info)
+                seen_ids.add(model_id)
+
+        for model_info in loaded_models:
+            if model_info.id not in seen_ids:
+                all_models.append(model_info)
+                seen_ids.add(model_info.id)
+
+        return ModelListResponse(models = all_models, default_models = default_models)
+
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to list models",
+            event = "models.list_models_failed",
+            log = logger,
+        )
+
+
+def _get_max_position_embeddings(config) -> Optional[int]:
+    from types import SimpleNamespace
+
+    from core.inference.mlx_inference import mlx_native_context_length
+    return mlx_native_context_length(SimpleNamespace(config = config))
+
+
+_MODEL_WEIGHT_EXTENSIONS = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
+
+
+def _get_model_size_bytes(model_name: str, hf_token: HfTokenArg = None) -> Optional[int]:
+    if is_local_path(model_name):
+        return None
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token = hf_token)
+        info = api.repo_info(model_name, repo_type = "model", token = hf_token)
+        if not info.siblings:
+            return None
+
+        total = 0
+        for sibling in info.siblings:
+            if sibling.rfilename and sibling.rfilename.endswith(_MODEL_WEIGHT_EXTENSIONS):
+                if sibling.size is not None:
+                    total += sibling.size
+
+        return total if total > 0 else None
+    except Exception as e:
+        logger.warning(f"Could not get model size for {model_name}: {e}")
+        return None
+
+
+def _get_snapshot_model_size_bytes(snapshot_path: str) -> Optional[int]:
+    try:
+        snapshot = Path(snapshot_path).resolve(strict = True)
+        snapshots_dir = snapshot.parent.resolve(strict = True)
+        repo_dir = snapshots_dir.parent.resolve(strict = True)
+        if not snapshot.is_dir() or snapshots_dir.name != "snapshots" or not repo_dir.is_dir():
+            return None
+        blobs_dir = repo_dir / "blobs"
+        resolved_blobs_dir = blobs_dir.resolve(strict = True) if blobs_dir.is_dir() else None
+        # hub 1.x shares one blob store per cache root, outside the repo dir.
+        shared_blobs_dir = repo_dir.parent / "blobs"
+        resolved_shared_blobs_dir = (
+            shared_blobs_dir.resolve(strict = True) if shared_blobs_dir.is_dir() else None
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    total = 0
+    scan_failed = False
+
+    def _record_walk_error(_error: OSError) -> None:
+        nonlocal scan_failed
+        scan_failed = True
+
+    try:
+        for root, _, filenames in os.walk(
+            snapshot,
+            followlinks = False,
+            onerror = _record_walk_error,
+        ):
+            root_path = Path(root)
+            for filename in filenames:
+                if not filename.endswith(_MODEL_WEIGHT_EXTENSIONS):
+                    continue
+                try:
+                    candidate = (root_path / filename).resolve(strict = True)
+                    if not candidate.is_file():
+                        continue
+                    if not candidate.is_relative_to(snapshot) and not any(
+                        blob_root is not None and candidate.is_relative_to(blob_root)
+                        for blob_root in (resolved_blobs_dir, resolved_shared_blobs_dir)
+                    ):
+                        continue
+                    total += candidate.stat().st_size
+                except (OSError, RuntimeError, ValueError):
+                    scan_failed = True
+    except OSError:
+        return None
+    return total if total > 0 and not scan_failed else None
+
+
+def _cached_snapshot_has_gguf(local_path: Optional[str], repo_id: str) -> bool:
+    from hub.utils.hf_cache_state import validated_repo_cache_path
+
+    validated = validated_repo_cache_path(local_path, "model", repo_id)
+    if validated is None:
+        return False
+    repo_dir, selected = validated
+
+    def _model_gguf(path: Path) -> bool:
+        return path.suffix.lower() == ".gguf" and not path.name.lower().startswith("mmproj")
+
+    try:
+        if selected.is_file():
+            # `selected` resolves to an extensionless blob, so judge the name passed in.
+            return _model_gguf(Path(local_path))
+        root = selected if selected != repo_dir else repo_dir / "snapshots"
+        return any(_model_gguf(path) for path in root.rglob("*.gguf"))
+    except OSError:
+        return False
+
+
+def _training_gguf_choice(
+    model_name: str, prefer_local_cache: bool, local_path: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
+    """Matches what /start resolves with no gguf_variant."""
+    if not prefer_local_cache or not local_path or is_local_path(model_name):
+        return None, None
+    repo_id = canonical_model_repo_id(model_name)
+    if not _cached_snapshot_has_gguf(local_path, repo_id):
+        return None, None
+    from hub.utils.hf_cache_state import latest_snapshot_from_cache_path
+    from utils.models.gguf_training import hf_cache_origin, resolve_training_gguf
+    from utils.models.model_config import _quant_token_with_bpw
+
+    try:
+        snapshot = latest_snapshot_from_cache_path(local_path, "model", repo_id)
+        gguf = resolve_training_gguf(model_name, None, snapshot)
+    except Exception:
+        return None, None
+    if not gguf:
+        return None, None
+    origin = hf_cache_origin(gguf)
+    filename = origin["filename"] if origin else os.path.basename(gguf)
+    return filename, _quant_token_with_bpw(filename)
+
+
+def _model_config_inspection_target(
+    model_name: str,
+    prefer_local_cache: bool,
+    local_path: Optional[str],
+    hf_token: HfTokenArg = None,
+) -> str:
+    if not prefer_local_cache or is_local_path(model_name):
+        return model_name
+    # The cached snapshot ignores the token, so a caller denied ambient creds goes to the Hub.
+    if not cache_reads_authorized(hf_token, repo_id = canonical_model_repo_id(model_name)):
+        return model_name
+    from hub.utils.hf_cache_state import (
+        latest_snapshot_from_cache_path,
+        with_load_subdirs,
+    )
+
+    snapshot = latest_snapshot_from_cache_path(
+        local_path,
+        "model",
+        canonical_model_repo_id(model_name),
+        with_load_subdirs(model_name, ("config.json", "adapter_config.json")),
+    )
+    if snapshot is None:
+        # A cached Laya checkpoint has no config.json; the probes read it by repo id.
+        if is_decision_model(model_name, hf_token, local_files_only = True):
+            return model_name
+        if _cached_snapshot_has_gguf(local_path, canonical_model_repo_id(model_name)):
+            return model_name
+        raise HTTPException(
+            status_code = 404,
+            detail = "Selected cached model is no longer available.",
+        )
+    return snapshot
+
+
+async def _require_model_access_or_caller_token(
+    model_name: str,
+    hf_token,
+    *,
+    local_path: Optional[str] = None,
+    prefer_local_cache: bool = False,
+) -> None:
+    """A remote preflight precedes the first download and grant, so the caller's Hub token counts."""
+    if not account_access.managed_account():
+        return
+    try:
+        await asyncio.to_thread(account_access.require_model_access, model_name)
+    except HTTPException as exc:
+        if (
+            exc.status_code != 404
+            or local_path
+            or prefer_local_cache
+            or is_local_path(model_name)
+            or not isinstance(hf_token, str)
+            or not hf_token.strip()
+        ):
+            raise
+        await asyncio.to_thread(account_access.authorize_download, model_name, "model", hf_token)
+
+
+def _tensor_split_can_launch(tensor_parallel, flash_attn) -> bool:
+    """None is not evidence a tensor split would fail."""
+    if not tensor_parallel:
+        return False
+    return flash_attn is not False
+
+
+@router.get("/config/{model_name:path}")
+async def get_model_config(
+    model_name: str,
+    hf_token: Optional[str] = Query(None),
+    prefer_local_cache: bool = False,
+    local_path: Optional[str] = None,
+    as_decision: bool = False,
+    header_hf_token: Optional[str] = Depends(get_hf_token),
+    allow_ambient_token: bool = Depends(allow_ambient_hf_token),
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """Get configuration for a specific model (wraps load_model_defaults).
+
+    ``as_decision`` asks for a text or vision LLM as a decision model: a fresh Clef head on it."""
+    # API-key callers send back opaque `ref:` handles, which would read as Hub ids.
+    from core.inference.npu_backend import is_npu_model_path
+    from models.inference import resolve_inventory_handle
+
+    model_name = resolve_inventory_handle(model_name)
+    if is_npu_model_path(model_name):
+        return ModelDetails(id = model_name, model_name = model_name, model_type = "text")
+    if local_path:
+        local_path = resolve_inventory_handle(local_path)
+    if local_path:
+        if account_access.managed_account():
+            await asyncio.to_thread(account_access.require_model_access, local_path)
+    hf_token = hf_token_arg(
+        _normalize_hf_token(header_hf_token) or _normalize_hf_token(hf_token),
+        allow_ambient_token = allow_ambient_token and not account_access.managed_account(),
+    )
+    await _require_model_access_or_caller_token(
+        model_name,
+        hf_token,
+        local_path = local_path,
+        prefer_local_cache = prefer_local_cache,
+    )
+    from core.inference.llama_cpp import _hf_offline_if_unreachable_for
+    from utils.models.model_config import shared_hub_model_info
+    from utils.utils import pinned_hf_reachability
+
+    def _resolve(model_name: str) -> ModelDetails:
+        # Guard wraps all probes so offline they resolve from the HF cache.
+        with (
+            pinned_hf_reachability(),
+            _hf_offline_if_unreachable_for(model_name),
+            shared_hub_model_info(),
+        ):
+            # Inside the guard: it forces offline itself when the Hub is unreachable.
+            if not is_local_path(model_name) and anonymous_and_offline(
+                hf_token, repo_id = canonical_model_repo_id(model_name)
+            ):
+                raise HTTPException(status_code = 404, detail = _UNAUTHORIZED_OFFLINE)
+            if not is_local_path(model_name):
+                resolved = resolve_cached_repo_id_case(model_name)
+                if resolved != model_name:
+                    logger.info(
+                        "Using cached repo_id casing '%s' for requested '%s'",
+                        resolved,
+                        model_name,
+                    )
+                model_name = resolved
+
+            logger.info(f"Getting model config for: {model_name}")
+            from utils.models.model_config import (
+                _offline_metadata_target,
+                detect_audio_type_checked,
+            )
+            from core.training.training import should_use_mlx_training_backend
+            from utils.models.unsloth_mirror import unsloth_public_mirror
+            from utils.utils import hf_env_offline
+
+            inspection_target = _model_config_inspection_target(
+                model_name,
+                prefer_local_cache,
+                local_path,
+                hf_token,
+            )
+            offline_copy = False
+            if inspection_target == model_name and hf_env_offline():
+                # Only the copy Unsloth loads for this name is downloaded: describe the model from that one.
+                inspection_target = _offline_metadata_target(model_name, hf_token)
+                offline_copy = inspection_target != model_name
+            config_dict = load_model_defaults(model_name)
+            training_gguf_file, training_gguf_quant = _training_gguf_choice(
+                model_name, prefer_local_cache, local_path
+            )
+
+            # local_files_only would read a cached config.json unauthorized; local folders keep it.
+            probe_local_only = prefer_local_cache and (
+                is_local_path(model_name) or cache_reads_authorized(hf_token, repo_id = model_name)
+            )
+            is_vision = is_vision_model(
+                inspection_target,
+                hf_token = hf_token,
+                local_files_only = probe_local_only,
+            )
+            is_embedding = is_embedding_model(inspection_target, hf_token = hf_token)
+            layout = decision_layout(
+                model_name, hf_token = hf_token, local_files_only = probe_local_only
+            )
+            is_decision = layout is not None
+            decision_checkpoints = None
+            if layout == "clef":
+                from core.systemone.catalog import CLEF_DEFAULTS_REPO
+
+                # Local Clef folders and Studio fine-tunes start from Clef-flash's recipe.
+                if config_dict == load_model_defaults("default"):
+                    config_dict = load_model_defaults(CLEF_DEFAULTS_REPO)
+            elif is_decision:
+                from core.systemone.catalog import CHECKPOINTS, LAYA_REPO
+                config_dict = load_model_defaults(LAYA_REPO)
+                decision_checkpoints = [
+                    {"name": c.name, "subfolder": c.subfolder, "description": c.description}
+                    for c in CHECKPOINTS.values()
+                    if c.source == model_name
+                ] or None
+            audio_type, audio_type_definitive = detect_audio_type_checked(
+                _audio_probe_target(inspection_target),
+                hf_token = hf_token,
+                local_files_only = probe_local_only,
+            )
+
+            is_lora = False
+            base_model = None
+            max_position_embeddings = None
+            try:
+                model_config = ModelConfig.from_identifier(
+                    inspection_target,
+                    hf_token = hf_token,
+                )
+                is_lora = model_config.is_lora
+                base_model = model_config.base_model if is_lora else None
+                max_position_embeddings = _get_max_position_embeddings(model_config)
+            except Exception:
+                pass
+
+            selected_snapshot = (
+                prefer_local_cache and inspection_target != model_name and not offline_copy
+            )
+            bnb_4bit = False
+            config_read = False
+            num_params = None
+            # Read raw config.json for declarative fields only, never a repo's auto_map.
+            try:
+                from utils.models.training_defaults import language_model_params
+                from utils.transformers_version import _load_config_json
+                from types import SimpleNamespace
+
+                _cfg = _load_config_json(inspection_target, hf_token = hf_token)
+                if _cfg is None:
+                    # _load_config_json picks a transformers version, which opens no Mistral release.
+                    from utils.models.model_config import read_mistral_release_config
+                    _cfg = read_mistral_release_config(
+                        inspection_target, hf_token, probe_local_only
+                    )
+                if isinstance(_cfg, dict):
+                    config_read = True
+                    num_params = language_model_params(_cfg)
+                    quant = _cfg.get("quantization_config")
+                    # If only the offline copy is 4-bit, both load modes stay open.
+                    bnb_4bit = (
+                        not offline_copy
+                        and isinstance(quant, dict)
+                        and quant.get("quant_method") == "bitsandbytes"
+                        and quant.get("load_in_4bit", quant.get("_load_in_4bit")) is True
+                    )
+                if max_position_embeddings is None and _cfg is not None:
+
+                    def _to_ns(d):
+                        if isinstance(d, dict):
+                            return SimpleNamespace(**{k: _to_ns(v) for k, v in d.items()})
+                        return d
+
+                    max_position_embeddings = _get_max_position_embeddings(_to_ns(_cfg))
+            except Exception:
+                pass
+
+            if (
+                as_decision
+                and not is_decision
+                and not (is_embedding or is_lora or audio_type is not None)
+            ):
+                from utils.models.model_config import load_llm_decision_defaults
+                is_decision, layout = True, "llm"
+                config_dict = load_llm_decision_defaults()
+
+            from utils.models.training_defaults import (
+                model_training_recommendations,
+                non_text_fallback_defaults,
+            )
+
+            if config_dict == load_model_defaults("default"):
+                config_dict = non_text_fallback_defaults(
+                    config_dict,
+                    is_vision = is_vision,
+                    is_audio = audio_type is not None,
+                    is_embedding = is_embedding,
+                    modality_known = config_read,
+                )
+            config_dict = model_training_recommendations(
+                config_dict,
+                is_vision = is_vision,
+                is_audio = audio_type is not None,
+                is_embedding = is_embedding,
+                is_decision = is_decision,
+                num_params = num_params,
+            )
+            loads_mapped = not (is_embedding or is_decision or should_use_mlx_training_backend())
+            logger.info(
+                f"Model config result for {model_name}: is_vision={is_vision}, is_embedding={is_embedding}, audio_type={audio_type}, audio_type_known={audio_type_definitive}, is_lora={is_lora}, max_position_embeddings={max_position_embeddings}"
+            )
+            return ModelDetails(
+                id = model_name,
+                model_name = model_name,
+                config = config_dict,
+                is_vision = is_vision,
+                is_embedding = is_embedding,
+                is_decision = is_decision,
+                decision_layout = layout,
+                decision_checkpoints = decision_checkpoints,
+                is_lora = is_lora,
+                is_audio = audio_type is not None,
+                audio_type = audio_type,
+                audio_type_known = audio_type_definitive,
+                has_audio_input = is_audio_input_type(audio_type),
+                model_type = derive_model_type(is_vision, audio_type, is_embedding, is_decision),
+                base_model = base_model,
+                max_position_embeddings = max_position_embeddings,
+                # Keyed on the target, not the flag: an anonymous caller's bare repo id sizes as None.
+                model_size_bytes = (
+                    _get_snapshot_model_size_bytes(inspection_target)
+                    if selected_snapshot
+                    else _get_model_size_bytes(model_name, hf_token)
+                ),
+                bnb_4bit = bnb_4bit,
+                load_repo_4bit = unsloth_public_mirror(model_name, True) if loads_mapped else None,
+                load_repo_16bit = unsloth_public_mirror(model_name, False) if loads_mapped else None,
+                training_gguf_file = training_gguf_file,
+                training_gguf_quant = training_gguf_quant,
+            )
+
+    try:
+        # Echo the caller's id unreferenced, or this route becomes an oracle for their other references.
+        from hub.utils.host_paths import redact_host_paths, restore_inventory_handles
+        return redact_host_paths(
+            restore_inventory_handles(await asyncio.to_thread(_resolve, model_name)),
+            via_api_key = via_api_key,
+            echo = (model_name,),
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to get model config",
+            event = "models.get_model_config_failed",
+            log = logger,
+        )
+
+
+def _consent_provider(
+    model_name: str,
+    scanned_targets: List[str],
+    external_refs: Optional[List[str]] = None,
+) -> Optional[str]:
+    if len(scanned_targets) != 1 or external_refs or is_local_path(model_name):
+        return None
+    parts = model_name.split("/")
+    return parts[0] if len(parts) == 2 and all(parts) else None
+
+
+@router.post("/remote-code-scan")
+async def scan_model_remote_code(
+    model_name: str = Body(..., embed = True),
+    hf_token: Optional[str] = Body(None, embed = True),
+    prefer_local_cache: bool = Body(False, embed = True),
+    model_local_path: Optional[str] = Body(None, embed = True),
+    model_snapshot_path: Optional[str] = Body(None, embed = True),
+    model_snapshot_repo_id: Optional[str] = Body(None, embed = True),
+    allow_ambient_token: bool = Depends(allow_ambient_hf_token),
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """Scan a model's ``auto_map`` custom code so the UI can show findings before
+    the user enables ``trust_remote_code``. Code-free: reads ``config.json`` and
+    statically scans the repo ``.py`` (never loads the model). Returns
+    ``has_remote_code`` plus the severity-tagged findings + a pinning fingerprint.
+
+    POST (not GET) so the ``hf_token`` for gated repos travels in the body and
+    never lands in a URL, browser history, or access log.
+    """
+    # Before the access checks, so they run on the resolved path.
+    from models.inference import resolve_inventory_handle
+
+    model_name = resolve_inventory_handle(model_name)
+    model_local_path = resolve_inventory_handle(model_local_path) if model_local_path else None
+    model_snapshot_path = (
+        resolve_inventory_handle(model_snapshot_path) if model_snapshot_path else None
+    )
+    model_snapshot_repo_id = (
+        resolve_inventory_handle(model_snapshot_repo_id) if model_snapshot_repo_id else None
+    )
+    if account_access.managed_account():
+        for ref in (model_name, model_local_path, model_snapshot_path, model_snapshot_repo_id):
+            if isinstance(ref, str) and ref:
+                await asyncio.to_thread(account_access.require_model_access, ref)
+        allow_ambient_token = False
+    return await asyncio.get_running_loop().run_in_executor(
+        _remote_code_scan_pool,
+        contextvars.copy_context().run,
+        functools.partial(
+            _scan_model_remote_code_sync,
+            model_name = model_name,
+            hf_token = hf_token,
+            prefer_local_cache = prefer_local_cache,
+            model_local_path = model_local_path,
+            model_snapshot_path = model_snapshot_path,
+            model_snapshot_repo_id = model_snapshot_repo_id,
+            allow_ambient_token = allow_ambient_token,
+            current_subject = current_subject,
+            show_host_paths = host_paths_visible(via_api_key),
+        ),
+    )
+
+
+def _shorten_local_sources(payload: dict) -> None:
+    for entry in payload["code_sources"]:
+        source = entry["source"]
+        if not is_local_path(source):
+            continue
+        # Normalize first: on POSIX, Path.name keeps a Windows path whole.
+        entry["source"] = name = Path(normalize_path(source)).name
+        for finding in payload["findings"]:
+            if finding["file"].startswith(f"{source}/"):
+                finding["file"] = name + finding["file"][len(source) :]
+
+
+_remote_code_scan_pool = ThreadPoolExecutor(max_workers = 4, thread_name_prefix = "remote-code-scan")
+
+
+def _scan_model_remote_code_sync(
+    *,
+    model_name: str,
+    hf_token: Optional[str],
+    prefer_local_cache: bool,
+    model_local_path: Optional[str],
+    model_snapshot_path: Optional[str],
+    model_snapshot_repo_id: Optional[str],
+    allow_ambient_token: bool,
+    current_subject: str,
+    show_host_paths: bool,
+):
+    # An absent token would read as ambient-authorized and leak private cached source.
+    hf_token = hf_token_arg(hf_token, allow_ambient_token = allow_ambient_token)
+    # Offline the scanner reads cached config/Python and returns source snippets.
+    if not is_local_path(model_name) and anonymous_and_offline(
+        hf_token, repo_id = canonical_model_repo_id(model_name)
+    ):
+        raise HTTPException(status_code = 404, detail = _UNAUTHORIZED_OFFLINE)
+    try:
+        from utils.security import (
+            load_scan_target,
+            preflight_remote_code_consent_for_targets,
+            security_load_subdirs,
+        )
+
+        local_model = is_local_path(model_name)
+        if not local_model:
+            model_name = resolve_cached_repo_id_case(model_name)
+
+        # hf_hub_download resolves cached configs without the credential; fail closed here,
+        # not in _repo_in_any_hf_cache, whose other caller needs its False.
+        def _repo_maybe_cached(repo: str) -> bool:
+            """Fails closed."""
+            try:
+                if not _repo_in_any_hf_cache(repo):
+                    return False
+            except Exception:
+                return True
+            try:
+                from huggingface_hub import try_to_load_from_cache
+                from utils.hf_cache_settings import active_hf_hub_cache
+                from utils.security.remote_code_scan import remote_code_config_paths
+
+                cache_dir = active_hf_hub_cache()
+                return any(
+                    isinstance(
+                        try_to_load_from_cache(repo_id = repo, filename = name, cache_dir = cache_dir),
+                        str,
+                    )
+                    for name in remote_code_config_paths()
+                )
+            except Exception:
+                return True
+
+        if not local_model and cached_read_refused(
+            hf_token, repo_id = model_name, is_cached = lambda: _repo_maybe_cached(model_name)
+        ):
+            raise HTTPException(
+                status_code = 404,
+                detail = _UNAUTHORIZED_CACHED_MODEL,
+            )
+        scan_target = model_name
+        exact_snapshot_path = (
+            model_snapshot_path.strip()
+            if isinstance(model_snapshot_path, str) and model_snapshot_path.strip()
+            else None
+        )
+        exact_snapshot_repo_id = model_name
+        if isinstance(model_snapshot_repo_id, str):
+            snapshot_repo_id = model_snapshot_repo_id.strip()
+            # Namespace-less Hub ids like "gpt2" are valid, so don't use the regex.
+            from hub.utils.paths import is_valid_repo_id as _shared_is_valid_repo_id
+
+            if snapshot_repo_id and not _shared_is_valid_repo_id(snapshot_repo_id):
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "Invalid model snapshot repository ID.",
+                )
+            if snapshot_repo_id:
+                exact_snapshot_repo_id = snapshot_repo_id
+        if local_model:
+            normalized_model_name = normalize_path(model_name)
+            try:
+                scan_target = str(Path(normalized_model_name).expanduser().resolve(strict = False))
+            except (OSError, RuntimeError, ValueError):
+                scan_target = normalized_model_name
+        if exact_snapshot_path and not local_model:
+            exact_snapshot_repo_id = resolve_cached_repo_id_case(exact_snapshot_repo_id)
+            scan_target = _model_config_inspection_target(
+                exact_snapshot_repo_id,
+                True,
+                normalize_path(exact_snapshot_path),
+                hf_token,
+            )
+        elif (
+            prefer_local_cache is True
+            and not local_model
+            and cache_reads_authorized(hf_token, repo_id = model_name)
+        ):
+            # A cached snapshot would hand over a private repo's Python unauthorized.
+            from core.training.training import _resolve_model_snapshot
+            local_path = normalize_path(model_local_path) if model_local_path else None
+            scan_target = _resolve_model_snapshot(model_name, local_path) or model_name
+        # Check the primary's cache state before base resolution downloads adapter_config.json.
+        primary_cache_target, _ = load_scan_target(scan_target, ())
+        try:
+            _primary_preexisting = is_local_path(primary_cache_target) or _repo_in_any_hf_cache(
+                primary_cache_target
+            )
+        except Exception:
+            _primary_preexisting = True
+        requested_scan_target = scan_target
+        from core.inference.native_audio import native_audio_security_targets
+
+        try:
+            requested_security_targets = native_audio_security_targets(
+                requested_scan_target, hf_token = hf_token
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code = 400, detail = str(exc)) from exc
+        try:
+            from utils.models.model_config import get_base_model_from_lora_identifier
+
+            # The adapter's base code and weights must be scanned too.
+            _base = get_base_model_from_lora_identifier(requested_scan_target, hf_token)
+            if _base:
+                requested_security_targets.append(_base)
+        except Exception:
+            pass
+        security_targets: list[str] = []
+        consent_load_subdirs: dict[str, tuple] = {}
+        for _requested_target in dict.fromkeys(requested_security_targets):
+            _subdirs = security_load_subdirs(_requested_target, hf_token)
+            if _requested_target == requested_scan_target and requested_scan_target != model_name:
+                _subdirs = tuple(
+                    dict.fromkeys((*_subdirs, *security_load_subdirs(model_name, hf_token)))
+                )
+            _target, _subdirs = load_scan_target(_requested_target, _subdirs)
+            # A different repo than the one authorized; refuse rather than silently skip the scan.
+            if not is_local_path(_target) and cached_read_refused(
+                hf_token, repo_id = _target, is_cached = lambda t = _target: _repo_maybe_cached(t)
+            ):
+                raise HTTPException(
+                    status_code = 404,
+                    detail = _UNAUTHORIZED_CACHED_MODEL,
+                )
+            if _target not in consent_load_subdirs:
+                security_targets.append(_target)
+                consent_load_subdirs[_target] = ()
+            _subdirs = tuple(dict.fromkeys((*consent_load_subdirs[_target], *_subdirs)))
+            consent_load_subdirs[_target] = _subdirs
+        # Record repos the scan first pulls in, before preflight, so decline purges only those.
+        from utils.security.remote_code_scan import external_auto_map_repos, shared_config_reads
+
+        scan_created_repos: list = []
+        _seen_created: set = set()
+
+        def _mark_scan_created(repo: str, *, preexisting: Optional[bool] = None) -> None:
+            if not repo or repo in _seen_created:
+                return
+            _seen_created.add(repo)
+            try:
+                already = (
+                    preexisting
+                    if preexisting is not None
+                    else (is_local_path(repo) or _repo_in_any_hf_cache(repo))
+                )
+                if not already:
+                    scan_created_repos.append(repo)
+            except Exception:
+                pass
+
+        external_refs: list = []
+        # The scan's passes share config reads; load-time gates re-read fresh.
+        with shared_config_reads():
+            for _target in security_targets:
+                _mark_scan_created(
+                    _target,
+                    preexisting = _primary_preexisting if _target == primary_cache_target else None,
+                )
+                for _ext in external_auto_map_repos(
+                    _target,
+                    hf_token,
+                    load_subdirs = consent_load_subdirs[_target],
+                ):
+                    # Found after authorization: refuse, else cached Python leaks as source snippets.
+                    if not is_local_path(_ext) and cached_read_refused(
+                        hf_token, repo_id = _ext, is_cached = lambda e = _ext: _repo_maybe_cached(e)
+                    ):
+                        raise HTTPException(
+                            status_code = 404,
+                            detail = _UNAUTHORIZED_CACHED_MODEL,
+                        )
+                    external_refs.append(_ext)
+                    _mark_scan_created(_ext)
+            decision = preflight_remote_code_consent_for_targets(
+                security_targets,
+                hf_token = hf_token,
+                subject = current_subject,
+                load_subdirs_by_target = consent_load_subdirs,
+            )
+        payload = decision.response_payload()
+        blocks = (
+            [(payload.get("block_cause"), payload.get("model_name"))]
+            if payload.get("block_cause")
+            else []
+        )
+        payload["model_name"] = exact_snapshot_repo_id if exact_snapshot_path else model_name
+        payload["code_sources"] = getattr(decision, "code_sources", [])
+        if not show_host_paths:
+            _shorten_local_sources(payload)
+        payload["requires_trust_remote_code"] = decision.has_remote_code
+        payload["already_approved"] = (
+            decision.has_remote_code
+            and not decision.blocked
+            and decision.reason == "approved by fingerprint"
+        )
+        # created_by_scan serves older clients; scan_created_repos drives cleanup.
+        payload["created_by_scan"] = primary_cache_target in scan_created_repos
+        payload["scan_created_repos"] = scan_created_repos
+        provider_target = exact_snapshot_repo_id if exact_snapshot_path else model_name
+        if requested_scan_target == model_name and primary_cache_target != model_name:
+            provider_target = primary_cache_target
+        payload["provider"] = _consent_provider(provider_target, security_targets, external_refs)
+
+        from utils.security import evaluate_file_security
+
+        unsafe_files: list = []
+        security_blocked = False
+        for _target in security_targets:
+            _sec = evaluate_file_security(
+                _target,
+                hf_token = hf_token,
+                load_subdirs = consent_load_subdirs[_target],
+            )
+            security_blocked = security_blocked or _sec.blocked
+            unsafe_files.extend(_sec.unsafe_files)
+            if _sec.blocked:
+                blocks.append((_sec.block_cause, _sec.model_name))
+        payload["unsafe_files"] = unsafe_files
+        payload["security_blocked"] = security_blocked
+        if security_blocked:
+            # Non-approvable: hides "Enable and continue" while forcing the dialog open.
+            payload["approvable"] = False
+            payload["requires_trust_remote_code"] = True
+            payload["error_kind"] = "malware_blocked"
+        from utils.hub_settings import active_source_label
+        from utils.security.file_security import NOT_ON_SOURCE, strongest_block
+
+        block_cause, block_target = strongest_block(blocks)
+        payload["block_cause"] = block_cause
+        # A repo the source lacks declares nothing, but the load still stops at the dialog.
+        if block_cause:
+            payload["requires_trust_remote_code"] = True
+        payload["block_source"] = active_source_label()
+        payload["block_target"] = block_target if block_cause == NOT_ON_SOURCE else None
+        from hub.utils.host_paths import restore_inventory_handles
+
+        return restore_inventory_handles(payload)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to scan model remote code",
+            event = "models.remote_code_scan_failed",
+            log = logger,
+        )
+
+
+@router.post("/gguf-review/approve")
+def approve_gguf_review(
+    fingerprint: str = Body(..., embed = True, pattern = r"^[0-9a-f]{64}$"),
+    current_subject: str = Depends(get_current_subject),
+):
+    from utils.security.gguf_scan import approve
+    approve(fingerprint)
+    return {"approved": True}
+
+
+@router.post("/discard-remote-code")
+async def discard_remote_code_download(
+    model_name: str = Body(..., embed = True), current_subject: str = Depends(get_current_subject)
+):
+    """Purge a repo the consent scan downloaded after the user DECLINED its custom
+    code, so untrusted code is not left on disk.
+
+    Safety: only ever deletes a metadata-only cache entry the scan created. It
+    refuses a local path (never touches user files), a currently-loaded model, and
+    any repo that has weight files cached (``*.safetensors`` / ``*.bin`` /
+    ``*.gguf``) -- i.e. a model the user actually downloaded. The frontend only
+    calls this when the scan reported ``created_by_scan``.
+    """
+    account_access.require_installation_owner()
+    if is_local_path(model_name):
+        return {"deleted": False, "reason": "local"}
+    if not _is_valid_repo_id(model_name):
+        return {"deleted": False, "reason": "invalid"}
+
+    try:
+        from hub.services.models.deletion import _loaded_id_matches_repo
+        from core.inference import model_slots
+        from routes.inference import get_llama_cpp_backend
+
+        for llama_backend in (
+            get_llama_cpp_backend(),
+            *(slot.llama for slot in model_slots.resident()),
+        ):
+            if llama_backend.is_loaded and llama_backend.model_identifier:
+                if _loaded_id_matches_repo(llama_backend.model_identifier, model_name):
+                    return {"deleted": False, "reason": "loaded"}
+    except Exception:
+        pass
+    try:
+        # Peek, don't construct: building an orchestrator hits get_device().
+        from core.inference.orchestrator import peek_inference_backend
+        from core.inference import model_slots
+        for inference_backend in (
+            peek_inference_backend(),
+            *(slot.orchestrator for slot in model_slots.resident()),
+        ):
+            if inference_backend is not None and inference_backend.active_model_name:
+                if _loaded_id_matches_repo(inference_backend.active_model_name, model_name):
+                    return {"deleted": False, "reason": "loaded"}
+    except Exception:
+        pass
+
+    _WEIGHTS = (
+        ".safetensors",
+        ".bin",
+        ".pt",
+        ".pth",
+        ".h5",
+        ".msgpack",
+        ".gguf",
+        ".onnx",
+        ".ckpt",
+    )
+    try:
+        target_repo = None
+        hf_cache = None
+        for cache in _all_hf_cache_scans():
+            for repo_info in cache.repos:
+                if repo_info.repo_type != "model":
+                    continue
+                if repo_info.repo_id.lower() == model_name.lower():
+                    target_repo, hf_cache = repo_info, cache
+                    break
+            if target_repo is not None:
+                break
+
+        if target_repo is None:
+            return {"deleted": False, "reason": "not_cached"}
+
+        if any(f.file_name.lower().endswith(_WEIGHTS) for f in _cached_files(target_repo)):
+            return {"deleted": False, "reason": "has_weights"}
+
+        revision_hashes = [rev.commit_hash for rev in target_repo.revisions]
+        if not revision_hashes:
+            return {"deleted": False, "reason": "not_cached"}
+        from hub.utils.inventory_scan import scan_of_repo
+
+        scan_of_repo(hf_cache, target_repo).delete_revisions(*revision_hashes).execute()
+        logger.info("Discarded declined remote-code download: %s", model_name)
+        return {"deleted": True}
+    except Exception as e:
+        logger.warning("Could not discard remote-code download for %s: %s", model_name, e)
+        return {"deleted": False, "reason": "error"}
+
+
+def _audio_probe_target(inspection_target: str) -> str:
+    """Curated aliases name a load subdirectory, not a repo."""
+    if is_local_path(inspection_target):
+        return inspection_target
+    try:
+        from utils.security import load_scan_target
+        repo_id, _load_subdirs = load_scan_target(canonical_model_repo_id(inspection_target), ())
+        return repo_id or inspection_target
+    except Exception:  # noqa: BLE001 - a probe target must never fail the handler
+        return inspection_target
+
+
+def _audio_type_of_checkpoint(
+    model_path: str,
+    base_model: Optional[str],
+    hf_token: Optional[str] = None,
+) -> Optional[str]:
+    from utils.models.model_config import detect_audio_type
+    for candidate in (model_path, base_model):
+        if not candidate:
+            continue
+        try:
+            # Capability caches are keyed by token fingerprint, so pass hf_token.
+            audio_type = detect_audio_type(candidate, hf_token = hf_token, local_files_only = True)
+        except Exception as exc:
+            logger.debug("audio detection failed for %r: %s", candidate, exc)
+            continue
+        if audio_type:
+            return audio_type
+    return None
+
+
+@router.get("/loras")
+async def scan_loras(
+    outputs_dir: str = Query(
+        default = str(outputs_root()), description = "Directory to scan for LoRA adapters"
+    ),
+    exports_dir: str = Query(
+        default = str(exports_root()), description = "Directory to scan for exported models"
+    ),
+    hf_token: HfTokenArg = Depends(get_request_hf_token),
+    current_subject: str = Depends(get_current_subject),
+):
+    """Scan for trained LoRA adapters and exported models.
+
+    Returns training outputs (outputs_dir) and exported models
+    (exports_dir) in one list, distinguished by the source field.
+    """
+    exports_dir = account_access.private_directory(exports_dir, "exports")
+    outputs_dir = account_access.private_directory(outputs_dir, "outputs")
+    try:
+        resolved_outputs_dir = str(resolve_output_dir(outputs_dir))
+        resolved_exports_dir = str(resolve_export_dir(exports_dir))
+        lora_list = await asyncio.to_thread(
+            _scan_loras_sync, resolved_outputs_dir, resolved_exports_dir, hf_token
+        )
+
+        return LoRAScanResponse(loras = lora_list, outputs_dir = resolved_outputs_dir)
+
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to scan LoRA adapters",
+            event = "models.scan_loras_failed",
+            log = logger,
+        )
+
+
+def _disk_bytes(model_path: str, export_type: Optional[str]) -> Optional[int]:
+    path = Path(model_path)
+    if export_type == "gguf" and path.is_file():
+        path = path.parent
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    continue
+        return total
+    except OSError:
+        return None
+
+
+def _gguf_lora_target(model_path: str):
+    from utils.models.gguf_lora import resolve_gguf_lora
+    from utils.models.model_config import detect_gguf_model
+    try:
+        # Must match ModelConfig's default GGUF pick (no variant).
+        gguf_file = detect_gguf_model(model_path) if os.path.isdir(model_path) else None
+        return resolve_gguf_lora(model_path, gguf_file)
+    except Exception as exc:
+        logger.debug("GGUF LoRA base lookup failed for %r: %s", model_path, exc)
+        return None
+
+
+def _adapter_gguf_beside(folder: str) -> Optional[str]:
+    from utils.models.gguf_lora import is_adapter_gguf
+    from utils.models.model_config import _iter_gguf_files, within_account
+    try:
+        candidates = [
+            f for f in _iter_gguf_files(Path(folder)) if within_account(f) and is_adapter_gguf(f)
+        ]
+        if not candidates:
+            return None
+        newest = max(candidates, key = lambda f: (f.stat().st_mtime, f.name))
+        return str(newest.absolute())
+    except OSError as exc:
+        logger.debug("Adapter GGUF lookup failed for %r: %s", folder, exc)
+        return None
+
+
+def _scan_loras_sync(
+    resolved_outputs_dir: str, resolved_exports_dir: str, hf_token: Optional[str]
+) -> List[LoRAInfo]:
+    from utils.models.checkpoints import parse_adapter_features
+
+    lora_list: List[LoRAInfo] = []
+
+    trained_models = scan_trained_models(outputs_dir = resolved_outputs_dir)
+    for display_name, model_path, model_type in trained_models:
+        base_model = get_base_model_from_checkpoint(model_path)
+        gguf_target = _gguf_lora_target(model_path)
+        lora_list.append(
+            LoRAInfo(
+                display_name = display_name,
+                adapter_path = model_path,
+                base_model = base_model,
+                source = "training",
+                export_type = model_type,
+                gguf_base = gguf_target.base_gguf if gguf_target is not None else None,
+                gguf_adapter = gguf_target.lora_gguf if gguf_target is not None else None,
+                size_bytes = _disk_bytes(model_path, model_type),
+                audio_type = _audio_type_of_checkpoint(model_path, base_model, hf_token),
+                adapter_features = parse_adapter_features(model_path),
+                is_decision = _is_decision_folder(model_path),
+            )
+        )
+
+    exported = scan_exported_models(exports_dir = resolved_exports_dir)
+    for display_name, model_path, export_type, base_model in exported:
+        gguf_target = _gguf_lora_target(model_path) if export_type == "gguf" else None
+        gguf_adapter = gguf_target.lora_gguf if gguf_target is not None else None
+        if export_type == "lora":
+            # LoRA Only + GGUF adapter writes the adapter GGUF beside the safetensors.
+            gguf_adapter = _adapter_gguf_beside(model_path)
+        lora_list.append(
+            LoRAInfo(
+                display_name = display_name,
+                adapter_path = model_path,
+                base_model = base_model,
+                source = "exported",
+                export_type = export_type,
+                gguf_base = gguf_target.base_gguf if gguf_target is not None else None,
+                gguf_adapter = gguf_adapter,
+                size_bytes = _disk_bytes(model_path, export_type),
+                audio_type = _audio_type_of_checkpoint(model_path, base_model, hf_token),
+                adapter_features = parse_adapter_features(model_path),
+            )
+        )
+
+    return lora_list
+
+
+@router.get("/diffusion-loras")
+async def scan_diffusion_loras(
+    family: Optional[str] = Query(
+        default = None, description = "Filter to LoRAs compatible with this diffusion family"
+    ),
+    h3_task: Annotated[
+        Optional[Literal["fl2va", "ref2va"]],
+        Query(description = "Leave out LoRAs made for the other of the two MiniMax-H3 models"),
+    ] = None,
+    current_subject: str = Depends(get_current_subject),
+):
+    """List diffusion image LoRA adapters for the Images workflow.
+
+    Merges the curated catalog with local files in ``<studio_home>/loras/diffusion``,
+    optionally filtered to the loaded model's family. Cheap: one directory scan, no network
+    (a hub adapter is only downloaded when actually selected for a generation). Distinct from
+    ``/loras`` above, which lists trained/exported TEXT adapters.
+    """
+    from core.inference import diffusion_lora
+
+    entries = await asyncio.to_thread(diffusion_lora.list_loras, family = family, task = h3_task)
+    # Two-expert video models take only high/low-noise pairs, others only single adapters.
+    two_expert = diffusion_lora.two_expert_family(family)
+    entries = [e for e in entries if bool(e.weight_name_2) == two_expert]
+    if account_access.managed_account():
+        entries = await asyncio.to_thread(account_access.filter_model_rows, entries)
+    return {
+        "loras": [
+            {
+                "id": e.id,
+                "display_name": e.display_name,
+                "source": e.source,
+                "format": e.fmt,
+                "families": list(e.families),
+                "size_bytes": e.size_bytes,
+                "weight_default": e.weight_default,
+                "fine_tuned": e.fine_tuned,
+                "recommended_steps": e.recommended_steps,
+                "recommended_guidance": e.recommended_guidance,
+                "expert_pair": e.weight_name_2 is not None,
+            }
+            for e in entries
+        ],
+        "loras_dir": str(diffusion_lora.loras_dir()),
+    }
+
+
+@router.get("/diffusion-embeddings")
+async def scan_diffusion_embeddings(
+    family: Optional[str] = Query(
+        default = None, description = "Filter to embeddings this diffusion family can use"
+    ),
+    current_subject: str = Depends(get_current_subject),
+):
+    """List textual-inversion embeddings in ``<studio_home>/embeddings/diffusion`` for the Images page.
+
+    The filename stem is the trigger word: naming it in a prompt or negative prompt uses the embedding.
+    ``family`` keeps only files of that family's format (an unknown family, or one without embeddings,
+    lists none). One directory scan reading safetensors headers only; no network.
+    """
+    from core.inference import diffusion_embeddings
+
+    kind = None
+    if family:
+        fam = next((f for f in _diffusion_families() if f.name == family.strip().lower()), None)
+        kind = getattr(fam, "textual_inversion", None) if fam is not None else None
+    entries = (
+        await asyncio.to_thread(diffusion_embeddings.list_embeddings, kind)
+        if kind is not None or not family
+        else []
+    )
+    return {
+        "embeddings": [
+            {
+                "id": e.id,
+                "trigger": e.id,
+                "kind": e.kind,
+                "vectors": e.vectors,
+                "size_bytes": e.size_bytes,
+            }
+            for e in entries
+        ],
+        "embeddings_dir": str(diffusion_embeddings.embeddings_dir()),
+    }
+
+
+def _diffusion_families():
+    from core.inference.diffusion_families import _FAMILIES
+    return _FAMILIES
+
+
+@router.get("/diffusion-controlnets")
+async def scan_diffusion_controlnets(
+    family: Optional[str] = Query(
+        default = None, description = "Filter to ControlNets compatible with this diffusion family"
+    ),
+    current_subject: str = Depends(get_current_subject),
+):
+    """List diffusion ControlNet models for the Images workflow.
+
+    Merges the curated, family-tagged catalog with local model folders in
+    ``<studio_home>/controlnets/diffusion``, optionally filtered to the loaded model's family.
+    Cheap: one directory scan, no network (a hub model is only downloaded when selected).
+    """
+    from core.inference import diffusion_controlnet
+
+    entries = diffusion_controlnet.list_controlnets(family = family)
+    if account_access.managed_account():
+        entries = await asyncio.to_thread(account_access.filter_model_rows, entries)
+    return {
+        "controlnets": [
+            {
+                "id": e.id,
+                "display_name": e.display_name,
+                "source": e.source,
+                "families": list(e.families),
+                "control_types": list(e.control_types),
+                "is_union": e.is_union,
+                "size_bytes": e.size_bytes,
+                "downloaded": diffusion_controlnet.is_downloaded(e),
+            }
+            for e in entries
+        ],
+        "control_types": list(diffusion_controlnet.CONTROL_TYPES),
+        "controlnets_dir": str(diffusion_controlnet.controlnets_dir()),
+    }
+
+
+def _is_path_under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _is_path_under_lexically(path: Path, root: Path) -> bool:
+    """Must not resolve the final path's symlink."""
+    try:
+        absolute_path = Path(os.path.abspath(str(path)))
+        absolute_root = Path(os.path.abspath(str(root)))
+        absolute_path.relative_to(absolute_root)
+        return True
+    except ValueError:
+        return False
+
+
+def _loaded_model_matches_deleted_path(active_model: str, deleted_path: Path) -> bool:
+    try:
+        active = Path(active_model).expanduser().resolve()
+        target = deleted_path.resolve()
+        return active == target or (target.is_dir() and active.is_relative_to(target))
+    except (OSError, RuntimeError, ValueError) as e:
+        logger.debug(
+            "Could not resolve loaded/deleted model paths; falling back to string comparison: %s",
+            e,
+        )
+        active_lower = active_model.lower()
+        target_lower = str(deleted_path).lower()
+        return active_lower == target_lower or active_lower.startswith(f"{target_lower}{os.sep}")
+
+
+def _loading_model_matches_deleted_path(loading_model: object, deleted_path: Path) -> bool:
+    if not loading_model:
+        return False
+    return _loaded_model_matches_deleted_path(str(loading_model), deleted_path)
+
+
+def _active_diffusion_backend():
+    """Fails open on import so chat-only installs can delete; reading backend state fails closed."""
+    try:
+        from core.inference.gpu_arbiter import DIFFUSION
+        from core.inference.media_keepwarm import engine_if_imported
+        return engine_if_imported(DIFFUSION)
+    except Exception as e:
+        logger.debug(f"Images engine unavailable during delete guard: {e}")
+        return None
+
+
+def _active_video_backend():
+    try:
+        from core.inference.gpu_arbiter import VIDEO
+        from core.inference.media_keepwarm import engine_if_imported
+        return engine_if_imported(VIDEO)
+    except Exception as e:
+        logger.debug(f"Video backend unavailable during delete guard: {e}")
+        return None
+
+
+def _forget_gone_library_entries(source: str, folder: Path) -> None:
+    """New models at a deleted model's path must inherit nothing."""
+    try:
+        from storage import library_db
+        prefix = f"model:{source}:"
+        for item_id in library_db.list_entries():
+            path = item_id[len(prefix) :] if item_id.startswith(prefix) else ""
+            if path and not os.path.lexists(path) and _is_path_under(Path(path), folder):
+                library_db.delete_entry(item_id)
+    except Exception as e:
+        logger.warning("Could not clear the Library entries under %s: %s", folder, e)
+
+
+def _prune_empty_parents(start: Path, stop_at: Path) -> None:
+    try:
+        stop_resolved = stop_at.resolve()
+    except OSError:
+        return
+    parent = start.parent
+    while True:
+        try:
+            parent_resolved = parent.resolve()
+        except OSError:
+            return
+        if parent_resolved == stop_resolved:
+            return
+        try:
+            parent_resolved.relative_to(stop_resolved)
+        except ValueError:
+            return
+        try:
+            parent.rmdir()
+        except OSError:
+            return
+        parent = parent.parent
+
+
+def _variant_names_same_checkpoint(a: Optional[str], b: Optional[str]) -> bool:
+    """Deliberately loose: a false match only refuses a delete; a miss could lose weights."""
+    from hub.utils.gguf import bare_quant_alias, is_qualified_gguf_variant_key
+
+    left = (a or "").strip().lower()
+    right = (b or "").strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    for key, bare in ((left, right), (right, left)):
+        if (
+            is_qualified_gguf_variant_key(key)
+            and not is_qualified_gguf_variant_key(bare)
+            and bare_quant_alias(key).lower() == bare
+        ):
+            return True
+    return False
+
+
+def _gguf_weights_under(root: Path) -> list[tuple[Path, str]]:
+    weights: list[tuple[Path, str]] = []
+    for path in root.rglob("*"):
+        if not path.is_file() or not _is_main_gguf_filename(path.name):
+            continue
+        if is_appledouble_metadata(path):
+            continue
+        try:
+            relative = path.relative_to(root).as_posix()
+        except ValueError:
+            relative = path.name
+        weights.append((path, relative))
+    return weights
+
+
+def _delete_gguf_variant_files(
+    root: Path,
+    variant: str,
+    *,
+    exported: bool = False,
+    weights: Optional[list[tuple[Path, str]]] = None,
+    remove: Callable[[Path], None] = Path.unlink,
+) -> tuple[int, int]:
+    deleted_count = 0
+    deleted_bytes = 0
+    from hub.utils.gguf import remove_appledouble_sidecar
+
+    from hub.utils.gguf import gguf_variant_keys_by_checkpoint
+
+    if weights is None:
+        weights = _gguf_weights_under(root)
+    else:
+        # Another delete may have taken some since.
+        weights = [weight for weight in weights if weight[0].is_file()]
+    keys = gguf_variant_keys_by_checkpoint(relative for _path, relative in weights)
+    for path, relative in weights:
+        if keys[relative].lower() != variant.lower():
+            continue
+        try:
+            deleted_bytes += path.stat().st_size
+        except OSError:
+            pass
+        remove(path)
+        deleted_bytes += remove_appledouble_sidecar(path)
+        deleted_count += 1
+    if exported and deleted_count and deleted_count == len(weights):
+        deleted_bytes += _delete_orphaned_export_companions(root, weights[0][0], remove)
+    return deleted_count, deleted_bytes
+
+
+def _delete_orphaned_export_companions(
+    root: Path,
+    weight: Path,
+    remove: Callable[[Path], None] = Path.unlink,
+) -> int:
+    from hub.utils.gguf import gguf_variant_family, remove_appledouble_sidecar
+
+    if weight.parent != root:
+        return 0
+    model, _, quant = gguf_variant_family(weight.name).rpartition(".")
+    projectors = {
+        stem
+        for precision in ("F16", "BF16", "F32")
+        for stem in (f"mmproj-{model}.{precision}", f"{model}.{precision}-mmproj")
+    }
+    deleted_bytes = 0
+    try:
+        files = list(root.iterdir())
+        if any(_is_main_gguf_filename(p.name) and not is_appledouble_metadata(p) for p in files):
+            return 0
+        for path in files:
+            if not model or not quant or not _is_gguf_filename(path.name):
+                continue
+            if gguf_variant_family(path.name) not in projectors:
+                continue
+            if path.is_symlink() or not path.is_file() or is_appledouble_metadata(path):
+                continue
+            size = path.stat().st_size
+            remove(path)
+            deleted_bytes += size + remove_appledouble_sidecar(path)
+        rest = list(root.iterdir())
+        if all(
+            p.name in ("export_metadata.json", "Modelfile") and not p.is_symlink() and p.is_file()
+            for p in rest
+        ):
+            for path in rest:
+                size = path.stat().st_size
+                remove(path)
+                deleted_bytes += size
+    except OSError as e:
+        logger.warning("Could not remove the files left beside a deleted GGUF in %s: %s", root, e)
+    return deleted_bytes
+
+
+def _check_delete_target(target_path: Path, allowed_root: Path, check_resolved: bool) -> None:
+    if check_resolved and not _is_path_under(target_path, allowed_root):
+        raise HTTPException(
+            status_code = 400,
+            detail = "Model path is outside Unsloth storage",
+        )
+    if target_path == allowed_root:
+        raise HTTPException(
+            status_code = 400,
+            detail = "Refusing to delete storage root",
+        )
+    if not target_path.exists() and not target_path.is_symlink():
+        raise HTTPException(status_code = 404, detail = "Model not found on disk")
+
+
+def _read_before_delete(target: Path, source: str, gguf: bool):
+    if target.is_symlink() and not gguf or not target.is_dir():
+        return None
+    if gguf:
+        return _gguf_weights_under(target)
+    return source == "exported" and has_nested_export(target)
+
+
+async def _purge_off_the_loop(doomed) -> None:
+    await _invalidate_local_scans()
+    try:
+        await asyncio.to_thread(doomed.purge)
+    except BaseException:
+        # The model is back.
+        await _invalidate_local_scans()
+        raise
+
+
+@router.delete("/delete-finetuned")
+async def delete_finetuned_model(
+    model_path: str = Body(...),
+    source: str = Body(...),
+    export_type: Optional[str] = Body(None),
+    gguf_variant: Optional[str] = Body(None),
+    current_subject: str = Depends(get_current_subject),
+):
+    """delete an Unsloth output, or one quant from an exported GGUF, within approved roots."""
+    if source not in {"training", "exported"}:
+        raise HTTPException(
+            status_code = 400,
+            detail = "Only trained or exported Unsloth models can be deleted",
+        )
+
+    if not model_path or not model_path.strip():
+        raise HTTPException(status_code = 400, detail = "model_path is required")
+
+    if export_type == "gguf" and not gguf_variant:
+        raise HTTPException(
+            status_code = 400,
+            detail = "gguf_variant is required when export_type is 'gguf'",
+        )
+
+    raw_path = Path(model_path).expanduser()
+    if source == "training":
+        target_path = raw_path
+        allowed_root = outputs_root()
+    else:
+        allowed_root = exports_root()
+        target_path = (
+            raw_path.parent
+            if export_type == "gguf" and raw_path.suffix.lower() == ".gguf"
+            else raw_path
+        )
+
+    allowed_root = allowed_root.resolve()
+    delete_path = Path(os.path.abspath(str(target_path)))
+    delete_path_is_symlink = delete_path.is_symlink()
+
+    if delete_path_is_symlink:
+        if not _is_path_under_lexically(delete_path, allowed_root):
+            raise HTTPException(
+                status_code = 400,
+                detail = "Model path is outside Unsloth storage",
+            )
+        if export_type == "gguf" and gguf_variant:
+            target_path = delete_path.resolve()
+            if not _is_path_under(target_path, allowed_root):
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "Model path is outside Unsloth storage",
+                )
+        else:
+            target_path = delete_path
+    else:
+        target_path = target_path.resolve()
+
+    should_check_resolved_path = not delete_path_is_symlink or (
+        export_type == "gguf" and gguf_variant
+    )
+    _check_delete_target(target_path, allowed_root, should_check_resolved_path)
+
+    [found] = await asyncio.gather(
+        asyncio.to_thread(
+            _read_before_delete, target_path, source, export_type == "gguf" and bool(gguf_variant)
+        ),
+        return_exceptions = True,
+    )
+    # The read ran off the loop: check again, and await nothing before the rename.
+    _check_delete_target(target_path, allowed_root, should_check_resolved_path)
+    from utils.deferred_delete import DeferredDelete
+
+    doomed = DeferredDelete(allowed_root)
+
+    if source == "training":
+        try:
+            from core.training import get_training_backend
+
+            training_backend = get_training_backend()
+            if training_backend.is_training_active():
+                raise HTTPException(
+                    status_code = 409,
+                    detail = "Cannot delete trained models while training is running",
+                )
+            # The diffusion trainer shares this root, so rmtree could hit its live output.
+            from core.training.diffusion_training_service import get_diffusion_training_service
+
+            if get_diffusion_training_service().is_active():
+                raise HTTPException(
+                    status_code = 409,
+                    detail = (
+                        "Cannot delete trained models while diffusion (Images) training is running"
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("Could not check training status before delete: %s", e)
+            raise HTTPException(
+                status_code = 500,
+                detail = "Could not verify training status before deleting",
+            ) from e
+
+    try:
+        from core.inference import model_slots
+        from routes.inference import get_llama_cpp_backend
+
+        kept = model_slots.resident()
+        filling = model_slots.filling_model()
+        if filling and _loaded_model_matches_deleted_path(filling, target_path):
+            raise HTTPException(
+                status_code = 409,
+                detail = "Cannot delete a model while it is loading",
+            )
+        for llama_backend in (get_llama_cpp_backend(), *(slot.llama for slot in kept)):
+            if (
+                (llama_backend.is_active or llama_backend.is_loaded)
+                and llama_backend.model_identifier
+                and _loaded_model_matches_deleted_path(
+                    llama_backend.model_identifier,
+                    target_path,
+                )
+                and (
+                    not gguf_variant
+                    or not llama_backend.hf_variant
+                    # A literal compare would miss the bare-quant spelling the delete accepts.
+                    or _variant_names_same_checkpoint(llama_backend.hf_variant, gguf_variant)
+                )
+            ):
+                if llama_backend.is_loaded:
+                    raise HTTPException(
+                        status_code = 400,
+                        detail = "Unload the model before deleting",
+                    )
+                raise HTTPException(
+                    status_code = 409,
+                    detail = "Cannot delete a model while it is loading",
+                )
+        # Peek: building an orchestrator imports torch through get_device().
+        from core.inference.orchestrator import peek_inference_backend
+
+        for inference_backend in (peek_inference_backend(), *(slot.orchestrator for slot in kept)):
+            if inference_backend is None:
+                continue
+            loading_models = getattr(inference_backend, "loading_models", set())
+            if any(
+                _loading_model_matches_deleted_path(loading_model, target_path)
+                for loading_model in loading_models
+            ):
+                raise HTTPException(
+                    status_code = 409,
+                    detail = "Cannot delete a model while it is loading",
+                )
+            if inference_backend.active_model_name and _loaded_model_matches_deleted_path(
+                inference_backend.active_model_name,
+                target_path,
+            ):
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "Unload the model before deleting",
+                )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning("Could not check the loaded models before delete: %s", e)
+        raise HTTPException(
+            status_code = 503,
+            detail = "Could not verify model load status before deleting",
+        ) from e
+
+    # Images/Video hold their own pipelines; rmtree would pull weights from a live engine.
+    for label, get_backend in (
+        ("Images", _active_diffusion_backend),
+        ("Video", _active_video_backend),
+    ):
+        backend = get_backend()
+        if backend is None:
+            continue
+        try:
+            status = backend.status()
+            held = (
+                [status.get(key) for key in ("repo_id", "base_repo")]
+                if status.get("loaded")
+                else []
+            )
+            held += list(getattr(backend, "loaded_repo_ids", tuple)())
+            held += list(getattr(backend, "loaded_files", tuple)())
+            if any(h and _loaded_model_matches_deleted_path(str(h), target_path) for h in held):
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "Unload the model before deleting",
+                )
+            if any(
+                _loading_model_matches_deleted_path(lid, target_path)
+                for lid in (
+                    *getattr(backend, "loading_repo_ids", tuple)(),
+                    *getattr(backend, "loading_files", tuple)(),
+                )
+            ):
+                raise HTTPException(
+                    status_code = 409,
+                    detail = "Cannot delete a model while it is loading",
+                )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("Could not check the %s model before delete: %s", label, e)
+            raise HTTPException(
+                status_code = 503,
+                detail = "Could not verify model load status before deleting",
+            ) from e
+
+    try:
+        if export_type == "gguf" and gguf_variant:
+            if not target_path.is_dir():
+                raise HTTPException(
+                    status_code = 400,
+                    detail = "GGUF variant deletion requires an export directory",
+                )
+            if isinstance(found, BaseException):
+                raise found
+            try:
+                deleted_count, deleted_bytes = _delete_gguf_variant_files(
+                    target_path,
+                    gguf_variant,
+                    exported = source == "exported",
+                    weights = found,
+                    remove = doomed.take,
+                )
+                if deleted_count == 0:
+                    raise HTTPException(
+                        status_code = 404,
+                        detail = f"Variant {gguf_variant} not found on disk",
+                    )
+                try:
+                    if not any(target_path.iterdir()):
+                        target_path.rmdir()
+                        _prune_empty_parents(target_path, allowed_root)
+                except OSError:
+                    pass
+            finally:
+                await _purge_off_the_loop(doomed)
+            _forget_gone_library_entries(source, target_path)
+            await _invalidate_local_scans()
+            logger.info(
+                "Deleted %s GGUF file(s) for exported model at %s variant %s (%0.1f MB freed)",
+                deleted_count,
+                target_path,
+                gguf_variant,
+                deleted_bytes / (1024 * 1024),
+            )
+            return {
+                "status": "deleted",
+                "path": str(target_path),
+                "gguf_variant": gguf_variant,
+            }
+
+        if target_path.is_symlink():
+            target_path.unlink()
+        else:
+            if isinstance(found, BaseException):
+                raise found
+            if found:
+                raise HTTPException(
+                    status_code = 409,
+                    detail = "This folder holds another exported model; delete that one first",
+                )
+            doomed.take(target_path)
+
+        if target_path.exists() or target_path.is_symlink():
+            raise HTTPException(
+                status_code = 500,
+                detail = "Deletion incomplete; some files could not be removed",
+            )
+
+        _prune_empty_parents(target_path, allowed_root)
+        await _purge_off_the_loop(doomed)
+        _forget_gone_library_entries(source, target_path)
+
+        await _invalidate_local_scans()
+        logger.info("Deleted fine-tuned model at %s", target_path)
+        return {"status": "deleted", "path": str(target_path)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            "Error deleting fine-tuned model %s: %s",
+            target_path,
+            e,
+            exc_info = True,
+        )
+        raise HTTPException(
+            status_code = 500,
+            detail = "Failed to delete fine-tuned model",
+        )
+
+
+@router.get("/loras/{lora_path:path}/base-model", response_model = LoRABaseModelResponse)
+async def get_lora_base_model(lora_path: str, current_subject: str = Depends(get_current_subject)):
+    """
+    Get the base model for a LoRA adapter.
+
+    This endpoint wraps the backend get_base_model_from_lora function.
+    """
+    if account_access.managed_account():
+        await asyncio.to_thread(account_access.require_model_access, lora_path)
+    try:
+        base_model = get_base_model_from_lora(lora_path)
+
+        if base_model is None:
+            raise HTTPException(
+                status_code = 404,
+                detail = f"Could not determine base model for LoRA: {lora_path}",
+            )
+
+        return LoRABaseModelResponse(
+            lora_path = lora_path,
+            base_model = base_model,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to get base model",
+            event = "models.get_lora_base_model_failed",
+            log = logger,
+        )
+
+
+@router.get("/check-vision/{model_name:path}", response_model = VisionCheckResponse)
+async def check_vision_model(
+    model_name: str,
+    hf_token: Optional[str] = Query(None),
+    header_hf_token: Optional[str] = Depends(get_hf_token),
+    allow_ambient_token: bool = Depends(allow_ambient_hf_token),
+    current_subject: str = Depends(get_current_subject),
+):
+    """
+    Check if a model is a vision model.
+
+    This endpoint wraps the backend is_vision_model function.
+    """
+    hf_token = hf_token_arg(
+        _normalize_hf_token(header_hf_token) or _normalize_hf_token(hf_token),
+        allow_ambient_token = allow_ambient_token and not account_access.managed_account(),
+    )
+    # After the token, so a private repo classifies before its first download.
+    await _require_model_access_or_caller_token(model_name, hf_token)
+    try:
+        logger.info(f"Checking if vision model: {model_name}")
+        # Unauthenticated, a gated VLM's 404 reads as non-vision.
+        from core.inference.llama_cpp import _hf_offline_if_unreachable_for
+
+        # Off-loop: the probes block and is_vision_model()'s lazy sets can import transformers.
+        def _check():
+            with _hf_offline_if_unreachable_for(model_name):
+                return is_vision_model(model_name, hf_token = hf_token)
+
+        is_vision = await asyncio.to_thread(_check)
+
+        logger.info(f"Vision check result for {model_name}: is_vision={is_vision}")
+        return VisionCheckResponse(
+            model_name = model_name,
+            is_vision = is_vision,
+        )
+
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to check vision model",
+            event = "models.check_vision_model_failed",
+            log = logger,
+        )
+
+
+@router.get("/check-embedding/{model_name:path}", response_model = EmbeddingCheckResponse)
+async def check_embedding_model(
+    model_name: str,
+    hf_token: Optional[str] = Query(None),
+    header_hf_token: Optional[str] = Depends(get_hf_token),
+    allow_ambient_token: bool = Depends(allow_ambient_hf_token),
+    current_subject: str = Depends(get_current_subject),
+):
+    """
+    Check if a model is an embedding model.
+
+    This endpoint wraps the backend is_embedding_model function.
+    """
+    hf_token = hf_token_arg(
+        _normalize_hf_token(header_hf_token) or _normalize_hf_token(hf_token),
+        allow_ambient_token = allow_ambient_token and not account_access.managed_account(),
+    )
+    # After the token, so a private repo classifies before its first download.
+    await _require_model_access_or_caller_token(model_name, hf_token)
+    try:
+        logger.info(f"Checking if embedding model: {model_name}")
+        from core.inference.llama_cpp import _hf_offline_if_unreachable_for
+
+        def _check():
+            with _hf_offline_if_unreachable_for(model_name):
+                return is_embedding_model(model_name, hf_token = hf_token)
+
+        is_embedding = await asyncio.to_thread(_check)
+
+        logger.info(f"Embedding check result for {model_name}: is_embedding={is_embedding}")
+        return EmbeddingCheckResponse(
+            model_name = model_name,
+            is_embedding = is_embedding,
+        )
+
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to check embedding model",
+            event = "models.check_embedding_model_failed",
+            log = logger,
+        )
+
+
+_NATIVE_CONTEXT_READ_TIMEOUT_SECONDS = 5.0
+# Backstop for a single hung syscall; longer than the walk budget.
+_NATIVE_CONTEXT_HARD_TIMEOUT_SECONDS = 8.0
+# A read stranded on a hung mount holds its slot, so retries wait.
+_NATIVE_CONTEXT_MAX_CONCURRENT_READS = 4
+_NATIVE_CONTEXT_SLOTS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _native_context_slots() -> asyncio.Semaphore:
+    """Per loop: an asyncio primitive cannot be shared across loops."""
+    loop = asyncio.get_running_loop()
+    slots = _NATIVE_CONTEXT_SLOTS.get(loop)
+    if slots is None:
+        slots = asyncio.Semaphore(_NATIVE_CONTEXT_MAX_CONCURRENT_READS)
+        _NATIVE_CONTEXT_SLOTS[loop] = slots
+    return slots
+
+
+def _settle_native_context(
+    slots: asyncio.Semaphore, future: "asyncio.Future", value: Optional[int]
+) -> None:
+    slots.release()
+    if not future.done():
+        future.set_result(value)
+
+
+async def _read_native_context_length_bounded(model: str, is_local: bool) -> Optional[int]:
+    """Hard-bounded since None costs only a pre-filled context field; a daemon thread never blocks exit."""
+    slots = _native_context_slots()
+    began = time.monotonic()
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout = _NATIVE_CONTEXT_HARD_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.debug("native context read for '%s' waited out its slot; reporting none", model)
+        return None
+
+    remaining = _NATIVE_CONTEXT_HARD_TIMEOUT_SECONDS - (time.monotonic() - began)
+    loop = asyncio.get_running_loop()
+    future: "asyncio.Future" = loop.create_future()
+
+    def worker() -> None:
+        try:
+            value = _read_native_context_length(model, is_local = is_local)
+        except Exception:
+            value = None
+        try:
+            loop.call_soon_threadsafe(_settle_native_context, slots, future, value)
+        except RuntimeError:
+            pass
+
+    if remaining <= 0:
+        slots.release()
+        return None
+    try:
+        account_thread(target = worker, name = "native-ctx", daemon = True).start()
+    except RuntimeError:
+        slots.release()
+        return None
+
+    try:
+        return await asyncio.wait_for(future, timeout = remaining)
+    except asyncio.TimeoutError:
+        logger.debug("native context read for '%s' did not return; reporting none", model)
+        return None
+
+
+def _read_native_context_length(repo_id: str, is_local: bool) -> Optional[int]:
+    """Past the time bound, checked between files, returns None so the listing is not held."""
+    try:
+        from utils.models.gguf_metadata import read_gguf_context_length
+        from utils.paths.path_utils import file_contents_available_locally
+
+        # Set the deadline before cache discovery, which is also filesystem I/O.
+        deadline = time.monotonic() + _NATIVE_CONTEXT_READ_TIMEOUT_SECONDS
+        if is_local:
+            roots = [Path(repo_id)]
+        else:
+            from hub.utils.hf_cache_state import iter_repo_cache_dirs
+            if not _is_valid_repo_id(repo_id):
+                return None
+            roots = list(iter_repo_cache_dirs("model", repo_id))
+
+        for root in roots:
+            if time.monotonic() >= deadline:
+                logger.debug("native context read for '%s' out of budget", repo_id)
+                return None
+            paths = [root] if is_local and root.is_file() else _iter_gguf_paths(root, deadline)
+            for f in paths:
+                if time.monotonic() >= deadline:
+                    logger.debug("native context read for '%s' out of budget", repo_id)
+                    return None
+                if _is_mmproj_filename(f.name) or not file_contents_available_locally(f):
+                    # Opening a cloud placeholder recalls its data.
+                    continue
+                n = read_gguf_context_length(str(f))
+                if n:
+                    return n
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_quant_gguf(repo_id: str, quant: str, is_local: bool) -> tuple[Optional[str], int]:
+    """Read one snapshot only, so a quant is not summed across revisions."""
+    try:
+        if is_local:
+            # A direct .gguf path has no quant label; size the whole split family.
+            direct = Path(repo_id)
+            if direct.is_file() and direct.suffix.lower() == ".gguf":
+                from core.inference.llama_cpp import LlamaCppBackend
+                return str(direct), LlamaCppBackend._get_gguf_size_bytes(str(direct))
+            roots = [Path(repo_id)]
+        else:
+            from hub.utils.hf_cache_state import iter_repo_cache_dirs
+
+            if not _is_valid_repo_id(repo_id):
+                return None, 0
+            from hub.utils.gguf_sources import cached_gguf_sources
+
+            source = cached_gguf_sources(repo_id).get((quant or "").strip().lower())
+            if source is not None:
+                return _resolve_quant_gguf(str(source.snapshot), quant, True)
+            roots = []
+            for entry in iter_repo_cache_dirs("model", repo_id):
+                snaps = entry / "snapshots"
+                if snaps.is_dir():
+                    roots.extend(s for s in snaps.iterdir() if s.is_dir())
+
+        want = (quant or "").strip()
+        best_total = 0
+        best_first: Optional[str] = None
+        for root in roots:
+            ranked: dict[int, list[tuple[str, Path, int]]] = {0: [], 1: []}
+            for f in _iter_gguf_paths(root):
+                try:
+                    rel = f.relative_to(root).as_posix()
+                except ValueError:
+                    rel = f.name
+                rank = _main_variant_rank(rel, want)
+                if rank is None:
+                    continue
+                try:
+                    size = f.stat().st_size
+                except OSError:
+                    continue
+                ranked[rank].append((rel, f, size))
+            # Mixing shard families would count other checkpoints' bytes.
+            chosen = _one_shard_family_of(ranked[0] or ranked[1])
+            matches = [(rel, f) for rel, f, _size in chosen]
+            total = sum(size for _rel, _f, size in chosen)
+            if matches and total > best_total:
+                matches.sort(key = lambda m: m[0])
+                best_total = total
+                best_first = str(matches[0][1])
+        if best_first is not None:
+            return best_first, best_total
+    except Exception:
+        pass
+    return None, 0
+
+
+def _resolve_mtp_drafter(
+    main_gguf_path: str, search_root: Optional[str] = None
+) -> tuple[Optional[str], int]:
+    try:
+        from utils.models.gguf_metadata import read_gguf_nextn_predict_layers
+
+        if (read_gguf_nextn_predict_layers(main_gguf_path) or 0) > 0:
+            return None, 0
+        from core.inference.llama_cpp import (
+            LlamaCppBackend,
+            _companion_snapshot_sibling,
+            _pick_mtp,
+            _pick_mtp_root_only,
+            _qwen35_mtp_head_on,
+            _snapshot_dir_of,
+        )
+        from core.inference.mtp_head_build import built_mtp_head
+
+        if _snapshot_dir_of(main_gguf_path) is not None:
+            pick = (
+                _pick_mtp
+                if LlamaCppBackend._gguf_path_wants_nested_mtp(main_gguf_path)
+                else _pick_mtp_root_only
+            )
+            drafter = _companion_snapshot_sibling(main_gguf_path, pick)
+            if not drafter and _qwen35_mtp_head_on():
+                drafter = built_mtp_head(main_gguf_path)
+        else:
+            # No `accept` filter: native-lease boundary estimates don't cross the load path's guards.
+            from utils.models.model_config import detect_mtp_file
+            drafter = detect_mtp_file(main_gguf_path, search_root = search_root)
+        if not drafter:
+            return None, 0
+        return drafter, LlamaCppBackend._get_gguf_size_bytes(drafter)
+    except Exception:
+        return None, 0
+
+
+@router.get("/kv-cache-estimate")
+async def get_kv_cache_estimate(
+    repo_id: str = Query(..., description = "HF repo ID or local path"),
+    quant: str = Query(..., description = "Quantization label (e.g. Q4_K_M)"),
+    n_ctx: Optional[int] = Query(
+        None,
+        ge = 1,
+        description = "Context length to size the KV cache for; omit for the model's native length",
+    ),
+    cache_type_kv: Optional[str] = Query(
+        None,
+        description = "KV cache dtype (e.g. q8_0, q4_0, q5_0, iq4_nl, f32)",
+    ),
+    n_parallel: Optional[int] = Query(
+        None,
+        ge = 1,
+        description = (
+            "--parallel slots; scales the per-slot KV stream padding. Omit to use "
+            "the server's own slot count, which is what a default load gets."
+        ),
+    ),
+    speculative_type: Optional[str] = Query(
+        None,
+        description = "Speculative decoding mode (mtp, ngram, mtp+ngram, dspark, dflash, auto)",
+    ),
+    spec_draft_n_max: Optional[int] = Query(
+        None,
+        ge = 0,
+        description = (
+            "--spec-draft-n-max. A Hybrid Mamba target keeps one recurrent rollback "
+            "state per drafted token, so this is the dominant speculative cost there."
+        ),
+    ),
+    spec_draft_cache_type: Optional[str] = Query(
+        None,
+        description = "Draft KV cache dtype (--spec-draft-type-k/-v), independent of the main cache",
+    ),
+    ctx_checkpoints: Optional[int] = Query(
+        None,
+        ge = 0,
+        description = "--ctx-checkpoints; each one adds an SWA snapshot per slot",
+    ),
+    n_batch: Optional[int] = Query(
+        None,
+        ge = 1,
+        description = "--batch-size; the compute buffers scale with it",
+    ),
+    n_ubatch: Optional[int] = Query(
+        None,
+        ge = 1,
+        description = "--ubatch-size; the dominant term in the flat compute buffer",
+    ),
+    tensor_parallel: bool = Query(
+        False,
+        description = "Tensor mode replicates compute buffers on every device in the pool",
+    ),
+    disable_vision: bool = Query(
+        False,
+        description = "Load a vision GGUF without its mmproj, freeing the projector's VRAM",
+    ),
+    flash_attn: Optional[bool] = Query(
+        None,
+        description = (
+            "Flash attention state to price. Omit to resolve it the way the launch does "
+            "(the build's capability, LLAMA_ARG_FLASH_ATTN, a last-wins -fa in the extra "
+            "arguments, and a quantized V cache which forces it on). It is not a detail: "
+            "with flash attention off llama.cpp floors the V axis at f16 and pads "
+            "variable-width V tensors, which is a 1.44x KV cache at q8_0 and 2.28x at q4_0"
+        ),
+    ),
+    kv_unified: Optional[bool] = Query(
+        None,
+        description = (
+            "--kv-unified state to price; omit to resolve it as the launch does. Changes "
+            "the sliding-window allowance on an SWA model, which is per slot when unified"
+        ),
+    ),
+    swa_full: Optional[bool] = Query(
+        None,
+        description = (
+            "--swa-full state to price; omit to resolve it as the launch does. Collapses "
+            "an SWA model's two cache sizes into one full-context cache"
+        ),
+    ),
+    no_mmproj_offload: Optional[bool] = Query(
+        None,
+        description = (
+            "--no-mmproj-offload state to price; omit to resolve it as the launch does. "
+            "A projector on the host is not VRAM, so pricing the wrong side moves the "
+            "total by the whole mmproj"
+        ),
+    ),
+    request: Request = None,  # type: ignore[assignment]
+    current_subject: str = Depends(get_current_subject),
+):
+    """KV cache, weight and speculative-decoding bytes for a downloaded GGUF.
+
+    Backs the load dialog's "exceeds memory" warning and the picker's memory
+    bar, using the same architecture-aware estimator as load. Best-effort: on
+    missing metadata it returns nulls and the UI simply shows nothing.
+
+    ``spec_bytes`` is what an MTP draft mode costs on top of ``kv_bytes``. It is
+    null for ngram, which drafts from the generated text and costs no VRAM, and
+    for models with no drafter -- the caller draws no segment either way.
+    """
+    if account_access.managed_account():
+        await asyncio.to_thread(account_access.require_model_access, repo_id)
+
+    # Args are bound as defaults because the body reassigns them.
+    def _estimate(n_ctx: Optional[int] = n_ctx, n_parallel: Optional[int] = n_parallel) -> dict:
+        null = {
+            "kv_bytes": None,
+            "weights_bytes": None,
+            "lookup_table_bytes": None,
+            "native_context": None,
+            "spec_bytes": None,
+            "n_ctx": None,
+            "projector_bytes": None,
+            "spec_unpriced": False,
+            "kv_checkpoint_bytes": None,
+            "spec_fixed_bytes": None,
+            "gpu_bytes": None,
+            "compute_bytes": None,
+            "total_bytes": None,
+            "gpu_floor_bytes": None,
+            "context_is_pinned": None,
+            "inherited_device_pin": None,
+        }
+        try:
+            from utils.models.model_config import is_local_path
+
+            is_local = is_local_path(repo_id)
+            path, weights_bytes = _resolve_quant_gguf(repo_id, quant, is_local)
+            if not path:
+                return null
+
+            from core.inference.llama_cpp import LlamaCppBackend
+
+            be = LlamaCppBackend.__new__(LlamaCppBackend)
+            for attr in (
+                "_context_length",
+                "_n_layers",
+                "_n_kv_heads",
+                "_n_heads",
+                "_embedding_length",
+                "_kv_key_length",
+                "_kv_value_length",
+                "_kv_lora_rank",
+                "_sliding_window",
+                "_sliding_window_pattern",
+                "_ssm_inner_size",
+                "_full_attention_interval",
+                "_key_length_mla",
+                "_value_length_mla",
+                "_n_kv_heads_by_layer",
+                "_kv_key_length_swa",
+                "_kv_value_length_swa",
+                "_shared_kv_layers",
+                "_nextn_predict_layers",
+            ):
+                setattr(be, attr, None)
+            be._model_identifier = "kv-estimate"
+            be._read_gguf_metadata(path)
+
+            if n_parallel is None:
+                state = getattr(getattr(request, "app", None), "state", None)
+                n_parallel = getattr(state, "llama_parallel_slots", 1) or 1
+            try:
+                from routes.inference import _effective_parallel_slots
+                n_parallel = _effective_parallel_slots(n_parallel, diffusion_kind = False)
+            except Exception as e:
+                logger.debug(f"slot clamp unavailable for '{repo_id}' {quant}: {e}")
+
+            _inherited_device_pin = False
+            try:
+                _dev = (os.environ.get("LLAMA_ARG_DEVICE") or "").strip()
+                _inherited_device_pin = bool(_dev) and _dev.lower() != "none"
+            except Exception as e:
+                logger.debug(f"inherited device pin unreadable: {e}")
+
+            _ctx_was_omitted = not n_ctx
+            _context_is_pinned = not _ctx_was_omitted
+            # Same precedence as launch: an inherited positive context beats the header.
+            if _ctx_was_omitted:
+                try:
+                    from routes.inference import _inherited_ctx_size
+
+                    _inherited = _inherited_ctx_size()
+                    _context_is_pinned = bool(_inherited)
+                    n_ctx = _inherited or be._context_length
+                except Exception as e:
+                    logger.debug(f"inherited context unavailable: {e}")
+                    n_ctx = be._context_length
+            if not _context_is_pinned and n_ctx:
+                # Auto launches a mean/CLS pooled model at the batch ceiling, not the header (#22358).
+                try:
+                    from core.inference.llama_cpp import _pooled_auto_ctx_cap
+                    n_ctx = (
+                        _pooled_auto_ctx_cap(
+                            getattr(be, "_pooling_type", None),
+                            n_ctx,
+                            n_batch if isinstance(n_batch, int) else None,
+                            n_ubatch if isinstance(n_ubatch, int) else None,
+                            None,
+                        )
+                        or n_ctx
+                    )
+                except Exception as e:
+                    logger.debug(f"pooled Auto context ceiling unavailable for '{repo_id}': {e}")
+            if not n_ctx or n_ctx < 1:
+                return null
+
+            _effective_cache_type = cache_type_kv
+            try:
+                from core.inference.llama_cpp import (
+                    _kv_bytes_per_elem,
+                    _planned_main_cache_types,
+                )
+                _effective_cache_type = max(
+                    _planned_main_cache_types(cache_type_kv, None), key = _kv_bytes_per_elem
+                )
+            except Exception as e:
+                logger.debug(f"cache type resolution failed for '{repo_id}': {e}")
+
+            # isinstance(bool): in-process, an omitted arg is a truthy Query default.
+            _asked_flash_attn = flash_attn if isinstance(flash_attn, bool) else None
+            _asked_kv_unified = kv_unified if isinstance(kv_unified, bool) else None
+            _asked_swa_full = swa_full if isinstance(swa_full, bool) else None
+            _asked_no_mmproj = no_mmproj_offload if isinstance(no_mmproj_offload, bool) else None
+            _plan_extra_args: list[str] = []
+            if _asked_flash_attn is not None:
+                _plan_extra_args += ["--flash-attn", "on" if _asked_flash_attn else "off"]
+            if _asked_kv_unified is not None:
+                _plan_extra_args += ["--kv-unified" if _asked_kv_unified else "--no-kv-unified"]
+            if _asked_swa_full:
+                # llama.cpp has no --no-swa-full.
+                _plan_extra_args += ["--swa-full"]
+            if _asked_no_mmproj is not None:
+                _plan_extra_args += [
+                    "--no-mmproj-offload" if _asked_no_mmproj else "--mmproj-offload"
+                ]
+            _planner_extras = _plan_extra_args or None
+
+            _plan_kwargs: dict = {}
+            try:
+                from core.inference.llama_cpp import (
+                    _kv_unified_from_args,
+                    _planned_flash_attn_state,
+                    _planned_main_cache_types as _plan_cache_types,
+                    _swa_full_from_args_or_env,
+                )
+
+                _plan_caps = {}
+                try:
+                    _plan_caps = LlamaCppBackend.probe_server_capabilities() or {}
+                except Exception as e:
+                    logger.debug(f"capability probe failed for '{repo_id}': {e}")
+                _plan_kwargs = {
+                    "flash_attn": _planned_flash_attn_state(
+                        _planner_extras,
+                        planned_cache_types = _plan_cache_types(cache_type_kv, _planner_extras),
+                        supports_flash_attn = bool(_plan_caps.get("supports_flash_attn", True)),
+                        tensor_parallel = bool(tensor_parallel),
+                        architecture = getattr(be, "_architecture", None),
+                    ),
+                    "kv_unified": _kv_unified_from_args(
+                        _planner_extras,
+                        default = (n_parallel or 1) > 1
+                        and bool(_plan_caps.get("supports_kv_unified", False)),
+                    ),
+                    "swa_full": _swa_full_from_args_or_env(_planner_extras),
+                }
+            except Exception as e:
+                logger.debug(f"attention plan resolution failed for '{repo_id}': {e}")
+
+            _cc_caps: dict = {}
+            _total_ram_mib: Optional[int] = None
+            try:
+                _cc_caps = be.probe_server_capabilities() or {}
+                _total_ram_mib = getattr(be, "_host_memory_capacity_mib", lambda: None)()
+            except Exception as e:
+                logger.debug(f"checkpoint budget inputs unavailable for '{repo_id}': {e}")
+
+            from core.inference.llama_cpp import effective_ctx_checkpoints_for_caps
+
+            _effective_checkpoints = effective_ctx_checkpoints_for_caps(
+                _cc_caps,
+                None,
+                ctx_checkpoints,
+                per_checkpoint_bytes = getattr(be, "_ctx_checkpoint_bytes", lambda *_a, **_k: 0)(
+                    _effective_cache_type,
+                    swa_full = _plan_kwargs.get("swa_full", False),
+                    flash_attn = _plan_kwargs.get("flash_attn", True),
+                ),
+                n_parallel = n_parallel,
+                total_host_bytes = (_total_ram_mib * 1024 * 1024) if _total_ram_mib else None,
+            )
+            kv = be._estimate_kv_cache_bytes(
+                n_ctx,
+                _effective_cache_type,
+                n_parallel = n_parallel,
+                ctx_checkpoints = _effective_checkpoints,
+                n_ubatch = n_ubatch,
+                **_plan_kwargs,
+            )
+
+            kv_checkpoint = 0
+            if _effective_checkpoints:
+                _kv_without = be._estimate_kv_cache_bytes(
+                    n_ctx,
+                    _effective_cache_type,
+                    n_parallel = n_parallel,
+                    ctx_checkpoints = 0,
+                    n_ubatch = n_ubatch,
+                    **_plan_kwargs,
+                )
+                kv_checkpoint = max(0, int(kv) - int(_kv_without))
+
+            # DSpark/DFlash drafters aren't priced here, so flag them as unpriced.
+            _spec_mode = (speculative_type or "").lower()
+            spec_unpriced = _spec_mode in ("dspark", "dflash")
+            if not spec_unpriced and _spec_mode == "auto":
+                try:
+                    # Import here: these names are local to _resolve_mtp_drafter.
+                    from core.inference.llama_cpp import (
+                        _companion_snapshot_sibling,
+                        _pick_dflash_sidecar,
+                        _pick_dspark,
+                        _snapshot_dir_of,
+                    )
+
+                    def _pick_dflash(candidates: list[str]) -> Optional[str]:
+                        return _pick_dflash_sidecar(candidates, Path(path).name, [repo_id, path])
+
+                    _caps = be.probe_server_capabilities() or {}
+                    if _snapshot_dir_of(path) is not None:
+                        _has_dspark = bool(_companion_snapshot_sibling(path, _pick_dspark))
+                        _has_dflash = bool(_companion_snapshot_sibling(path, _pick_dflash))
+                    else:
+                        from utils.models.drafters.dflash import detect_dflash_file
+                        from utils.models.model_config import detect_dspark_file
+
+                        _root = repo_id if is_local else None
+                        _has_dspark = bool(detect_dspark_file(path, search_root = _root))
+                        _has_dflash = bool(detect_dflash_file(path, search_root = _root))
+                    if (
+                        _caps.get("supports_dspark")
+                        and _has_dspark
+                        and be._dspark_auto_build_allowed()
+                    ) or (_caps.get("supports_dflash") and _has_dflash):
+                        spec_unpriced = True
+                except Exception as e:
+                    logger.debug(f"auto sidecar probe failed for '{repo_id}' {quant}: {e}")
+
+            projector = None
+            if not disable_vision:
+                try:
+                    from core.inference.llama_cpp import LlamaCppBackend as _Be
+                    from utils.models.model_config import (
+                        _detect_split_quant_root_mmproj,
+                        detect_mmproj_file,
+                    )
+
+                    # The HF cache puts the projector at the snapshot root, not beside quant subdirs.
+                    from core.inference.llama_cpp import (
+                        _companion_snapshot_sibling,
+                        _mmproj_picker,
+                        _resolved_mmproj_offload,
+                        _snapshot_dir_of,
+                    )
+
+                    if _snapshot_dir_of(path) is not None:
+                        _on_cpu = _resolved_mmproj_offload(_planner_extras) is False
+                        mmproj = _companion_snapshot_sibling(
+                            path, _mmproj_picker(repo_id, path, _on_cpu)
+                        )
+                    else:
+                        mmproj = detect_mmproj_file(path, search_root = repo_id if is_local else None)
+                        if not mmproj and is_local:
+                            mmproj = _detect_split_quant_root_mmproj(path)
+                    if mmproj:
+                        projector = int(_Be._get_gguf_size_bytes(mmproj) * _Be._MMPROJ_VRAM_SAFETY)
+                except Exception as e:
+                    logger.debug(f"mmproj estimate failed for '{repo_id}' {quant}: {e}")
+            try:
+                from core.inference.llama_cpp import _resolved_mmproj_offload
+                _mmproj_offloaded = _resolved_mmproj_offload(_planner_extras)
+            except Exception as e:  # noqa: BLE001 -- cannot resolve -> the asked value stands
+                logger.debug(f"could not resolve the mmproj placement: {e}")
+                _mmproj_offloaded = None if _asked_no_mmproj is None else not _asked_no_mmproj
+            if _mmproj_offloaded is False:
+                # The projector is in HOST memory, with vision still on.
+                projector = None
+
+            spec = None
+            spec_fixed = None
+            if (speculative_type or "").lower() in ("mtp", "mtp+ngram", "auto"):
+                try:
+                    from core.inference.llama_cpp import (
+                        _auto_mode_drops_mtp,
+                        _extract_model_size_b,
+                        _is_mtp_model_name,
+                        _mla_mtp_auto_enabled,
+                    )
+
+                    drafter_path, drafter_bytes = _resolve_mtp_drafter(
+                        path, search_root = repo_id if is_local else None
+                    )
+                    # Auto declines MTP on a sub-3B embedded head (per-token cost regresses); separate drafter exempt
+                    _mode = (speculative_type or "").lower()
+
+                    _binary_lacks_mtp = not (be.probe_server_capabilities() or {}).get("mtp_token")
+                    # Auto declines an MLA embedded MTP head as slower than none; separate drafters are exempt.
+                    _auto_drops_mla = (
+                        _mode == "auto"
+                        and be._kv_lora_rank is not None
+                        and bool(be._nextn_predict_layers)
+                        and not drafter_path
+                        and not _mla_mtp_auto_enabled()
+                    )
+                    # Mirror is_mtp_model, or MLA models are billed a second full KV copy.
+                    _not_an_mtp_model = not (
+                        bool(be._nextn_predict_layers)
+                        or _is_mtp_model_name(repo_id, path)
+                        or bool(drafter_path)
+                    )
+                    if (
+                        _binary_lacks_mtp
+                        or _auto_drops_mla
+                        or _not_an_mtp_model
+                        or (_mode == "auto" and be._auto_mtp_crashes_prebuilt())
+                        or _auto_mode_drops_mtp(
+                            _mode,
+                            _extract_model_size_b(repo_id),
+                            has_separate_drafter = bool(drafter_path),
+                        )
+                    ):
+                        pass
+                    else:
+                        spec_fixed = int(drafter_bytes or 0) or None
+                        _effective_draft_n_max = spec_draft_n_max
+                        if _effective_draft_n_max is None:
+                            try:
+                                from routes.inference import (
+                                    _cached_estimate_config,
+                                    _estimate_draft_n_max,
+                                )
+                                _effective_draft_n_max = _estimate_draft_n_max(
+                                    _cached_estimate_config(repo_id, quant, None, False),
+                                    drafter_path or "",
+                                    requested = None,
+                                    extras = [],
+                                    model_names = (repo_id, path),
+                                    header_names = getattr(be, "_gguf_general_names", ()),
+                                )
+                            except Exception as e:
+                                logger.debug(f"draft depth default failed: {e}")
+                                _effective_draft_n_max = 0
+                        from core.inference.llama_cpp import _draft_cache_type_to_emit
+
+                        _draft_cache = spec_draft_cache_type
+                        if not _draft_cache:
+                            # The launch mirrors only on a Vulkan build with both flags; else f16 stays.
+                            try:
+                                _dc_caps = be.probe_server_capabilities() or {}
+                            except Exception:
+                                _dc_caps = {}
+                            if (
+                                _dc_caps.get("found")
+                                and _dc_caps.get("spec_draft_cache_k_flag")
+                                and _dc_caps.get("spec_draft_cache_v_flag")
+                                and LlamaCppBackend._is_vulkan_backend()
+                            ):
+                                _draft_cache = _draft_cache_type_to_emit(
+                                    None, cache_type_kv, [], os.environ
+                                )
+                        spec = be._estimate_mtp_overhead_bytes(
+                            n_ctx,
+                            draft_cache_type_k = _draft_cache,
+                            draft_cache_type_v = _draft_cache,
+                            drafter_path = drafter_path,
+                            draft_weights_bytes = drafter_bytes,
+                            n_parallel = n_parallel,
+                            # Blank is not zero: _build_speculative_flags defaults draft depth to 2 (GPU) / 3 (CPU).
+                            spec_draft_n_max = _effective_draft_n_max,
+                            **_plan_kwargs,
+                        )
+                        # Add the draft decode graph floor, which the helper leaves to the loader's soft overhead.
+                        if spec is not None:
+                            spec += be._MTP_DRAFT_COMPUTE_BYTES
+                except Exception as e:
+                    logger.debug(f"mtp overhead estimate failed for '{repo_id}' {quant}: {e}")
+
+            planner_gpu = None
+            planner_compute = None
+            planner_total = None
+            planner_floor = None
+            planner_unsized = False
+            _b = None
+            try:
+                from routes.inference import (
+                    _ESTIMATE_NOT_ON_DISK,
+                    _cached_estimate_config,
+                    _gguf_memory_breakdown,
+                    _localized_estimate_config,
+                )
+
+                _effective_tp = tensor_parallel
+                try:
+                    from core.inference.llama_server_args import _effective_tensor_parallel
+                    _effective_tp = _effective_tensor_parallel(None, bool(tensor_parallel))
+                except Exception as e:
+                    logger.debug(f"tensor mode resolution failed for '{repo_id}': {e}")
+                if _effective_tp and not _tensor_split_can_launch(
+                    _effective_tp, _plan_kwargs.get("flash_attn")
+                ):
+                    logger.debug(
+                        f"'{repo_id}': flash attention is off, so the launch cannot take a tensor "
+                        "split; pricing the layer split it would fall back to"
+                    )
+                    _effective_tp = False
+                    # Explicit, since an inherited LLAMA_ARG_SPLIT_MODE=tensor would re-enable it.
+                    _planner_extras = list(_planner_extras or []) + ["--split-mode", "layer"]
+                _planner_devices = 1
+                if _effective_tp:
+                    from routes.inference import (
+                        _cached_inference_devices,
+                        _guard_device_count,
+                    )
+                    _planner_devices = max(
+                        1,
+                        _guard_device_count(
+                            None, _cached_inference_devices(), tensor_parallel = True
+                        ),
+                    )
+                # Plan built with the same extra arguments, else gpu_bytes and kv_bytes in one response disagree.
+                _cfg = _cached_estimate_config(repo_id, quant, None, False)
+                if _cfg is not None and _cfg is not _ESTIMATE_NOT_ON_DISK:
+                    _cfg = _localized_estimate_config(_cfg, path)
+                    _b = _gguf_memory_breakdown(
+                        _cfg,
+                        path,
+                        n_ctx = 0 if _ctx_was_omitted else n_ctx,
+                        speculative_type = speculative_type,
+                        n_parallel = n_parallel,
+                        cache_type_kv = cache_type_kv,
+                        ctx_checkpoints = ctx_checkpoints,
+                        disable_vision = disable_vision,
+                        spec_draft_n_max = spec_draft_n_max,
+                        spec_draft_cache_type = spec_draft_cache_type,
+                        n_batch = n_batch,
+                        n_ubatch = n_ubatch,
+                        # Pass the resolved split: a raw toggle would be re-resolved back into tensor mode.
+                        tensor_parallel = _effective_tp,
+                        n_devices = _planner_devices,
+                        llama_extra_args = _planner_extras,
+                    )
+                    if _b is not None:
+                        # Keep a real zero (LLAMA_ARG_DEVICE=none means CPU-only).
+                        planner_gpu = int(_b.gpu_bytes)
+                        planner_compute = int(_b.compute_bytes) or None
+                        planner_total = int(_b.total_bytes) or None
+                        planner_unsized = bool(_b.drafter_kv_unsized)
+                        _floor = _gguf_memory_breakdown(
+                            _cfg,
+                            path,
+                            n_ctx = _MIN_PRICED_CONTEXT,
+                            speculative_type = speculative_type,
+                            n_parallel = n_parallel,
+                            cache_type_kv = cache_type_kv,
+                            ctx_checkpoints = ctx_checkpoints,
+                            disable_vision = disable_vision,
+                            spec_draft_n_max = spec_draft_n_max,
+                            spec_draft_cache_type = spec_draft_cache_type,
+                            n_batch = n_batch,
+                            n_ubatch = n_ubatch,
+                            tensor_parallel = _effective_tp,
+                            n_devices = _planner_devices,
+                            llama_extra_args = _planner_extras,
+                        )
+                        if _floor is not None:
+                            planner_floor = min(int(_floor.gpu_bytes), planner_gpu)
+            except Exception as e:
+                logger.debug(f"planner breakdown failed for '{repo_id}' {quant}: {e}")
+
+            # Built via MemoryEstimate so this route and /inference/estimate-memory can't drift.
+            _estimate = build_memory_estimate(
+                _b if _b is not None else EMPTY_BREAKDOWN,
+                quant_file_bytes = weights_bytes or 0,
+                native_context = be._context_length,
+                gpu_floor_bytes = planner_floor,
+                context_is_pinned = _context_is_pinned,
+                inherited_device_pin = _inherited_device_pin,
+                spec_unpriced = spec_unpriced or planner_unsized,
+                # Pass to the constructor: Pydantic doesn't validate post-construction assignment.
+                gpu_bytes = planner_gpu,
+                compute_bytes = planner_compute,
+                total_bytes = planner_total,
+                n_ctx = int(n_ctx),
+            )
+            return project_kv_cache_estimate(
+                _estimate,
+                kv_bytes = int(kv) if kv else None,
+                spec_bytes = int(spec) if spec else None,
+                spec_fixed_bytes = spec_fixed if spec else None,
+                projector_bytes = projector or None,
+                # Host-heap share, already included in kv_bytes.
+                kv_checkpoint_bytes = kv_checkpoint or None,
+            )
+        except Exception as e:
+            logger.debug(f"kv-cache-estimate failed for '{repo_id}' {quant}: {e}")
+            return null
+
+    return await asyncio.to_thread(_estimate)
+
+
+@router.get("/gguf-variants", response_model = GgufVariantsResponse)
+async def get_gguf_variants(
+    repo_id: str = Query(
+        ..., description = "HuggingFace repo ID (e.g. 'unsloth/gemma-3-4b-it-GGUF')"
+    ),
+    prefer_local_cache: bool = False,
+    offline: bool = False,
+    local_path: Optional[str] = None,
+    hf_token: Optional[str] = Query(None, description = "HuggingFace token for private repos"),
+    include_cache_locations: bool = False,
+    hf_token_header: HfTokenArg = Depends(get_request_hf_token),
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """List GGUF quantization variants for a HF repo or local directory."""
+    # Resolve before the access check: the handle matches no allowlist entry.
+    repo_id = resolve_host_path_reference(repo_id) or repo_id
+    local_path = resolve_host_path_reference(local_path) or local_path
+    from hub.services.models import gguf_variants as hub_gguf_variants
+
+    if account_access.managed_account():
+        await hub_gguf_variants.listing_thread(
+            offline,
+            account_access.require_model_access,
+            repo_id,
+            **({"offline": True} if offline else {}),
+        )
+    try:
+        hf_token = _resolve_hub_token(hf_token_header, hf_token)
+
+        answer = await hub_gguf_variants.get_gguf_variants_answer(
+            repo_id,
+            prefer_local_cache = prefer_local_cache,
+            offline = offline,
+            local_path = local_path,
+            include_cache_locations = include_cache_locations,
+            hf_token = hf_token,
+        )
+        context_model = (
+            answer.context_source
+            or hub_gguf_variants.pinned_snapshot_for_request(repo_id, local_path)
+            or repo_id
+        )
+        # Reading a bare repo id walks every local cache; skip it when unauthorized.
+        if not answer.cache_authorized and not is_local_path(context_model):
+            context_model = None
+        variant_sources = getattr(answer, "variant_context_sources", None) or {}
+
+        read_models = [
+            model for model in dict.fromkeys([context_model, *variant_sources.values()]) if model
+        ]
+        context_values = await asyncio.gather(
+            *(
+                _read_native_context_length_bounded(model, is_local_path(model))
+                for model in read_models
+            )
+        )
+        context_lengths = dict(zip(read_models, context_values))
+
+        response = GgufVariantsResponse.model_validate(answer.response, from_attributes = True)
+        response.context_length = context_lengths.get(context_model)
+        for v in response.variants:
+            v.context_length = context_lengths.get(
+                variant_sources.get(v.quant.lower(), context_model)
+            )
+            v.download_size_bytes = v.download_size_bytes or v.size_bytes
+        return redact_host_paths(response, via_api_key = via_api_key)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error listing GGUF variants for '{repo_id}': {e}", exc_info = True)
+        raise HTTPException(
+            status_code = 500,
+            detail = "Failed to list GGUF variants",
+        )
+
+
+@router.get("/gguf-download-progress")
+async def get_gguf_download_progress(
+    repo_id: str = Query(..., description = "HuggingFace repo ID"),
+    variant: str = Query("", description = "Quantization variant (e.g. UD-TQ1_0)"),
+    expected_bytes: int = Query(0, description = "Expected total download size in bytes"),
+    engram_precision: str = Query(
+        "", max_length = 32, description = "Standalone Engram table the load fetches, if any"
+    ),
+    hf_token: HfTokenArg = Depends(get_request_hf_token),
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """Compatibility route backed by the shared multi-cache progress service."""
+    from hub.services.models import downloads
+    return redact_host_paths(
+        await downloads.get_gguf_download_progress_response(
+            repo_id,
+            variant = variant,
+            expected_bytes = expected_bytes,
+            hf_token = hf_token,
+            engram_precision = engram_precision.strip(),
+        ),
+        via_api_key = via_api_key,
+    )
+
+
+def _resolve_hf_cache_realpath(repo_dir: Path) -> Optional[str]:
+    from hub.utils import inventory_scan as hf_cache_scan
+    return hf_cache_scan.resolve_hf_cache_realpath(repo_dir)
+
+
+@router.get("/download-progress")
+async def get_download_progress(
+    repo_id: str = Query(..., description = "HuggingFace repo ID"),
+    mlx_load: bool = Query(False),
+    hf_token: HfTokenArg = Depends(get_request_hf_token),
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """Compatibility route backed by the shared multi-cache progress service. The payload names
+    the cache directory it measured, so it takes the caller class like its ``/api/hub`` twin."""
+    from hub.services.models import downloads
+    return redact_host_paths(
+        await downloads.get_download_progress_response(
+            repo_id, hf_token = hf_token, mlx_load = mlx_load
+        ),
+        via_api_key = via_api_key,
+    )
+
+
+def _repo_in_any_hf_cache(model_name: str) -> bool:
+    from utils.paths import resolve_cached_repo_id_case
+
+    dirname = f"models--{resolve_cached_repo_id_case(model_name).replace('/', '--')}"
+    dirname_lower = dirname.lower()
+    from hub.utils.hf_cache_state import hf_cache_roots
+
+    candidates = hf_cache_roots()
+    # Discard deletes case-insensitively across all caches, so check every cache.
+    for cache in candidates:
+        try:
+            if (cache / dirname).exists():
+                return True
+            if cache.is_dir():
+                for entry in cache.iterdir():
+                    if entry.name.lower() == dirname_lower and entry.is_dir():
+                        return True
+        except Exception:
+            continue
+    return False
+
+
+def _all_hf_cache_scans():
+    """An unreadable auxiliary cache is skipped, not fatal."""
+    from hub.utils.inventory_scan import all_hf_cache_scans
+    return all_hf_cache_scans()
+
+
+def _is_gguf_filename(name: str) -> bool:
+    return name.lower().endswith(".gguf")
+
+
+def _is_mmproj_filename(name: str) -> bool:
+    """Keep consistent with utils.models.model_config._is_mmproj."""
+    return "mmproj" in name.lower()
+
+
+def _is_main_gguf_filename(name: str) -> bool:
+    """Pass a snapshot-relative path to catch MTP/ drafter copies too."""
+    return (
+        _is_gguf_filename(name)
+        and not _is_mmproj_filename(name)
+        and not _is_mtp_drafter(name)
+        and not _is_imatrix_path(name)
+    )
+
+
+def _recovered_repo_is_unusable_by_repo_id(repo_info) -> bool:
+    from hub.utils.inventory_scan import recovered_repo_is_unusable_by_repo_id as impl
+    return impl(repo_info)
+
+
+def _repo_id_will_not_resolve(repo_cache_dir: Path) -> bool:
+    from hub.utils.inventory_scan import repo_id_will_not_resolve as impl
+    return impl(repo_cache_dir)
+
+
+def _default_ref_offers_no_whole_quant(repo_cache_dir: Path) -> bool:
+    """No caller here; kept because it was importable."""
+    from hub.utils.inventory_scan import default_ref_offers_no_whole_quant as impl
+    return impl(repo_cache_dir)
+
+
+def _gguf_copy_is_usable(repo_info, load_id: Optional[str], active_root: Optional[Path]) -> bool:
+    if load_id:
+        return True
+    if active_root is None:
+        return False
+    try:
+        repo_path = Path(repo_info.repo_path)
+        if repo_path.parent.resolve(strict = False) != active_root:
+            return False
+        ref_snapshot = _default_ref_snapshot(repo_path)
+        return ref_snapshot is not None and snapshot_has_complete_variants(str(ref_snapshot))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _snapshot_has_gguf_projector(snapshot: str) -> bool:
+    from hub.utils.inventory_scan import snapshot_has_gguf_projector as impl
+    return impl(Path(snapshot))
+
+
+def _cached_files(repo_info) -> list:
+    return [f for rev in getattr(repo_info, "revisions", ()) or () for f in cached_repo_files(rev)]
+
+
+def cached_repo_files(revision) -> list:
+    from hub.services.models.cache_inventory import cached_repo_files as impl
+    return impl(revision)
+
+
+def _cached_repo_file_name(file_obj) -> str:
+    """huggingface_hub's bare file_name cannot tell an MTP/ drafter from a quant."""
+    from hub.services.models.cache_inventory import _cached_repo_file_name as impl
+    return impl(file_obj)
+
+
+def _main_variant_gguf_label(rel_path: str) -> Optional[str]:
+    name = rel_path.rsplit("/", 1)[-1]
+    if not _is_main_gguf_filename(name):
+        return None
+    if _is_mtp_drafter(rel_path):
+        return None
+    label = _extract_quant_label(rel_path)
+    if _is_big_endian_gguf_path(rel_path, label):
+        return None
+    return label
+
+
+def _one_shard_family_of(entries: list) -> list:
+    if len(entries) < 2:
+        return list(entries)
+    from hub.utils.gguf import gguf_shard_set
+
+    families: dict[tuple[str, int], list] = {}
+    for entry in entries:
+        families.setdefault(gguf_shard_set(entry[0]), []).append(entry)
+    if len(families) < 2:
+        return list(entries)
+    return min(families.values(), key = lambda group: min(e[0] for e in group))
+
+
+def _main_variant_rank(rel_path: str, want: str) -> Optional[int]:
+    from hub.utils.gguf import gguf_variant_family, is_qualified_gguf_variant_key
+    from utils.models.model_config import _gguf_variant_key
+
+    label = _main_variant_gguf_label(rel_path)
+    if label is None:
+        return None
+    key = _gguf_variant_key(rel_path)
+    # a second same-quant build in a custom folder is keyed by its family (#13926)
+    want_family = gguf_variant_family(want) if want.lower().endswith(".gguf") else want
+    if _variant_keys_match(key, want) or (
+        gguf_variant_family(rel_path).casefold() == want_family.strip().casefold()
+    ):
+        return 0
+    if is_qualified_gguf_variant_key(key) and "/" not in key.replace("\\", "/"):
+        return None
+    return 1 if _normalized_quant_label(label) == _normalized_quant_label(want) else None
+
+
+def _variant_keys_match(key: str, want: str) -> bool:
+    from hub.utils.gguf import is_qualified_gguf_variant_key
+    if is_qualified_gguf_variant_key(key) or is_qualified_gguf_variant_key(want):
+        return key.strip().lower() == want.strip().lower()
+    return _normalized_quant_label(key) == _normalized_quant_label(want)
+
+
+def _normalized_quant_label(label: str) -> str:
+    return label.lower().replace("-", "").replace("_", "")
+
+
+def _repo_has_mmproj(repo_info) -> bool:
+    return any(
+        _is_mmproj_filename(f.file_name)
+        for revision in repo_info.revisions
+        for f in cached_repo_files(revision)
+    )
+
+
+def _cached_gguf_row_has_vision(repo_info, load_id: Optional[str]) -> bool:
+    """Judge per snapshot: a split quant may be in a subdirectory, the projector at the root."""
+    if load_id:
+        return _snapshot_has_gguf_projector(load_id)
+    if not _repo_has_mmproj(repo_info):
+        return False
+    try:
+        from hub.utils.gguf import iter_snapshots_preferring_whole, list_local_gguf_variants
+
+        # Stay in this copy's cache root; a load never reaches a duplicate in another root.
+        root = Path(repo_info.repo_path).parent
+        for snapshot in iter_snapshots_preferring_whole(repo_info.repo_id, None, root = root):
+            variants, has_vision = list_local_gguf_variants(str(snapshot))
+            if variants:
+                return bool(has_vision)
+    except Exception:
+        pass
+    # Nothing on disk to load, so the row describes the repo rather than a copy of it.
+    return True
+
+
+def _iter_gguf_paths(root: Path, deadline: Optional[float] = None):
+    from hub.services.models.common import _iter_gguf_paths as iter_paths
+    yield from iter_paths(root, deadline)
+
+
+def _repo_gguf_size_bytes(repo_info) -> int:
+    unique_blobs: dict[str, int] = {}
+    for revision in repo_info.revisions:
+        rev_id = getattr(revision, "commit_hash", None) or str(id(revision))
+        for f in cached_repo_files(revision):
+            name = _cached_repo_file_name(f)
+            if _is_main_gguf_filename(name):
+                from hub.services.models.cache_inventory import _blob_key
+                unique_blobs[_blob_key(f, f"{rev_id}:{name}")] = f.size_on_disk or 0
+    return sum(unique_blobs.values())
+
+
+def _repo_has_gguf_files(repo_info) -> bool:
+    return _repo_gguf_size_bytes(repo_info) > 0
+
+
+def _blob_mtime(f) -> float:
+    ts = getattr(f, "blob_last_modified", None)
+    if isinstance(ts, (int, float)) and ts > 0:
+        return float(ts)
+    blob_path = getattr(f, "blob_path", None)
+    if blob_path:
+        try:
+            return float(Path(blob_path).stat().st_mtime)
+        except OSError:
+            pass
+    return 0.0
+
+
+def _repo_gguf_last_modified(repo_info) -> float:
+    latest = 0.0
+    for revision in repo_info.revisions:
+        for f in cached_repo_files(revision):
+            if _is_main_gguf_filename(_cached_repo_file_name(f)):
+                latest = max(latest, _blob_mtime(f))
+    return latest
+
+
+def snapshot_variants_all_complete(snapshot: str) -> bool:
+    from hub.utils import inventory_scan
+    return inventory_scan.snapshot_variants_all_complete(snapshot)
+
+
+def snapshot_has_complete_variants(snapshot: str) -> bool:
+    from hub.utils import inventory_scan
+    return inventory_scan.snapshot_has_complete_variants(snapshot)
+
+
+def _repo_gguf_load_id(repo_info, active_root: Optional[Path]) -> Optional[str]:
+    """None when the id works or no snapshot is recorded; the repo dir itself is not loadable."""
+    from hub.utils.hf_cache_state import snapshot_selection_key
+
+    repo_path = getattr(repo_info, "repo_path", None)
+    if repo_path is None or active_root is None:
+        return None
+    try:
+        if repo_path.parent.resolve(strict = False) == active_root:
+            ref_snapshot = _default_ref_snapshot(repo_path)
+            if ref_snapshot is not None and snapshot_has_complete_variants(str(ref_snapshot)):
+                return None
+    except (OSError, RuntimeError, ValueError):
+        pass
+    # Shared selection key, so this route and the /gguf-variants lister name one snapshot.
+    candidates = [
+        Path(snapshot)
+        for revision in repo_info.revisions
+        if (snapshot := getattr(revision, "snapshot_path", None)) is not None
+        and any(
+            _is_main_gguf_filename(_cached_repo_file_name(f)) for f in cached_repo_files(revision)
+        )
+    ]
+    candidates.sort(key = snapshot_selection_key, reverse = True)
+    # Newest first, skipping any holding no whole quant, else a torn download beats a loadable one.
+    for snapshot in candidates:
+        if snapshot_has_complete_variants(str(snapshot)):
+            return str(snapshot)
+    # A partial path fails on load, while the repo id fetches missing shards.
+    return None
+
+
+def _preferred_gguf_copy(
+    rows: dict, ranks: dict, key: str, candidate: tuple[bool, bool], size: int
+) -> bool:
+    existing = rows.get(key)
+    if existing is None:
+        return True
+    kept = ranks.get(key, (True, True))
+    if candidate[0] != kept[0]:
+        return candidate[0]
+    if candidate[1] != kept[1]:
+        return candidate[1]
+    return size > int(existing.get("size_bytes") or 0)
+
+
+@router.get("/cached-gguf")
+async def list_cached_gguf(
+    current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """List GGUF repos downloaded to HF cache, legacy Unsloth cache, and HF default cache."""
+    try:
+        # Off the loop: the filter can probe the Hub per ungranted repo.
+        return redact_host_paths(
+            {"cached": await asyncio.to_thread(cached_gguf_rows)}, via_api_key = via_api_key
+        )
+    except Exception as e:
+        logger.error("Error listing cached GGUF repos: %s", scrub_paths(e), exc_info = True)
+        return {"cached": []}
+
+
+@in_scan_memo
+def cached_gguf_rows(cache_scans = None) -> list[dict]:
+    if cache_scans is None:
+        cache_scans = _all_hf_cache_scans()
+    try:
+        active_root = _resolve_hf_cache_dir().resolve(strict = False)
+    except Exception:
+        active_root = None
+
+    seen_lower: dict[str, dict] = {}
+    seen_rank: dict[str, tuple[bool, bool]] = {}
+    for hf_cache in cache_scans:
+        for repo_info in hf_cache.repos:
+            try:
+                if repo_info.repo_type != "model":
+                    continue
+                repo_id = repo_info.repo_id
+                # The snapshot path lets the config check hide custom Whisper checkpoints too.
+                if _is_hidden_model(repo_id, str(repo_info.repo_path)):
+                    continue
+                total_size = _repo_gguf_size_bytes(repo_info)
+                if total_size == 0:
+                    continue
+                key = repo_id.lower()
+                existing = seen_lower.get(key)
+                last_modified = _repo_gguf_last_modified(repo_info)
+                load_id = _repo_gguf_load_id(repo_info, active_root)
+                selected = (
+                    Path(load_id) if load_id else _default_ref_snapshot(Path(repo_info.repo_path))
+                )
+                rank = (
+                    _gguf_copy_is_usable(repo_info, load_id, active_root),
+                    active_root is not None
+                    and Path(repo_info.repo_path).parent.resolve(strict = False) == active_root,
+                )
+                if _preferred_gguf_copy(seen_lower, seen_rank, key, rank, total_size):
+                    row = {
+                        "repo_id": repo_id,
+                        "size_bytes": total_size,
+                        "cache_path": str(repo_info.repo_path),
+                        "has_vision": _cached_gguf_row_has_vision(repo_info, load_id),
+                        "task": _repo_gguf_task(repo_info, selected),
+                    }
+                    if load_id:
+                        row["load_id"] = load_id
+                    if not rank[0]:
+                        row["partial"] = True
+                    lm = max(last_modified, (existing or {}).get("last_modified", 0.0))
+                    if lm > 0:
+                        row["last_modified"] = lm
+                    seen_lower[key] = row
+                    seen_rank[key] = rank
+                elif last_modified > existing.get("last_modified", 0.0):
+                    existing["last_modified"] = last_modified
+            except Exception as e:
+                repo_label = getattr(repo_info, "repo_id", "<unknown>")
+                logger.warning(f"Skipping cached GGUF repo {repo_label}: {e}")
+                continue
+    return account_access.filter_model_rows(
+        sorted(
+            seen_lower.values(),
+            key = lambda c: (-(c.get("last_modified") or 0.0), c["repo_id"].lower()),
+        )
+    )
+
+
+def _repo_pipeline_missing_denoiser(repo_info, selected: Optional[Path] = None) -> bool:
+    from hub.utils import inventory_scan as hf_cache_scan
+    if selected is not None:
+        return hf_cache_scan.snapshot_pipeline_missing_denoiser(selected)
+    return hf_cache_scan.repo_pipeline_missing_denoiser(repo_info)
+
+
+def _cached_repo_partial(
+    repo_id: str,
+    repo_cache_dir: Optional[Path] = None,
+    snapshot_dir: Optional[Path] = None,
+) -> bool:
+    """Without repo_cache_dir and snapshot_dir, a newer partial revision flags this copy."""
+    try:
+        from hub.utils.inventory_scan import is_snapshot_partial
+        return bool(is_snapshot_partial("model", repo_id, repo_cache_dir, snapshot_dir))
+    except Exception:  # noqa: BLE001 -- never fail the listing over a partial probe
+        return False
+
+
+@router.get("/cached-models", response_model = CachedModelsResponse)
+async def list_cached_models(
+    current_subject: str = Depends(get_current_subject),
+    hf_token: HfTokenArg = Depends(get_request_hf_token),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """List non-GGUF model repos downloaded to HF cache, legacy Unsloth cache, and HF default cache."""
+    try:
+        # Off the loop: the filter can probe the Hub per ungranted repo.
+        return redact_host_paths(
+            {"cached": await asyncio.to_thread(cached_model_rows)}, via_api_key = via_api_key
+        )
+    except Exception as e:
+        logger.error("Error listing cached models: %s", scrub_paths(e), exc_info = True)
+        return {"cached": []}
+
+
+# Row gate only; broader than the prefix rule since legacy diffusers ship diffusion_pytorch_model.bin.
+_NON_GGUF_WEIGHT_EXTENSIONS = (".safetensors", ".bin")
+
+
+def _snapshot_can_serve_a_load(snapshot: Path) -> bool:
+    """Check contents, not mtime: a partial fetch can be newer than a complete snapshot."""
+    if _is_diffusers_pipeline_dir(snapshot):
+        from core.inference.media_locality import _pipeline_components_present
+        from hub.utils.inventory_scan import snapshot_pipeline_missing_denoiser
+        return _pipeline_components_present(snapshot) and not snapshot_pipeline_missing_denoiser(
+            snapshot
+        )
+    return _is_model_directory(snapshot) and not _snapshot_payload_is_torn(snapshot)
+
+
+def _snapshot_payload_is_torn(snapshot: Optional[Path]) -> bool:
+    from hub.utils.inventory_scan import _snapshot_cannot_serve_its_payload
+    return _snapshot_cannot_serve_its_payload(snapshot)
+
+
+def _default_ref_snapshot(repo_cache_dir: Path) -> Optional[Path]:
+    from hub.utils.inventory_scan import default_ref_snapshot
+    return default_ref_snapshot(repo_cache_dir)
+
+
+def _repo_model_snapshots(repo_info) -> list:
+    from hub.utils.hf_cache_state import snapshot_selection_key
+
+    candidates = [
+        Path(snapshot)
+        for revision in getattr(repo_info, "revisions", ()) or ()
+        if (snapshot := getattr(revision, "snapshot_path", None)) is not None
+    ]
+    candidates.sort(key = snapshot_selection_key, reverse = True)
+    return candidates
+
+
+def _repo_is_reachable_by_id(repo_path: Path, active_root: Path, loadable: Optional[Path]) -> bool:
+    """A bare id follows refs/main, which can name a half-fetched snapshot."""
+    try:
+        if repo_path.parent.resolve(strict = False) != active_root:
+            return False
+        if _repo_id_will_not_resolve(repo_path):
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if loadable is None:
+        return True
+    # huggingface_hub writes refs/<rev> only if rev != commit, so no refs/main is unresolvable.
+    ref_snapshot = _default_ref_snapshot(repo_path)
+    return ref_snapshot is not None and _snapshot_can_serve_a_load(ref_snapshot)
+
+
+def _repo_model_selection(
+    repo_info, active_root: Optional[Path]
+) -> tuple[Optional[Path], Optional[str]]:
+    """One revision answers every field, so a stale older one cannot speak for the row."""
+    repo_path = getattr(repo_info, "repo_path", None)
+    if repo_path is None or active_root is None:
+        return None, None
+    usable = []
+    for snapshot in _repo_model_snapshots(repo_info):
+        try:
+            if snapshot.is_dir():
+                usable.append(snapshot)
+        except OSError:
+            continue
+    loadable = next((s for s in usable if _snapshot_can_serve_a_load(s)), None)
+    if _repo_is_reachable_by_id(Path(repo_path), active_root, loadable):
+        return _default_ref_snapshot(Path(repo_path)) or loadable, None
+    # With no servable snapshot, still pin the newest dir rather than drop it.
+    selected = loadable or (usable[0] if usable else None)
+    return selected, (str(selected) if selected else None)
+
+
+def _repo_model_load_id(repo_info, active_root: Optional[Path]) -> Optional[str]:
+    return _repo_model_selection(repo_info, active_root)[1]
+
+
+def _repo_model_format(repo_info, selected: Optional[Path] = None) -> Optional[str]:
+    for snapshot in [selected] if selected is not None else _repo_model_snapshots(repo_info):
+        try:
+            if (snapshot / "adapter_config.json").is_file():
+                return "adapter"
+        except OSError:
+            continue
+    return None
+
+
+def _repo_model_can_chat(repo_info, selected: Optional[Path] = None) -> Optional[bool]:
+    """False for encoder-only repos (embedding, CLIP, ViT), else None so unknowns are never hidden."""
+    from hub.services.models.common import _local_transformers_can_chat, _read_local_json_object
+
+    ordered = _repo_model_snapshots(repo_info)
+    if selected is not None:
+        verdict = _local_transformers_can_chat(selected)
+        if verdict is not None or _read_local_json_object(selected / "config.json"):
+            return verdict
+        ordered = [s for s in ordered if s != selected]
+    for snapshot in ordered:
+        verdict = _local_transformers_can_chat(snapshot)
+        if verdict is not None:
+            return verdict
+    return None
+
+
+def _repo_hosts_artifacts(repo_id: str) -> bool:
+    try:
+        from core.inference.diffusion_families import mirror_hosts_artifacts
+        return mirror_hosts_artifacts(repo_id)
+    except Exception:  # noqa: BLE001 -- no table means no artifact mirrors
+        return False
+
+
+@in_scan_memo
+def cached_model_rows(cache_scans = None) -> list[dict]:
+    _WEIGHT_EXTENSIONS = _NON_GGUF_WEIGHT_EXTENSIONS
+    if cache_scans is None:
+        cache_scans = _all_hf_cache_scans()
+    try:
+        active_root = _resolve_hf_cache_dir().resolve(strict = False)
+    except Exception:
+        active_root = None
+
+    seen_lower: dict[str, dict] = {}
+    cache_scans = list(cache_scans)
+    # Spans every cache root: an artifact mirror's GGUF and diffusers folders may sit in different roots.
+    try:
+        from hub.services.models.cache_inventory import _artifact_gguf_repo_ids
+        artifact_gguf_keys = _artifact_gguf_repo_ids(cache_scans)
+    except Exception:  # noqa: BLE001 -- no table means no artifact mirrors
+        artifact_gguf_keys = set()
+    for hf_cache in cache_scans:
+        for repo_info in hf_cache.repos:
+            try:
+                if repo_info.repo_type != "model":
+                    continue
+                repo_id = repo_info.repo_id
+                if _is_hidden_model(repo_id, str(repo_info.repo_path)):
+                    continue
+                if _repo_has_gguf_files(repo_info):
+                    continue
+                # GGUF in another root: list these folders as its companion, never as a single-file or pipeline pick.
+                cross_root_folders = repo_id.lower() in artifact_gguf_keys
+                selected, model_load_id = _repo_model_selection(repo_info, active_root)
+                if _recovered_repo_is_unusable_by_repo_id(repo_info):
+                    if not (
+                        model_load_id is not None
+                        and selected is not None
+                        and _snapshot_can_serve_a_load(selected)
+                    ):
+                        continue
+                from hub.services.models.cache_inventory import repo_unique_size_bytes
+
+                total_size = repo_unique_size_bytes(repo_info)
+                if total_size == 0:
+                    continue
+                weight_files = [
+                    f for f in _cached_files(repo_info) if f.file_name.endswith(_WEIGHT_EXTENSIONS)
+                ]
+                if not weight_files:
+                    continue
+                last_modified = max(
+                    (_blob_mtime(f) for f in weight_files),
+                    default = 0.0,
+                )
+                key = repo_id.lower()
+                existing = seen_lower.get(key)
+                # FP8 artifact mirrors list as root checkpoints; a pipeline pick of the repo itself is refused.
+                artifact_checkpoint = _repo_hosts_artifacts(repo_id) and not cross_root_folders
+                is_partial = _cached_repo_partial(repo_id, Path(repo_info.repo_path), selected) or (
+                    not artifact_checkpoint
+                    and _repo_pipeline_missing_denoiser(repo_info, selected)
+                    # A cached prequant supplies the denoiser only for loads by repo id, not pinned snapshot paths.
+                    and not (
+                        model_load_id is None
+                        and cached_hosted_files_are_the_model(repo_id, selected)
+                    )
+                )
+                # A partial copy in one cache root must not shadow a complete copy in another.
+                if existing is None or (not is_partial, total_size) > (
+                    not bool(existing.get("partial")),
+                    existing["size_bytes"],
+                ):
+                    row_task = _cached_repo_task(repo_info, selected)
+                    is_diffusers = _repo_is_diffusers(repo_info, selected)
+                    has_pipeline_index = not artifact_checkpoint and _repo_has_pipeline_index(
+                        repo_info, selected
+                    )
+                    row = {
+                        "repo_id": repo_id,
+                        "size_bytes": total_size,
+                        "task": row_task,
+                    }
+                    pipeline_artifact_kind = (
+                        None if artifact_checkpoint else _diffusers_pipeline_artifact_kind(selected)
+                    )
+                    if pipeline_artifact_kind is not None:
+                        row["artifact_kind"] = pipeline_artifact_kind
+                    # Pin a copy its bare id cannot reach.
+                    if row_task is None and pipeline_artifact_kind is not None:
+                        row["load_id"] = str(selected)
+                    elif model_load_id:
+                        row["load_id"] = model_load_id
+                    model_format = _repo_model_format(repo_info, selected)
+                    if model_format:
+                        row["model_format"] = model_format
+                    if _repo_model_can_chat(repo_info, selected) is False:
+                        row["can_chat"] = False
+                    # A None task is shared with chat repos, so unloadable diffusion repos need can_chat False.
+                    if is_diffusers:
+                        row["diffusers"] = True
+                    if is_partial:
+                        row["partial"] = True
+                    # Companions are listed for deletion; the flag stops pickers loading them.
+                    if _is_sd_cpp_companion_repo(repo_id) or cross_root_folders:
+                        row["companion"] = True
+                    # No pipeline index: loadable only via from_single_file.
+                    if row["task"] is not None and not has_pipeline_index:
+                        row["single_file"] = True
+                    lm = max(last_modified, (existing or {}).get("last_modified", 0.0))
+                    if lm > 0:
+                        row["last_modified"] = lm
+                    seen_lower[key] = row
+                elif last_modified > existing.get("last_modified", 0.0):
+                    existing["last_modified"] = last_modified
+            except Exception as e:
+                repo_label = getattr(repo_info, "repo_id", "<unknown>")
+                logger.warning(f"Skipping cached model repo {repo_label}: {e}")
+                continue
+
+    return account_access.filter_model_rows(
+        sorted(
+            seen_lower.values(),
+            key = lambda c: (-(c.get("last_modified") or 0.0), c["repo_id"].lower()),
+        )
+    )
+
+
+def _loaded_id_matches_repo(loaded_id: str, repo_id: str) -> bool:
+    """ "/"-boundary aware: a loaded org/model-2512 must not block deleting org/model."""
+    rid = repo_id.lower()
+    lid = loaded_id.lower()
+    return lid == rid or lid.startswith(f"{rid}/")
+
+
+@router.delete("/delete-cached")
+async def delete_cached_model(
+    repo_id: str = Body(...),
+    variant: Optional[str] = Body(None),
+    cache_path: Optional[str] = Body(None),
+    hf_token: HfTokenArg = Depends(get_request_hf_token),
+    current_subject: str = Depends(get_current_subject),
+):
+    """Compatibility route backed by the shared multi-cache deletion service."""
+    account_access.require_installation_owner()
+    from hub.services.models import deletion
+
+    # API-key callers can only name a copy by reference; omitting it acts on the active root.
+    return await deletion.delete_cached_model_response(
+        repo_id, variant, hf_token, resolve_host_path_reference(cache_path) or cache_path
+    )
+
+
+def _resolve_cached_model_path(
+    repo_id: str,
+    variant: Optional[str],
+    cache_root: Optional[Path] = None,
+) -> Path:
+    """Paths come only from the HF cache scan, so callers cannot probe arbitrary paths."""
+
+    cache_scans = _all_hf_cache_scans()
+
+    matching_repos = []
+    for hf_cache in cache_scans:
+        for repo_info in hf_cache.repos:
+            if repo_info.repo_type != "model":
+                continue
+            if repo_info.repo_id.lower() != repo_id.lower():
+                continue
+            if cache_root is not None and _cache_root_of(repo_info.repo_path) != cache_root:
+                continue
+            matching_repos.append(repo_info)
+    if not matching_repos:
+        raise HTTPException(status_code = 404, detail = "Model not found in cache")
+
+    if variant:
+        from hub.utils.gguf_sources import cached_gguf_sources
+
+        source = cached_gguf_sources(repo_id).get(variant.strip().lower())
+        if source is not None and (
+            cache_root is None or _cache_root_of(source.cache_path) == cache_root
+        ):
+            path = source.snapshot / source.variant.filename
+            if path.is_file():
+                return path
+        want = (variant or "").strip()
+        candidate_revisions = sorted(
+            (rev for repo_info in matching_repos for rev in repo_info.revisions),
+            key = lambda rev: getattr(rev, "last_modified", 0) or 0,
+            reverse = True,
+        )
+        for rev in candidate_revisions:
+            snapshot = getattr(rev, "snapshot_path", None)
+            ranked: dict[int, list[tuple[str, Path]]] = {0: [], 1: []}
+            for f in rev.files:
+                p = Path(f.file_path)
+                rel = f.file_name
+                if snapshot:
+                    try:
+                        rel = p.relative_to(snapshot).as_posix()
+                    except ValueError:
+                        pass
+                rank = _main_variant_rank(rel, want)
+                if rank is None:
+                    continue
+                if is_appledouble_metadata(p):
+                    continue
+                if p.exists() or p.is_symlink():
+                    ranked[rank].append((rel, p))
+            # Exact keys win; the legacy label spelling is only a fallback.
+            matches = ranked[0] or ranked[1]
+            if matches:
+                # Path-sorted so a sharded quant yields its first split.
+                return sorted(matches, key = lambda m: m[0].lower())[0][1]
+        raise HTTPException(
+            status_code = 404,
+            detail = f"Variant {variant} not found in cache for {repo_id}",
+        )
+
+    def repo_size(repo_info) -> int:
+        gguf_size = _repo_gguf_size_bytes(repo_info)
+        if gguf_size > 0:
+            return gguf_size
+        return sum(
+            (getattr(f, "size_on_disk", None) or 0)
+            for rev in repo_info.revisions
+            for f in rev.files
+        )
+
+    def repo_last_modified(repo_info) -> float:
+        return max(
+            (getattr(rev, "last_modified", 0) or 0 for rev in repo_info.revisions),
+            default = 0,
+        )
+
+    target_repo = max(
+        matching_repos,
+        key = lambda repo_info: (repo_size(repo_info), repo_last_modified(repo_info)),
+    )
+
+    revisions = sorted(
+        (rev for rev in target_repo.revisions if getattr(rev, "snapshot_path", None)),
+        key = lambda rev: getattr(rev, "last_modified", 0) or 0,
+        reverse = True,
+    )
+    for rev in revisions:
+        p = Path(rev.snapshot_path)
+        if p.exists():
+            return p
+    p = Path(target_repo.repo_path)
+    if p.exists():
+        return p
+    raise HTTPException(status_code = 404, detail = "Cached model path not found")
+
+
+def _cache_root_of(repo_path) -> Path:
+    return Path(repo_path).parent.resolve(strict = False)
+
+
+def _resolve_cached_path_for_row(
+    repo_id: str,
+    variant: Optional[str],
+    cache_path: Optional[str] = None,
+) -> Path:
+    """``_resolve_cached_model_path`` for a picker row id. An audio.cpp umbrella folder row resolves
+    to its own variant's file, or without a variant to its folder, never the repo's snapshot root."""
+    from core.inference.audio_cpp_models import cached_folder_target, folder_snapshot_dir
+    from hub.utils.hf_cache_state import scoped_delete_root
+
+    folder = cached_folder_target(repo_id, variant)
+    if folder is None and not _is_valid_repo_id(repo_id):
+        raise HTTPException(status_code = 400, detail = "Invalid repo_id format")
+    if folder is None and variant is None:
+        from hub.services.models.cache_inventory import artifact_mirror_delete_id
+        repo_id = artifact_mirror_delete_id(repo_id, cache_path) or repo_id
+    cache_root = None
+    if cache_path:
+        cache_root = scoped_delete_root("model", folder[0] if folder else repo_id, cache_path)
+        if cache_root is None:
+            raise HTTPException(status_code = 400, detail = "Invalid cache_path")
+    if folder is None:
+        return _resolve_cached_model_path(repo_id, variant, cache_root)
+    umbrella, keys = folder
+    if not keys:
+        raise HTTPException(status_code = 404, detail = "Model not found in cache")
+    if variant:
+        return _resolve_cached_model_path(umbrella, keys[0], cache_root)
+    path = folder_snapshot_dir(repo_id, cache_root)
+    if path is None:
+        raise HTTPException(status_code = 404, detail = "Cached model path not found")
+    return path
+
+
+class CachedModelPathResponse(BaseModel):
+    path: str
+    is_dir: bool
+
+
+@router.get("/cached-model-path", response_model = CachedModelPathResponse)
+async def get_cached_model_path(
+    repo_id: str = Query(..., description = "HuggingFace repo ID"),
+    variant: str = Query("", description = "Quantization variant (empty for whole repo)"),
+    current_subject: str = Depends(get_current_subject),
+):
+    """Absolute on-disk path of a cached repo or one of its GGUF variants."""
+    if account_access.managed_account():
+        await asyncio.to_thread(account_access.require_model_access, repo_id)
+    path = await asyncio.to_thread(_resolve_cached_path_for_row, repo_id, variant.strip() or None)
+    return {"path": str(path), "is_dir": path.is_dir()}
+
+
+@router.post("/reveal-cached-model")
+async def reveal_cached_model(
+    repo_id: str = Body(...),
+    variant: Optional[str] = Body(None),
+    cache_path: Optional[str] = Body(None),
+    current_subject: str = Depends(get_current_subject),
+):
+    """Reveal a cached repo (or one GGUF variant's file) in the OS file manager."""
+    account_access.require_installation_owner()
+    if account_access.managed_account():
+        await asyncio.to_thread(account_access.require_model_access, repo_id)
+    from utils.paths.path_utils import reveal_in_file_manager
+
+    variant = (variant or "").strip() or None
+    path = await asyncio.to_thread(
+        _resolve_cached_path_for_row,
+        repo_id,
+        variant,
+        resolve_host_path_reference(cache_path) or cache_path,
+    )
+    try:
+        await asyncio.to_thread(reveal_in_file_manager, path)
+    except Exception as e:
+        logger.error(f"Failed to reveal {path}: {e}")
+        raise HTTPException(status_code = 500, detail = "Failed to open file manager")
+    return {"status": "ok", "path": str(path)}
+
+
+@router.get("/checkpoints", response_model = CheckpointListResponse)
+async def list_checkpoints(
+    outputs_dir: str = Query(
+        default = str(outputs_root()),
+        description = "Directory to scan for checkpoints",
+    ),
+    current_subject: str = Depends(get_current_subject),
+):
+    """List checkpoints in the outputs directory.
+
+    Scans the outputs folder for training runs and their checkpoints.
+    """
+    outputs_dir = account_access.private_directory(outputs_dir, "outputs")
+    try:
+        resolved_outputs_dir = str(resolve_output_dir(outputs_dir))
+        # Reads every checkpoint's trainer_state.json: keep it off the event loop.
+        raw_models = await asyncio.to_thread(
+            scan_checkpoints, outputs_dir = resolved_outputs_dir, include_decision = True
+        )
+
+        models = [
+            ModelCheckpoints(
+                name = model_name,
+                checkpoints = [
+                    CheckpointInfo(display_name = display_name, path = path, loss = loss)
+                    for display_name, path, loss in checkpoints
+                ],
+                base_model = metadata.get("base_model"),
+                peft_type = metadata.get("peft_type"),
+                lora_rank = metadata.get("lora_rank"),
+                adapter_params = metadata.get("adapter_params"),
+                adapter_bytes = metadata.get("adapter_bytes"),
+                is_quantized = metadata.get("is_quantized", False),
+                adapter_features = metadata.get("adapter_features"),
+                gguf_base = metadata.get("gguf_base"),
+                qat_scheme = metadata.get("qat_scheme"),
+            )
+            for model_name, checkpoints, metadata in raw_models
+        ]
+
+        return CheckpointListResponse(
+            outputs_dir = resolved_outputs_dir,
+            models = models,
+        )
+    except Exception as e:
+        raise log_and_http_error(
+            e,
+            500,
+            "Failed to list checkpoints",
+            event = "models.list_checkpoints_failed",
+            log = logger,
+        )
+
+
+# Failures aren't cached, so they can recover.
+_EXPORT_SIZE_CACHE: dict[object, tuple[int, int, str]] = {}
+
+
+def _is_sizable_local_path(model: str) -> bool:
+    """Checks containment lexically before any filesystem access, then again after resolving symlinks."""
+    from utils.paths import outputs_root, exports_root, studio_root
+    from utils.paths.storage_roots import cache_root
+
+    def _lexical(p: str) -> str:
+        return os.path.normpath(os.path.abspath(os.path.expanduser(p)))
+
+    raw_roots = [studio_root(), outputs_root(), exports_root(), cache_root()]
+    roots = []
+    for root in raw_roots:
+        try:
+            roots.append(_lexical(str(root)))
+        except (OSError, RuntimeError, ValueError):
+            continue
+
+    try:
+        candidate = _lexical(model)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for root in roots:
+        if candidate == root or candidate.startswith(root + os.sep):
+            try:
+                # Inside by name only: resolve symlinks and check again before touching the file.
+                real = os.path.realpath(candidate)
+            except (OSError, RuntimeError, ValueError):
+                return False
+            for raw in raw_roots:
+                try:
+                    real_root = os.path.realpath(str(raw))
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if real == real_root or real.startswith(real_root + os.sep):
+                    return os.path.exists(real)
+            return False
+    return False
+
+
+def _export_size_cached(
+    model: str, hf_token: Optional[str]
+) -> tuple[Optional[int], Optional[int], str]:
+    """Blocking I/O: call off-thread."""
+    # Keyed per managed account: a relative model name is private to a workspace.
+    cache_key = (
+        (account_access.current_account_id(), model) if account_access.managed_account() else model
+    )
+    cached = _EXPORT_SIZE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        from utils.hardware.hardware import (
+            _resolve_model_identifier_for_gpu_estimate,
+            estimate_fp16_model_size_bytes,
+        )
+
+        # Re-validate the adapter's base so a crafted adapter can't escape the roots.
+        if is_local_path(model):
+            base = _resolve_model_identifier_for_gpu_estimate(model, hf_token = hf_token)
+            if is_local_path(base) and not _is_sizable_local_path(base):
+                return None, None, "unavailable"
+
+        fp16_bytes, source = estimate_fp16_model_size_bytes(model, hf_token = hf_token)
+        if not fp16_bytes or fp16_bytes <= 0:
+            return None, None, source or "unavailable"
+        result = (int(fp16_bytes), int(fp16_bytes) // 2, source)
+        _EXPORT_SIZE_CACHE[cache_key] = result
+        return result
+    except Exception as e:
+        logger.warning("Could not estimate export size for '%s': %s", model, e)
+        return None, None, "unavailable"
+
+
+@router.get("/export-size", response_model = ExportSizeResponse)
+async def get_export_size(
+    model: str = Query(..., description = "Base model id or local model path to size"),
+    hf_token: Optional[str] = Header(None, alias = "X-HF-Token"),
+    current_subject: str = Depends(get_current_subject),
+):
+    """Estimate a model's fp16/bf16-equivalent size for the Export page.
+
+    Returns nulls with HTTP 200 when the size can't be determined. The HF token
+    (for gated repos) comes from the X-HF-Token header so it never hits URLs/logs.
+    """
+    from hub.utils.host_paths import restore_inventory_handles
+    from models.inference import resolve_inventory_handle
+
+    model = resolve_inventory_handle(model)
+    await _require_model_access_or_caller_token(model, _normalize_hf_token(hf_token))
+    if is_local_path(model):
+        if not _is_sizable_local_path(model):
+            return ExportSizeResponse(
+                model = restore_inventory_handles(model),
+                fp16_bytes = None,
+                total_params = None,
+                source = "unavailable",
+            )
+        resolved = model
+    else:
+        resolved = resolve_cached_repo_id_case(model)
+    fp16_bytes, total_params, source = await asyncio.to_thread(
+        _export_size_cached, resolved, hf_token
+    )
+    return ExportSizeResponse(
+        model = restore_inventory_handles(resolved),
+        fp16_bytes = fp16_bytes,
+        total_params = total_params,
+        source = source,
+    )

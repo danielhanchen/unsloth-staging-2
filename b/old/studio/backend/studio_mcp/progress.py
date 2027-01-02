@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import time
+from typing import Any, Awaitable, Callable, Optional, TypeVar
+
+HEARTBEAT_S = 2.0
+NOTE_TTL_S = 3 * HEARTBEAT_S
+
+_Fn = TypeVar("_Fn", bound = Callable[..., Awaitable[Any]])
+
+
+class _Relay:
+    """Stands in for the tool's ctx. MCP progress may only go up, so the tool's own reports (a download fraction) become the heartbeat's message instead of going out themselves."""
+
+    def __init__(self, ctx: Any) -> None:
+        self._ctx = ctx
+        self._note: Optional[str] = None
+        self._note_at = 0.0
+
+    async def report_progress(
+        self,
+        progress: float,
+        total: Optional[float] = None,
+        message: Optional[str] = None,
+    ) -> None:
+        percent = f" {100 * progress / total:.0f}%" if total else ""
+        self._note = f"{message or 'Working'}{percent}"
+        self._note_at = time.monotonic()
+
+    @property
+    def note(self) -> Optional[str]:
+        if time.monotonic() - self._note_at > NOTE_TTL_S:
+            return None
+        return self._note
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ctx, name)
+
+
+async def _beat(ctx: Any, relay: _Relay, label: str, started: float) -> None:
+    last = 0.0
+    while True:
+        await asyncio.sleep(HEARTBEAT_S)
+        elapsed = max(round(time.monotonic() - started, 1), last + 0.1)
+        last = elapsed
+        note = f": {relay.note}" if relay.note else ""
+        try:
+            await ctx.report_progress(elapsed, None, f"{label}{note}, {elapsed:.0f} s")
+        except Exception:
+            pass
+
+
+def with_heartbeat(label: str) -> Callable[[_Fn], _Fn]:
+    def decorate(fn: _Fn) -> _Fn:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            ctx = kwargs.get("ctx")
+            if ctx is None:
+                return await fn(*args, **kwargs)
+            relay = _Relay(ctx)
+            beat = asyncio.create_task(_beat(ctx, relay, label, time.monotonic()))
+            try:
+                return await fn(*args, **{**kwargs, "ctx": relay})
+            finally:
+                beat.cancel()
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorate

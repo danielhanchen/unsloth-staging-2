@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import ast
+import os
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from utils import process_lifetime, torch_device_probe
+
+
+# prctl PR_SET_DUMPABLE stops a SIGSEGV core; a piped core_pattern ignores RLIMIT_CORE.
+_SUPPRESS_CORE = (
+    "import ctypes\n"
+    "try:\n"
+    "    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0\n"
+    "except Exception:\n"
+    "    pass\n"
+)
+_CRASHING_SCRIPT = _SUPPRESS_CORE + "ctypes.string_at(0)\n"
+
+
+@pytest.fixture(autouse = True)
+def _fresh_probe(monkeypatch):
+    monkeypatch.setenv(torch_device_probe.DISABLE_ENV_VAR, "0")
+    monkeypatch.setattr(process_lifetime, "adopt_pid", lambda _pid: None)
+    monkeypatch.setattr(process_lifetime, "forget_pid", lambda _pid: None)
+    torch_device_probe.device_can_allocate.cache_clear()
+    yield
+    torch_device_probe.device_can_allocate.cache_clear()
+
+
+class _FakeProcess:
+    def __init__(
+        self,
+        *,
+        returncode = 0,
+        stderr = "",
+        timeouts = 0,
+    ):
+        self.returncode = returncode
+        self.pid = 4242
+        self.stderr = stderr
+        self.timeouts = timeouts
+        self.calls: list[str] = []
+
+    def communicate(self, timeout = None):
+        self.calls.append("communicate")
+        if self.timeouts:
+            self.timeouts -= 1
+            raise subprocess.TimeoutExpired("probe", timeout or 0)
+        return None, self.stderr
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def kill(self):
+        self.calls.append("kill")
+
+    def wait(self):
+        self.calls.append("wait")
+
+
+def _patch_popen(
+    monkeypatch,
+    process,
+    calls = None,
+):
+    def _popen(argv, **kwargs):
+        if calls is not None:
+            calls.append((argv, kwargs))
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", _popen)
+
+
+def _run_script(monkeypatch, script):
+    monkeypatch.setattr(torch_device_probe, "_PROBE_SCRIPT", script)
+
+
+def test_probe_script_is_valid_python():
+    compile(torch_device_probe._PROBE_SCRIPT, "<probe>", "exec")
+
+
+def test_probe_script_initializes_blas_and_synchronizes():
+    script = torch_device_probe._PROBE_SCRIPT
+    assert "torch.ones" in script
+    assert "tensor @ tensor" in script
+    assert ".item()" in script
+
+
+def test_child_that_crashes_marks_the_device_unusable(monkeypatch):
+    _run_script(monkeypatch, _CRASHING_SCRIPT)
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_clean_child_marks_the_device_usable(monkeypatch):
+    _run_script(monkeypatch, "pass")
+    assert torch_device_probe.device_can_allocate("cuda") is True
+
+
+def test_child_raising_an_exception_does_not_condemn_the_device(monkeypatch):
+    _run_script(monkeypatch, "raise RuntimeError('no torch here')")
+    assert torch_device_probe.device_can_allocate("cuda") is True
+
+
+def test_hung_child_marks_the_device_unusable(monkeypatch):
+    _run_script(monkeypatch, "import time; time.sleep(30)")
+    monkeypatch.setattr(torch_device_probe, "PROBE_TIMEOUT_SECONDS", 1.0)
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_unspawnable_probe_does_not_claim_the_accelerator_works(monkeypatch):
+    def _no_spawn(*_args, **_kwargs):
+        raise OSError("fork failed")
+
+    monkeypatch.setattr(subprocess, "Popen", _no_spawn)
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_an_unrunnable_probe_still_leaves_cpu_available(monkeypatch):
+    # CPU cannot fault a GPU driver, so a probe that never ran says nothing against it.
+    def _no_spawn(*_args, **_kwargs):
+        raise OSError("fork failed")
+
+    monkeypatch.setattr(subprocess, "Popen", _no_spawn)
+    assert torch_device_probe.device_can_allocate("cpu") is True
+
+
+def test_unreadable_probe_result_cleans_up_and_does_not_claim_the_device_works(monkeypatch):
+    process = _FakeProcess()
+
+    def _broken_communicate(timeout = None):
+        raise OSError("pipe failed")
+
+    process.communicate = _broken_communicate
+    _patch_popen(monkeypatch, process)
+
+    assert torch_device_probe.device_can_allocate("cuda") is False
+    assert "terminate" in process.calls
+
+
+def test_a_read_failure_during_teardown_does_not_escape(monkeypatch):
+    process = _FakeProcess(returncode = None, timeouts = 1)
+    reaped = threading.Event()
+    process.wait = lambda: reaped.set()
+    original = process.communicate
+
+    def _fail_after_first(timeout = None):
+        try:
+            return original(timeout = timeout)
+        finally:
+            process.communicate = _boom
+
+    def _boom(timeout = None):
+        process.calls.append("communicate")
+        raise OSError("pipe failed")
+
+    process.communicate = _fail_after_first
+    _patch_popen(monkeypatch, process)
+
+    assert torch_device_probe.device_can_allocate("cuda") is False
+    assert reaped.wait(timeout = 5), "unconfirmed child was never handed to the reaper"
+
+
+def test_result_is_cached_per_device(monkeypatch):
+    calls: list = []
+    _patch_popen(monkeypatch, _FakeProcess(), calls)
+
+    assert torch_device_probe.device_can_allocate("cuda") is True
+    assert torch_device_probe.device_can_allocate("cuda") is True
+    assert torch_device_probe.device_can_allocate("cpu") is True
+    assert [call[0][-2] for call in calls] == ["cuda", "cpu"]
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+        "HSA_OVERRIDE_GFX_VERSION",
+        # The probe runs on Intel XPU too, so its selectors must invalidate the cache.
+        "ZE_AFFINITY_MASK",
+        "ONEAPI_DEVICE_SELECTOR",
+    ],
+)
+def test_device_identity_change_invalidates_cache(monkeypatch, variable):
+    calls: list = []
+    _patch_popen(monkeypatch, _FakeProcess(), calls)
+    monkeypatch.delenv(variable, raising = False)
+
+    assert torch_device_probe.device_can_allocate("cuda") is True
+    monkeypatch.setenv(variable, "changed")
+    assert torch_device_probe.device_can_allocate("cuda") is True
+    assert len(calls) == 2
+
+
+def test_every_visibility_mask_hardware_honours_is_part_of_the_cache_key():
+    source = Path(torch_device_probe.__file__).with_name("hardware") / "hardware.py"
+    tree = ast.parse(source.read_text(encoding = "utf-8"))
+    masks = {
+        node.value
+        for function in ast.walk(tree)
+        if isinstance(function, ast.FunctionDef) and function.name == "_rocm_visibility_mask_active"
+        for node in ast.walk(function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.isupper()
+    }
+
+    assert masks, "hardware._rocm_visibility_mask_active no longer lists its variables"
+    assert masks <= set(torch_device_probe._DEVICE_IDENTITY_ENV_VARS)
+
+
+def test_disable_env_var_skips_the_child(monkeypatch):
+    def _no_spawn(*_args, **_kwargs):
+        raise AssertionError("probe spawned despite opt-out")
+
+    monkeypatch.setenv(torch_device_probe.DISABLE_ENV_VAR, "1")
+    monkeypatch.setattr(subprocess, "Popen", _no_spawn)
+    assert torch_device_probe.device_can_allocate("cuda") is True
+
+
+def test_child_uses_selected_device_without_preexec(monkeypatch):
+    calls: list = []
+    _patch_popen(monkeypatch, _FakeProcess(), calls)
+
+    assert torch_device_probe.device_can_allocate("xpu") is True
+    argv, kwargs = calls[0]
+    assert argv[0] == sys.executable
+    assert argv[-2] == "xpu"
+    assert "preexec_fn" not in kwargs
+
+
+def test_a_child_that_hit_its_own_deadline_is_a_failed_probe(monkeypatch):
+    monkeypatch.setattr(torch_device_probe.os, "name", "posix")
+    _patch_popen(monkeypatch, _FakeProcess(returncode = -torch_device_probe._SIGALRM_NUMBER))
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_the_windows_watchdog_status_is_a_failed_probe(monkeypatch):
+    monkeypatch.setattr(torch_device_probe.os, "name", "nt")
+    _patch_popen(monkeypatch, _FakeProcess(returncode = torch_device_probe._WATCHDOG_EXIT_STATUS))
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_a_windows_crt_abort_is_a_failed_probe(monkeypatch):
+    # A native abort() on Windows exits with plain status 3, not an NTSTATUS.
+    monkeypatch.setattr(torch_device_probe.os, "name", "nt")
+    _patch_popen(
+        monkeypatch,
+        _FakeProcess(returncode = torch_device_probe._WINDOWS_ABORT_EXIT_STATUS),
+    )
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_the_abort_status_is_read_as_a_crash_only_on_windows(monkeypatch):
+    monkeypatch.setattr(torch_device_probe.os, "name", "posix")
+    assert (
+        torch_device_probe._died_by_signal(torch_device_probe._WINDOWS_ABORT_EXIT_STATUS) is False
+    )
+
+
+def test_the_abort_status_matches_the_one_llama_cpp_already_uses():
+    source = Path(torch_device_probe.__file__).parents[1] / "core" / "inference" / "llama_cpp.py"
+    tree = ast.parse(source.read_text(encoding = "utf-8"))
+    (function,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_is_abort_exit"
+    ]
+    statuses = {
+        node.value
+        for node in ast.walk(function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int)
+    }
+    assert statuses == {torch_device_probe._WINDOWS_ABORT_EXIT_STATUS}
+
+
+def test_the_windows_watchdog_uses_the_status_the_parent_looks_for(monkeypatch):
+    assert (
+        f"os._exit({torch_device_probe._WATCHDOG_EXIT_STATUS})" in torch_device_probe._PROBE_SCRIPT
+    )
+
+
+def test_the_child_deadline_does_not_depend_on_the_gil(monkeypatch):
+    # A threading.Timer needs the GIL, which a hung native call never releases.
+    script = torch_device_probe._PROBE_SCRIPT
+    assert "signal.alarm" in script
+    assert script.index("signal.alarm") < script.index("import torch")
+    assert "threading.Timer" in script
+
+
+def test_the_kernel_enforces_the_child_deadline():
+    if not hasattr(signal, "alarm"):
+        pytest.skip("POSIX only")
+    done = subprocess.run(
+        [sys.executable, "-c", "import signal, time; signal.alarm(1); time.sleep(30)"],
+        capture_output = True,
+        timeout = 60,
+    )
+    assert done.returncode == -int(signal.SIGALRM)
+
+
+def test_an_inherited_sigalrm_disposition_cannot_disarm_the_deadline():
+    # exec keeps an inherited SIG_IGN and blocked mask, so the child restores SIGALRM itself.
+    if not hasattr(signal, "alarm"):
+        pytest.skip("POSIX only")
+    prologue = torch_device_probe._PROBE_SCRIPT.split("if sys.platform")[0]
+    child = prologue + "\nimport time\ntime.sleep(30)\n"
+    hostile = (
+        "import os, signal, sys\n"
+        "signal.signal(signal.SIGALRM, signal.SIG_IGN)\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})\n"
+        "os.execv(sys.executable, [sys.executable, '-c', sys.argv[1], 'cpu', '1'])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", hostile, child],
+        capture_output = True,
+        timeout = 60,
+    )
+    assert done.returncode == -int(signal.SIGALRM)
+
+
+def test_child_has_its_own_deadline(monkeypatch):
+    calls: list = []
+    _patch_popen(monkeypatch, _FakeProcess(), calls)
+
+    torch_device_probe.device_can_allocate("cuda")
+    argv = calls[0][0]
+    assert float(argv[-1]) > torch_device_probe.PROBE_TIMEOUT_SECONDS
+    script = argv[2]
+    assert script.index("threading.Timer") < script.index("import torch")
+    assert "daemon = True" in script
+    assert "os._exit" in script
+
+
+def test_child_is_tracked_until_it_exits(monkeypatch):
+    adopted: list[int] = []
+    forgotten: list[int] = []
+    monkeypatch.setattr(process_lifetime, "adopt_pid", adopted.append)
+    monkeypatch.setattr(process_lifetime, "forget_pid", forgotten.append)
+    process = _FakeProcess()
+    _patch_popen(monkeypatch, process)
+
+    torch_device_probe.device_can_allocate("cuda")
+    assert adopted == [process.pid]
+    assert forgotten == [process.pid]
+
+
+def test_timeout_escalates_and_reaps_a_survivor(monkeypatch):
+    forgotten: list[int] = []
+    monkeypatch.setattr(process_lifetime, "forget_pid", forgotten.append)
+    process = _FakeProcess(returncode = None, timeouts = 3)
+    reaped = threading.Event()
+
+    def _wait():
+        process.calls.append("wait")
+        reaped.set()
+
+    process.wait = _wait
+    _patch_popen(monkeypatch, process)
+
+    assert torch_device_probe.device_can_allocate("cuda") is False
+    assert process.calls[:5] == ["communicate", "terminate", "communicate", "kill", "communicate"]
+    assert reaped.wait(timeout = 5)
+    for _ in range(50):
+        if forgotten:
+            break
+        threading.Event().wait(0.02)
+    assert forgotten == [process.pid]
+
+
+def test_timeout_that_terminates_does_not_kill(monkeypatch):
+    process = _FakeProcess(returncode = -int(signal.SIGTERM), timeouts = 1)
+    _patch_popen(monkeypatch, process)
+
+    assert torch_device_probe.device_can_allocate("cuda") is False
+    assert "terminate" in process.calls
+    assert "kill" not in process.calls
+
+
+def test_windows_child_registers_rocm_dll_directories_before_torch(monkeypatch, tmp_path):
+    rocm_bin = tmp_path / "rocm" / "bin"
+    rocm_bin.mkdir(parents = True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("HIP_PATH", str(tmp_path / "rocm"))
+    calls: list = []
+    _patch_popen(monkeypatch, _FakeProcess(), calls)
+
+    torch_device_probe.device_can_allocate("cuda")
+    argv, kwargs = calls[0]
+    assert str(rocm_bin) in kwargs["env"][torch_device_probe.ROCM_DLL_DIRS_ENV_VAR]
+    assert argv[2].index("add_dll_directory") < argv[2].index("import torch")
+
+
+def test_windows_rocm_directories_use_numeric_version_order(monkeypatch, tmp_path):
+    for version in ("6.3", "10.0", "7.0"):
+        (tmp_path / "AMD" / "ROCm" / version / "bin").mkdir(parents = True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.delenv("HIP_PATH", raising = False)
+    monkeypatch.delenv("ROCM_PATH", raising = False)
+
+    found = torch_device_probe._rocm_dll_directories()
+    assert [Path(path).parent.name for path in found] == ["10.0", "7.0", "6.3"]
+
+
+@pytest.mark.parametrize(
+    "returncode, on_windows, expected",
+    [
+        (-11, False, True),
+        (-6, False, True),
+        # Killed externally says nothing about the device.
+        (-9, False, False),
+        (-15, False, False),
+        (-2, False, False),
+        (0, False, False),
+        (1, False, False),
+        (3221225477, True, True),
+        (3221226505, True, True),
+        (1, True, False),
+        (3221225477, False, False),
+    ],
+)
+def test_died_by_signal(monkeypatch, returncode, on_windows, expected):
+    monkeypatch.setattr(torch_device_probe.os, "name", "nt" if on_windows else "posix")
+    assert torch_device_probe._died_by_signal(returncode) is expected
+
+
+@pytest.mark.parametrize("killer", [9, 15, 1])
+def test_a_killed_probe_is_not_a_pass_for_an_accelerator(monkeypatch, killer):
+    # A cgroup OOM on import must not lead to a larger load.
+    monkeypatch.setattr(torch_device_probe.os, "name", "posix")
+    _patch_popen(monkeypatch, _FakeProcess(returncode = -killer))
+    assert torch_device_probe.device_can_allocate("cuda") is False
+
+
+def test_a_killed_probe_still_leaves_cpu_available(monkeypatch):
+    monkeypatch.setattr(torch_device_probe.os, "name", "posix")
+    _patch_popen(monkeypatch, _FakeProcess(returncode = -9))
+    assert torch_device_probe.device_can_allocate("cpu") is True
+
+
+def test_a_clean_child_is_still_a_pass(monkeypatch):
+    monkeypatch.setattr(torch_device_probe.os, "name", "posix")
+    _patch_popen(monkeypatch, _FakeProcess(returncode = 0))
+    assert torch_device_probe.device_can_allocate("cuda") is True
+
+
+def test_real_torch_allocates_on_cpu():
+    pytest.importorskip("torch")
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            torch_device_probe._PROBE_SCRIPT,
+            "cpu",
+            str(torch_device_probe._CHILD_SELF_LIMIT_SECONDS),
+        ],
+        capture_output = True,
+        timeout = torch_device_probe.PROBE_TIMEOUT_SECONDS,
+    )
+    assert probe.returncode == 0, probe.stderr

@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Arms declare invariance and potency; a counter that did not move reads NOT RUN, not no effect."""
+
+from __future__ import annotations
+
+import enum
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Sequence
+
+from ..scoring.schema import Measure
+
+
+class Invariance(enum.Enum):
+    EXACT = "EXACT"
+    EQUIVALENT = "EQUIVALENT"
+    DOM_CHANGING = "DOM_CHANGING"
+
+
+class ArmStatus(enum.Enum):
+    QUOTED = "QUOTED"
+    BOUND = "BOUND"  # DOM-changing but potent: an upper bound
+    VOIDED = "VOIDED"
+    NOT_RUN = "NOT_RUN"  # the treatment never happened
+    UNAVAILABLE = "UNAVAILABLE"
+
+
+@dataclass(frozen = True)
+class PotencyCounter:
+    """A removed-work counter must go down, not merely move."""
+
+    name: str
+    min_delta: float
+    direction: str = "any"
+    description: str = ""
+
+    def fired(self, before: float | None, after: float | None) -> bool:
+        if before is None or after is None:
+            return False
+        delta = float(after) - float(before)
+        if self.direction == "increase":
+            return delta >= self.min_delta
+        if self.direction == "decrease":
+            return -delta >= self.min_delta
+        return abs(delta) >= self.min_delta
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "min_delta": float(self.min_delta),
+            "direction": self.direction,
+            "description": self.description,
+        }
+
+
+@dataclass(frozen = True)
+class DeclaredDiff:
+    """Observed diff keys must equal this set, or the arm is voided."""
+
+    normaliser: str
+    keys: tuple[str, ...]
+    rationale: str = ""
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "normaliser": self.normaliser,
+            "keys": list(self.keys),
+            "rationale": self.rationale,
+        }
+
+
+@dataclass(frozen = True)
+class Arm:
+    arm_id: str
+    title: str
+    mechanism: str
+    invariance: Invariance
+    potency: PotencyCounter
+    implies_fix: str
+    kind: str = "runtime"  # "runtime" | "bundle" | "calibration" | "control" | "dose"
+    declared_diff: DeclaredDiff | None = None
+    init_script: str | None = None
+    requires_armpack: bool = False
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if self.invariance is Invariance.EQUIVALENT and self.declared_diff is None:
+            raise ValueError(
+                f"{self.arm_id}: an EQUIVALENT arm must declare its normaliser and the exact "
+                "diff it is allowed to produce"
+            )
+        if self.invariance is not Invariance.EQUIVALENT and self.declared_diff is not None:
+            raise ValueError(
+                f"{self.arm_id}: only an EQUIVALENT arm may declare a diff; an EXACT arm that "
+                "needs one is an EQUIVALENT arm that has not admitted it"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "arm_id": self.arm_id,
+            "title": self.title,
+            "mechanism": self.mechanism,
+            "invariance": self.invariance.value,
+            "kind": self.kind,
+            "implies_fix": self.implies_fix,
+            "requires_armpack": bool(self.requires_armpack),
+            "potency": self.potency.to_json(),
+            "declared_diff": self.declared_diff.to_json() if self.declared_diff else None,
+            "notes": self.notes,
+        }
+
+
+@dataclass
+class ArmOutcome:
+    arm: Arm
+    cost: Measure
+    status: ArmStatus
+    reason: str
+    digest_before: str | None = None
+    digest_after: str | None = None
+    normalised_before: str | None = None
+    normalised_after: str | None = None
+    observed_diff_keys: tuple[str, ...] = ()
+    potency_before: float | None = None
+    potency_after: float | None = None
+    potency_counters: dict[str, Any] = field(default_factory = dict)
+
+    @property
+    def quotable(self) -> bool:
+        return self.status in (ArmStatus.QUOTED, ArmStatus.BOUND)
+
+    def quote(self) -> str:
+        """A DOM-changing arm's cost is only an upper bound."""
+
+        if self.status is ArmStatus.QUOTED:
+            return self.cost.display()
+        if self.status is ArmStatus.BOUND:
+            return f"<= {self.cost.display()}"
+        if self.status is ArmStatus.NOT_RUN:
+            return f"NOT RUN ({self.reason})"
+        if self.status is ArmStatus.VOIDED:
+            return f"VOIDED ({self.reason})"
+        return f"UNAVAILABLE ({self.reason})"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "arm": self.arm.to_json(),
+            "status": self.status.value,
+            "reason": self.reason,
+            "quote": self.quote(),
+            "quotable": self.quotable,
+            "cost": self.cost.to_json(),
+            "invariance_evidence": {
+                "digest_before": self.digest_before,
+                "digest_after": self.digest_after,
+                "normalised_before": self.normalised_before,
+                "normalised_after": self.normalised_after,
+                "observed_diff_keys": list(self.observed_diff_keys),
+            },
+            "potency_evidence": {
+                "counter": self.arm.potency.name,
+                "before": self.potency_before,
+                "after": self.potency_after,
+                "fired": self.arm.potency.fired(self.potency_before, self.potency_after),
+                "potency_counters": dict(self.potency_counters),
+            },
+        }
+
+
+def judge(
+    arm: Arm,
+    *,
+    cost: Measure,
+    digest_before: str | None,
+    digest_after: str | None,
+    normalised_before: str | None = None,
+    normalised_after: str | None = None,
+    observed_diff_keys: Sequence[str] = (),
+    potency_before: float | None = None,
+    potency_after: float | None = None,
+    potency_counters: Mapping[str, Any] | None = None,
+    available: bool = True,
+    unavailable_reason: str = "",
+) -> ArmOutcome:
+    """Check invariance first so a voided arm cannot show as NOT RUN."""
+
+    counters = dict(potency_counters or {})
+
+    if not available:
+        return ArmOutcome(
+            arm = arm,
+            cost = Measure.not_attempted(cost.unit, unavailable_reason or "arm unavailable"),
+            status = ArmStatus.UNAVAILABLE,
+            reason = unavailable_reason or "arm unavailable for this build",
+            potency_counters = counters,
+        )
+
+    outcome = ArmOutcome(
+        arm = arm,
+        cost = cost,
+        status = ArmStatus.QUOTED,
+        reason = "",
+        digest_before = digest_before,
+        digest_after = digest_after,
+        normalised_before = normalised_before,
+        normalised_after = normalised_after,
+        observed_diff_keys = tuple(observed_diff_keys),
+        potency_before = potency_before,
+        potency_after = potency_after,
+        potency_counters = counters,
+    )
+
+    if arm.invariance is Invariance.EXACT:
+        if digest_before is None or digest_after is None:
+            outcome.status = ArmStatus.VOIDED
+            outcome.reason = (
+                "this arm claims EXACT invariance but no output digest was captured, so the "
+                "claim was never checked"
+            )
+            return outcome
+        if digest_before != digest_after:
+            outcome.status = ArmStatus.VOIDED
+            outcome.reason = (
+                f"claims EXACT invariance and the output digest changed "
+                f"({digest_before[:12]} -> {digest_after[:12]}). The two sides did not render "
+                "the same thing, so the difference cannot be attributed to the mechanism"
+            )
+            return outcome
+    elif arm.invariance is Invariance.EQUIVALENT:
+        declared = arm.declared_diff
+        assert declared is not None
+        if normalised_before is None or normalised_after is None:
+            outcome.status = ArmStatus.VOIDED
+            outcome.reason = (
+                "claims EQUIVALENT invariance but the normaliser produced no output, so the "
+                "equivalence was never checked"
+            )
+            return outcome
+        if normalised_before != normalised_after:
+            outcome.status = ArmStatus.VOIDED
+            outcome.reason = (
+                f"claims EQUIVALENT under normaliser {declared.normaliser!r} and the normalised "
+                "digests still differ"
+            )
+            return outcome
+        observed = tuple(sorted(set(observed_diff_keys)))
+        expected = tuple(sorted(set(declared.keys)))
+        if observed != expected:
+            extra = sorted(set(observed) - set(expected))
+            missing = sorted(set(expected) - set(observed))
+            outcome.status = ArmStatus.VOIDED
+            outcome.reason = (
+                "the observed diff is not exactly the declared diff"
+                + (f"; undeclared: {extra}" if extra else "")
+                + (f"; declared but absent: {missing}" if missing else "")
+                + ". An undeclared difference is the one nobody looked at."
+            )
+            return outcome
+
+    if not arm.potency.fired(potency_before, potency_after):
+        outcome.status = ArmStatus.NOT_RUN
+        outcome.reason = (
+            f"potency counter {arm.potency.name!r} did not move "
+            f"({potency_before} -> {potency_after}, needs {arm.potency.direction} of at least "
+            f"{arm.potency.min_delta}). The treatment was not applied, so this is not a "
+            "measurement of no effect"
+        )
+        outcome.cost = Measure.not_attempted(cost.unit, "arm did not fire")
+        return outcome
+
+    if arm.invariance is Invariance.DOM_CHANGING:
+        outcome.status = ArmStatus.BOUND
+        outcome.reason = (
+            "the arm legitimately changes the rendered output, so its cost is an upper bound on "
+            "the mechanism and not a point estimate"
+        )
+        return outcome
+
+    outcome.status = ArmStatus.QUOTED
+    outcome.reason = "invariance held and the potency counter moved"
+    return outcome
