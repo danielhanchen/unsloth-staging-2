@@ -11157,7 +11157,7 @@ def _active_gguf_intent(
     )
     # Use the roots the launch recorded, not what one snapshot holds.
     _loaded_roots = tuple(getattr(llama_backend, "_openai_gguf_companion_roots", ()) or ())
-    # Unresolved variant: do not inherit the resident file or a quant switch is ignored.
+    # Only Ollama refs inherit the resident file here, or a quant switch is ignored.
     gguf_path = source.gguf_path if is_ollama_manifest_ref(model_identifier) else None
     if model_identifier.lower().endswith(".gguf"):
         if source.gguf_lora_path:
