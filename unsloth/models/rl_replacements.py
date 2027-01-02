@@ -5974,9 +5974,10 @@ def _unsloth_vllm_shares_walks(sync):
 
 
 def _unsloth_vllm_gguf_packed(module):
-    return getattr(module, "_unsloth_gguf_packed_linear", False) and isinstance(
+    # The parameter first: nn.Module is slow to say that it lacks an attribute.
+    return isinstance(
         getattr(module, "_parameters", {}).get("weight_packed"), torch.Tensor
-    )
+    ) and getattr(module, "_unsloth_gguf_packed_linear", False)
 
 
 @_unsloth_vllm_once_per_sync
@@ -6146,16 +6147,27 @@ def _unsloth_vllm_shared_targets(model):
     return list(shared.values())
 
 
-def _unsloth_vllm_offloaded(model, meta = True):
+def _unsloth_vllm_offloaded(
+    model,
+    meta = True,
+    modules = None,
+):
     """How weights are kept off the device, or None: a sync would read the empty or meta placeholders."""
-    for module in model.modules():
-        if getattr(module, "_unsloth_block_swap", None) is not None:
+    modules = list(model.modules()) if modules is None else modules
+    for module in modules:
+        own = module.__dict__
+        if own.get("_unsloth_block_swap") is not None:
             return "block-swapped decoder layers (offload_layers)"
-        hook = getattr(module, "_hf_hook", None)
-        hooks = getattr(hook, "hooks", None) or ([hook] if hook is not None else [])
-        if any(getattr(h, "offload", False) for h in hooks):
+        hook = own.get("_hf_hook")
+        if hook is not None and any(
+            getattr(h, "offload", False) for h in getattr(hook, "hooks", None) or [hook]
+        ):
             return "CPU / disk offloaded layers (Accelerate device_map)"
-    if meta and any(param.device.type == "meta" for param in model.parameters()):
+    if meta and any(
+        param is not None and param.device.type == "meta"
+        for module in modules
+        for param in module._parameters.values()
+    ):
         return "meta (offloaded) parameters"
     return None
 
@@ -7091,17 +7103,20 @@ def _unsloth_vllm_trl_merge_unpacks(generation):
     if (
         getattr(state, "fsdp_plugin", None) is not None
         or getattr(getattr(state, "deepspeed_plugin", None), "zero_stage", 0) == 3
-        or _unsloth_vllm_offloaded(model) is not None
     ):
         return False
+    # Asked again at every sync: an answer kept from before a change would merge into packed weights.
+    modules = list(model.modules())
+    if _unsloth_vllm_offloaded(model, modules = modules) is not None:
+        return False
     fp8_classes, unpacked = _fp8_classes(), set()
-    for layer in model.modules():
+    for layer in modules:
         if not isinstance(layer, LoraLinear) or type(layer).merge is not LoraLinear.merge:
             continue
         base = layer.get_base_layer()
         if any(adapter in layer.lora_A for adapter in layer.active_adapters) and (
-            getattr(base, "_unsloth_int4_packed_linear", False)
-            or getattr(base, "_unsloth_mxfp4_packed_linear", False)
+            getattr(type(base), "_unsloth_int4_packed_linear", False)
+            or getattr(type(base), "_unsloth_mxfp4_packed_linear", False)
             or (_unsloth_vllm_gguf_packed(base) and base._parameters["weight_packed"].dim() == 2)
             or (isinstance(base, fp8_classes) and _fp8_scale_name(base) is not None)
         ):
@@ -7111,7 +7126,7 @@ def _unsloth_vllm_trl_merge_unpacks(generation):
         or param.element_size() == 1
         or type(param).__name__ in ("Params4bit", "Int8Params")
         or getattr(param, "packed_format", None) is not None
-        for module in model.modules()
+        for module in modules
         if id(module) not in unpacked
         for param in module._parameters.values()
         if param is not None

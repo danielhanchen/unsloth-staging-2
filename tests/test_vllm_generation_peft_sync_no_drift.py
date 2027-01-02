@@ -451,6 +451,92 @@ def test_real_trl_sync_of_a_base_that_the_merge_unpacks(monkeypatch, kind, targe
             torch.testing.assert_close(sent[name], tensor, rtol = 0.01, atol = 1e-4)
 
 
+def _packed_layer_without_lora():
+    from unsloth.models.mxfp4_compressed_linear import make_mxfp4_packed_linear
+    return make_mxfp4_packed_linear(64, 64)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "other adapter",
+        "same adapter name on fewer layers",
+        "LoRA layer replaced",
+        "layer added",
+        "base layer unpacked",
+        "moved to meta",
+        "offloaded",
+        "block swapped",
+        "reloaded into another engine",
+        "second model",
+    ],
+)
+@pytest.mark.parametrize("kind", ["fp8", "mxfp4", "int4"])
+def test_a_change_between_two_syncs_is_seen(kind, change):
+    """A stale "the merge unpacks it" would merge into the packed weights and change the base for good."""
+    peft = pytest.importorskip("peft")
+    from unsloth.models.rl_replacements import _unsloth_vllm_trl_merge_unpacks as unpacks
+
+    model, _ = _packed_pair(kind, ["q_proj", "o_proj"])
+    generation = types.SimpleNamespace(model = model, accelerator = None)
+    assert unpacks(generation) is True and unpacks(generation) is True
+    layers = model.base_model.model
+    before = layers.q_proj
+
+    def add_on_fewer_layers(name):
+        model.add_adapter(name, peft.LoraConfig(r = 4, target_modules = ["q_proj"]))
+        # PEFT 0.18 creates it in the float8 of an FP8 base.
+        before.lora_A[name].float()
+        before.lora_B[name].float()
+
+    if change == "other adapter":
+        add_on_fewer_layers("other")
+        assert unpacks(generation) is True
+        model.set_adapter("other")
+        undo = lambda: model.set_adapter("default")  # noqa: E731
+    elif change == "same adapter name on fewer layers":
+        model.delete_adapter("default")
+        add_on_fewer_layers("default")
+        model.set_adapter("default")
+        undo = None
+    elif change == "LoRA layer replaced":
+        layers.q_proj = _packed_layer_without_lora()
+        undo = lambda: setattr(layers, "q_proj", before)  # noqa: E731
+    elif change == "layer added":
+        layers.extra = _packed_layer_without_lora()
+        undo = lambda: delattr(layers, "extra")  # noqa: E731
+    elif change == "base layer unpacked":
+        # Every base is 16-bit now: nothing is left that the merge would unpack.
+        kept = {name: getattr(layers, name).base_layer for name in ("q_proj", "o_proj")}
+        for name in kept:
+            getattr(layers, name).base_layer = torch.nn.Linear(
+                64, 64, bias = False, dtype = torch.bfloat16
+            )
+        undo = lambda: [setattr(getattr(layers, n), "base_layer", b) for n, b in kept.items()]  # noqa: E731
+    elif change == "moved to meta":
+        before.lora_A.to("meta")
+        undo = None
+    elif change == "offloaded":
+        before._hf_hook = types.SimpleNamespace(offload = True)
+        undo = lambda: delattr(before, "_hf_hook")  # noqa: E731
+    elif change == "block swapped":
+        before._unsloth_block_swap = object()
+        undo = lambda: delattr(before, "_unsloth_block_swap")  # noqa: E731
+    elif change == "reloaded into another engine":
+        generation._unsloth_vllm_engine_quantization = "fp8"
+        undo = lambda: delattr(generation, "_unsloth_vllm_engine_quantization")  # noqa: E731
+    else:
+        other = _packed_pair(kind, ["q_proj"])[0]
+        assert unpacks(types.SimpleNamespace(model = other, accelerator = None)) is False
+        assert unpacks(generation) is True
+        generation.model = other
+        undo = lambda: setattr(generation, "model", model)  # noqa: E731
+    assert unpacks(generation) is False
+    if undo is not None:
+        undo()
+        assert unpacks(generation) is True
+
+
 @pytest.mark.parametrize("case", ["lora", "zero3", "fsdp", "4bit", "quantization_config"])
 def test_only_an_unsharded_16bit_base_is_merged_by_unsloth(monkeypatch, case):
     from unsloth.models import rl_replacements
