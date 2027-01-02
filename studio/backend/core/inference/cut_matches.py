@@ -52,17 +52,23 @@ class _Terms(dict):
         return list(chain.from_iterable(map(self.__getitem__, _TOKEN.findall(text))))
 
 
+def _items(request: str, terms_of: Callable[[str], list[str]]) -> list[tuple[list[str], set[str]]]:
+    parts = _ITEMS.split(request)[:_MAX_ITEMS]
+    parts = [request] if len(parts) < 2 else parts
+    return [(terms, set(_NAMED.findall(part))) for part in parts if (terms := terms_of(part))]
+
+
 def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]]]:
     """Per item, best first: (offset, heading, text) not wholly before begin that say more than the earlier ones."""
     request = _URL.sub(" ", request)[:_REQUEST_CHARS]
     terms_of = _Terms().of
-    parts = _ITEMS.split(request)[:_MAX_ITEMS]
-    parts = [request] if len(parts) < 2 else parts
-    asked = [(terms, set(_NAMED.findall(part))) for part in parts if (terms := terms_of(part))]
+    asked = _items(request, terms_of)
     if not asked:
         return []
     words = frozenset(term for item, _ in asked for term in item)
-    seen_named = set(_NAMED.findall(text[:begin])) if any(n for _, n in asked) else set()
+    seen_named = set(_NAMED.findall(text[:begin])) if begin and any(n for _, n in asked) else set()
+    asked = [(terms, item_named - seen_named) for terms, item_named in asked]
+    all_unseen = frozenset(name for _, unseen in asked for name in unseen)
     pairs = {pair for item, _ in asked for pair in zip(item, item[1:])}
     blocks = list(_blocks(text[: begin + _SCAN_CHARS]))
     leads = {lead for _, lead, _ in blocks}
@@ -75,33 +81,34 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
         own = terms_of(passage)
         found = Counter(term for term in (*terms_of(lead), *own) if term in words)
         close = pairs & set(zip(own, own[1:]))
-        passages.append(((offset, lead, passage), len(own), found, close))
-    held = Counter(term for _, _, found, _ in passages for term in found)
+        exact_names = (
+            all_unseen.intersection(_NAMED.findall(passage))
+            if all_unseen and offset + len(passage) > begin
+            else ()
+        )
+        passages.append(((offset, lead, passage), len(own), found, close, exact_names))
+    held = Counter(term for _, _, found, _, _ in passages for term in found)
     count = len(passages)
     rare = {term: math.log(1 + (count - n + 0.5) / (n + 0.5)) for term, n in held.items()}
-    usual = sum(length for _, length, _, _ in passages) / max(1, count) or 1
+    usual = sum(length for _, length, _, _, _ in passages) / max(1, count) or 1
 
     columns = []
-    for item, item_named in asked:
+    for item, unseen in asked:
         terms, near = frozenset(item), frozenset(zip(item, item[1:]))
-        unseen = item_named - seen_named
         shown, further = 0.0, []
-        for place, length, found, close in passages:
+        for place, length, found, close, exact_names in passages:
             flat = _K1 * (1 - _B + _B * length / usual)
             score = sum(
                 rare[t] * n * (_K1 + 1) / (n + flat) for t, n in found.items() if t in terms
             )
             score += _PAIR * sum(min(rare[a], rare[b]) for a, b in close & near)
             if place[0] + len(place[2]) > begin:
-                further.append((-score, place))
+                exact = len(unseen & exact_names) if unseen and exact_names else 0
+                further.append((-exact, -score, place))
             else:
                 shown = max(shown, score)
         columns.append(
-            [
-                place
-                for score, place in nsmallest(16, further)
-                if -score > shown or (unseen and not unseen.isdisjoint(_NAMED.findall(place[2])))
-            ]
+            [place for exact, score, place in nsmallest(16, further) if -score > shown or exact]
         )
     return columns
 
@@ -253,34 +260,32 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
     if not new:
         return ""
 
-    hits_cache: dict[str, int] = {}
-
-    def hit_count(text: str) -> int:
-        count = hits_cache.get(text)
-        if count is None:
-            count = len(new & held(text))
-            hits_cache[text] = count
-        return count
+    def tells(text: str) -> bool:
+        return not new.isdisjoint(held(text))
 
     # Only ## and deeper: a single # is mostly a comment in code.
     columns = [
-        [place for place in column if hit_count(place[2])]
-        or [place for place in column if place[1].startswith("##") and hit_count(place[1])]
+        [place for place in column if tells(place[2])]
+        or [place for place in column if place[1].startswith("##") and tells(place[1])]
         for column in _best(hidden, 0, request)
     ]
+    item_named = [new & names if has_named else set() for _, names in _items(request, terms_of)]
     most = []
-    for column in columns:
+    for column, wanted in zip(columns, item_named):
         if not column:
             most.append([])
             continue
-        named = [hit_count(passage) for _, _, passage in column]
-        top = max(named)
-        best, end = [], 0
-        for place, count in sorted(zip(column, named)):
-            if count == top and place[0] >= end:
-                best.append(place)
-                end = _under(hidden, place[0], place[0] + len(place[2]), chars)
-        most.append(sorted(best, key = column.index))
+        if wanted:
+            best, seen_ids = [], set()
+            for place in column:
+                ids = wanted.intersection(_NAMED.findall(place[2]))
+                if ids - seen_ids:
+                    best.append(place)
+                    seen_ids.update(ids)
+            if best:
+                most.append(best)
+                continue
+        most.append(column[:1])
     left, found = chars, {}
     for part in (most, columns):
         part = [

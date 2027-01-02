@@ -565,3 +565,45 @@ def test_named_regex_stays_linear_on_long_unbroken_runs():
     elapsed = time.perf_counter() - start
     assert "def red_load():" in out
     assert elapsed < 2.0, f"quadratic scan took {elapsed:.2f}s"
+
+
+def test_first_pass_preserves_top_ranked_and_named_matches_over_common_words():
+    filler = "".join(f"def fill_{i}(x):\n    return x + {i}\n\n" for i in range(120))
+    workers = "".join(
+        f"def worker_{i}(item):\n    # sleep before retry timeout\n"
+        f"    step_one(item)\n    step_two(item)\n    return {i}\n\n"
+        for i in range(20)
+    )
+    red_load = (
+        "def red_load(item):\n"
+        "    for attempt in range(3):\n"
+        "        reply = get(item, attempt)\n\n"
+        "        if reply.ok:\n"
+        "            return reply\n"
+        "    sleep(94)\n"
+        "    return item\n\n"
+    )
+    token = tools._REQUEST_TEXT.set("How long does red_load sleep before retry timeout?")
+    try:
+        out = tools._truncate(filler + workers + red_load + filler, 4000, show_end = True)
+    finally:
+        tools._REQUEST_TEXT.reset(token)
+    assert "sleep(94)" in out
+
+    workers_short = "".join(
+        f"def worker_{i}(item):\n    # sleep retry wait\n"
+        f"    step_one(item)\n    step_two(item)\n    return {i}\n\n"
+        for i in range(40)
+    )
+    cobalt = "def cobalt(item):\n    sleep(77)\n    return item\n\n"
+    blue_send = "def blue_send(item):\n    sleep(88)\n    return 5\n\n"
+    token = tools._REQUEST_TEXT.set(
+        "How long does cobalt sleep retry wait, and what does blue_send return?"
+    )
+    try:
+        out2 = tools._truncate(
+            filler + workers_short + cobalt + blue_send + filler, 4000, show_end = True
+        )
+    finally:
+        tools._REQUEST_TEXT.reset(token)
+    assert "sleep(77)" in out2 and "sleep(88)" in out2
