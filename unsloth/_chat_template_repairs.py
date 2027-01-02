@@ -144,11 +144,27 @@ _ENDS_THE_LAST_ANSWER = (
 )
 
 
+# The gpt-oss template refuses what the model itself writes: reasoning (analysis), text (commentary), then the call.
+GPT_OSS_REFUSES_TEXT_AND_REASONING = "Cannot pass both content and thinking in an assistant message"
+_GPT_OSS_REFUSAL = re.compile(
+    r"(\{%-? if message\.content and message\.thinking %\}\s*)\{\{-? raise_exception\(\""
+    + GPT_OSS_REFUSES_TEXT_AND_REASONING
+    + r"[^\"]*\"\) \}\}(?=\s*\{%-? elif message\.content and not future_final_message\.found %\})"
+)
+_GPT_OSS_WRITES_BOTH = (
+    "{%- if not future_final_message.found %}"
+    '{{- "<|start|>assistant<|channel|>analysis<|message|>" + message.thinking + "<|end|>" }}'
+    "{%- endif %}"
+    '{{- "<|start|>assistant<|channel|>commentary<|message|>" + message.content + "<|end|>" }}'
+)
+
+
 @functools.lru_cache(maxsize = 64)
 def repaired_chat_template(template):
     """Also those only a training row needs."""
     template = _reasoning_of_the_last_answer(repaired_prompt_template(template))
     template = _reasoning_field_of_trl_r1(template)
+    template = _GPT_OSS_REFUSAL.sub(lambda found: found[1] + _GPT_OSS_WRITES_BOTH, template)
     for text, repaired in _ENDS_THE_LAST_ANSWER:
         if repaired not in template:
             template = template.replace(text, repaired)

@@ -245,7 +245,7 @@ def _tool_call_form(render):
     adapted = form
     if refuses(form, any_ids):
         adapted = lambda turns: _nine_char_call_ids(form(turns))
-    # gpt-oss raises on text and thinking next to a call; transformers 5 fills in thinking itself.
+    # An unrepaired gpt-oss template raises on text and thinking next to a call. transformers 5 fills in thinking.
     if refuses(adapted, calls, content = "text", reasoning_content = "why", thinking = "why"):
         return lambda turns: adapted(_call_reasoning_in_content(turns))
     return adapted
