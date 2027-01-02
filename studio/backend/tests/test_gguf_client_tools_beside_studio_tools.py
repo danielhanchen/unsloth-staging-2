@@ -523,6 +523,100 @@ def test_count_tokens_prices_client_tools_beside_studio_tools(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("armed", [False, True])
+def test_count_tokens_prices_the_deep_research_reminder(monkeypatch, armed):
+    from core.inference.deep_research_note import DEEP_RESEARCH_NOTE
+
+    priced = []
+
+    def fake_count(_backend, messages, _system, _tools, **_kwargs):
+        priced.append(messages)
+        return 2048
+
+    monkeypatch.setattr(_CountingBackend, "count_chat_tokens", fake_count, raising = False)
+    select = inference_route._select_request_tools
+    client = _route_client(monkeypatch, _CountingBackend())
+    monkeypatch.setattr(inference_route, "_select_request_tools", select)
+    response = client.post(
+        "/chat/count_tokens", json = {**_request(stream = False), "deep_research_armed": armed}
+    )
+
+    assert response.status_code == 200, response.text
+    assert (DEEP_RESEARCH_NOTE in str(priced[0])) is armed
+
+
+def test_count_tokens_strips_tool_xml_before_deep_research_note_and_prices_under_tools(monkeypatch):
+    from core.inference.deep_research_note import DEEP_RESEARCH_NOTE
+
+    calls = []
+
+    def fake_count(_backend, candidate, _system, candidate_tools, **extra):
+        calls.append((candidate, candidate_tools))
+        text = " ".join(str(m.get("content") or "") for m in candidate)
+        if extra.get("on_prompt"):
+            extra["on_prompt"](text)
+        return len(text.split()) + (10 if candidate_tools else 0)
+
+    monkeypatch.setattr(_CountingBackend, "count_chat_tokens", fake_count, raising = False)
+    select = inference_route._select_request_tools
+    client = _route_client(monkeypatch, _CountingBackend())
+    monkeypatch.setattr(inference_route, "_select_request_tools", select)
+    response = client.post(
+        "/chat/count_tokens",
+        json = {
+            **_request(stream = False),
+            "messages": [
+                {"role": "user", "content": "First"},
+                {
+                    "role": "assistant",
+                    "content": '<tool_call>{"name":"deep_research","arguments":{}}</tool_call>',
+                },
+                {"role": "user", "content": "Short follow-up"},
+            ],
+            "deep_research_armed": True,
+            "breakdown": True,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert DEEP_RESEARCH_NOTE in calls[0][0][-1]["content"]
+    assert all(
+        DEEP_RESEARCH_NOTE not in str(m.get("content") or "")
+        for batch, tools in calls
+        if not tools
+        for m in batch
+    )
+    body = response.json()
+    assert (
+        body["breakdown"]["system"] + body["breakdown"]["tools"] + body["breakdown"]["messages"]
+        == body["input_tokens"]
+    )
+    assert body["breakdown"]["messages"] == len("First".split()) + len("Short follow-up".split())
+
+
+def test_gguf_admission_counts_deep_research_note_without_mutating_messages(monkeypatch):
+    from core.inference.deep_research_note import DEEP_RESEARCH_NOTE
+
+    reserved = []
+    orig_reserve = inference_route._reserve_counted_gguf_chat
+
+    async def fake_reserve(**kwargs):
+        reserved.append(kwargs["messages"])
+        return await orig_reserve(**kwargs)
+
+    backend = _RecordingToolBackend()
+    select = inference_route._select_request_tools
+    client = _route_client(monkeypatch, backend)
+    monkeypatch.setattr(inference_route, "_select_request_tools", select)
+    monkeypatch.setattr(inference_route, "_reserve_counted_gguf_chat", fake_reserve)
+    response = client.post(
+        "/chat/completions",
+        json = {**_request(stream = False), "deep_research_armed": True},
+    )
+    assert response.status_code == 200, response.text
+    assert reserved and DEEP_RESEARCH_NOTE in reserved[0][-1]["content"]
+    assert DEEP_RESEARCH_NOTE not in str(backend.kwargs["messages"][-1]["content"])
+
+
 @pytest.mark.parametrize("validate_before_switch", [False, True])
 def test_client_only_catalogue_needs_no_approval_channel(monkeypatch, validate_before_switch):
     monkeypatch.setattr(

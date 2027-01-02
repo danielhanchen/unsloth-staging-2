@@ -45,6 +45,7 @@ from core.inference.tool_call_parser import (
     strip_tool_markup,
 )
 from core.inference.mcp_images import append_image_turn as append_mcp_image_turn
+from core.inference.deep_research_note import note_deep_research
 from core.inference.mcp_image import note_attached_image
 
 
@@ -1597,6 +1598,8 @@ async def _stream_with_studio_tools(
     if mcp_image is not None:
         targets = await asyncio.to_thread(mcp_image_targets, sorted(_tool_names(policy.tools)))
         conversation = note_attached_image(conversation, targets)
+    if policy.max_calls > 0:
+        conversation = note_deep_research(conversation, policy.tools, run.tool_choice)
     openai_compaction: tuple[list[dict[str, Any]], str] | None = None
     resumes_partial = run.continue_final_message
     loop_mcp_image_parts: list = list(run.promoted_image_parts)

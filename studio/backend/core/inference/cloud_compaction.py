@@ -16,6 +16,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 import structlog
 
+from core.inference.deep_research_note import without_turn_notes
 from core.inference.mcp_images import without_image_notes
 from utils.account_context import current_account_id
 
@@ -364,11 +365,12 @@ def messages_digest(messages: list[dict]) -> str:
     """An edit or a different branch must not reuse a prefix's summary."""
     digest = hashlib.sha256()
     for message in messages:
+        clean = without_turn_notes(message)
         for field in (
-            str(message.get("role") or ""),
-            message_text(message),
-            _tool_call_text(message),
-            str(message.get("tool_call_id") or ""),
+            str(clean.get("role") or ""),
+            message_text(clean),
+            _tool_call_text(clean),
+            str(clean.get("tool_call_id") or ""),
         ):
             digest.update(field.encode("utf-8", errors = "replace"))
             digest.update(b"\x1f")
@@ -381,7 +383,7 @@ def render_transcript(messages: list[dict]) -> str:
     for message in messages:
         role = str(message.get("role") or "user")
         limit = _TRANSCRIPT_TOOL_CHARS if role == "tool" else _TRANSCRIPT_MESSAGE_CHARS
-        text = message_text(without_image_notes(message)).strip()
+        text = message_text(without_turn_notes(without_image_notes(message))).strip()
         if len(text) > limit:
             text = text[: limit // 2] + "\n[...]\n" + text[-limit // 2 :]
         calls = _tool_call_text(message)
@@ -811,12 +813,14 @@ def apply_summary(
     keep_ids = keep_ids or set()
     body = [m for m in messages if m.get("role") not in ("system", "developer")]
     pinned = [
-        message_text(without_image_notes(m)).strip() for m in body[:covered] if id(m) in keep_ids
+        message_text(without_turn_notes(without_image_notes(m))).strip()
+        for m in body[:covered]
+        if id(m) in keep_ids
     ]
     pins = _PINS_HEADER + "\n\n".join(p for p in pinned if p) if any(pinned) else ""
     if state and state.get("quoted_tokens"):
         said = [
-            message_text(without_image_notes(m)).strip()
+            message_text(without_turn_notes(without_image_notes(m))).strip()
             for m in body[:covered]
             if m.get("role") == "user" and id(m) not in keep_ids
         ]

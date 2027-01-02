@@ -227,11 +227,40 @@ def _is_attached_image_note(text: str) -> bool:
 
 
 def strip_attached_image_note(text: str) -> str:
+    if not text.endswith(".]"):
+        return text
     if _is_attached_image_note(text):
         return ""
-    head, separator, tail = text.rpartition(f"\n\n{IMAGE_NOTE_PREFIX}")
-    note = IMAGE_NOTE_PREFIX + tail
-    return head if separator and _is_attached_image_note(note) else text
+    for sep in ("\n\n", "\n"):
+        head, separator, tail = text.rpartition(f"{sep}{IMAGE_NOTE_PREFIX}")
+        note = IMAGE_NOTE_PREFIX + tail
+        if separator and _is_attached_image_note(note):
+            return head
+    return text
+
+
+def without_attached_image_note(message: dict) -> dict:
+    if not isinstance(message, dict) or message.get("role") not in (None, "user"):
+        return message
+    content = message.get("content")
+    if isinstance(content, str):
+        stripped = strip_attached_image_note(content)
+        return message if stripped == content else {**message, "content": stripped}
+    if not isinstance(content, list):
+        return message
+    changed = False
+    out = []
+    for part in content:
+        if isinstance(part, dict) and isinstance(part.get("text"), str):
+            text = part["text"]
+            stripped = strip_attached_image_note(text)
+            if stripped != text:
+                changed = True
+                if stripped:
+                    out.append({**part, "text": stripped})
+                continue
+        out.append(part)
+    return {**message, "content": out} if changed else message
 
 
 def note_attached_image(messages: list, targets: list[tuple[str, str]]) -> list:

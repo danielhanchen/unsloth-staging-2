@@ -12,6 +12,7 @@ import re
 import tempfile
 from typing import Optional
 
+from core.inference.deep_research_note import without_turn_notes
 from core.inference.mcp_images import without_image_notes
 from core.inference.message_content import is_injected
 
@@ -58,7 +59,8 @@ def write(
             # Recall quotes turns this file already holds.
             if role in ("system", "developer") or is_injected(message, ("conv_recall_",)):
                 continue
-            text = _text(without_image_notes(message).get("content"))
+            clean = without_turn_notes(without_image_notes(message)) if role == "user" else message
+            text = _text(clean.get("content"))
             reasoning = message.get("reasoning_content")
             reasoning = reasoning.strip() if isinstance(reasoning, str) else ""
             if reasoning and (cut is None or reasoning not in (cut.thought, original)):

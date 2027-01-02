@@ -96,14 +96,15 @@ import time
 import urllib.parse
 import urllib.request
 
+from core.inference.deep_research_note import strip_turn_notes
 from core.inference.mcp_image import (
     ATTACHED_IMAGE,
     image_input_mappings,
     image_mapping,
     public_tool,
     settle_image_call,
-    strip_attached_image_note,
 )
+from core.inference.tool_call_parser import without_loop_notice
 from core.inference.mcp_client import (
     MCP_IMAGES_SENTINEL,
     MCP_RESOURCE_TOOL,
@@ -17844,22 +17845,30 @@ def _earlier_questions(conversation: list[dict]) -> list[str]:
     return out
 
 
+def _strip_last_user_notes(text: str) -> str:
+    while True:
+        updated = strip_turn_notes(without_loop_notice(text))
+        if updated == text:
+            return strip_current_date_update_note(text)
+        text = updated
+
+
 def _last_user_text(conversation: list[dict]) -> str:
     for msg in reversed(conversation):
         if msg.get("role") != "user" or is_synthetic_image_turn(msg) or is_loop_notice(msg):
             continue
         content = _without_named_lines(msg.get("content"))
         if isinstance(content, str):
-            return strip_current_date_update_note(strip_attached_image_note(content)).strip()
+            return _strip_last_user_notes(content).strip()
         if isinstance(content, list):
             parts = [
-                strip_attached_image_note(p.get("text", ""))
+                _strip_last_user_notes(p.get("text", ""))
                 for p in content
                 if isinstance(p, dict)
                 and p.get("type") in ("text", "input_text")
                 and not _is_image_turn_note(p.get("text"))
             ]
-            return strip_current_date_update_note(" ".join(t for t in parts if t)).strip()
+            return _strip_last_user_notes(" ".join(t for t in parts if t)).strip()
         return ""
     return ""
 

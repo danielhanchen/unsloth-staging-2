@@ -4383,6 +4383,7 @@ from core.inference.external_provider import (
 )
 from core.inference import connection_api, hosted_images, remote_unsloth, remote_unsloth_images
 from core.inference.remote_unsloth import REMOTE_UNSLOTH_PROVIDER_TYPE
+from core.inference.deep_research_note import note_deep_research, without_deep_research_note
 from core.inference.media_chat_tools import ANSWER_QUESTION, MEDIA_CHAT_TOOLS
 from core.inference.external_tool_transport import OAICompatTransport
 from core.inference.sse_control_frames import (
@@ -42130,9 +42131,14 @@ async def produce_openai_chat_completions(
                 )
 
             _tool_admission_mode = "chat_tool_stream" if payload.stream else "chat_tool_nonstream"
+            _admission_messages = (
+                note_deep_research(gguf_messages, tools_to_use, payload.tool_choice)
+                if payload.max_tool_calls_per_message != 0
+                else gguf_messages
+            )
             try:
                 reservation, admission_config = await _reserve_counted_gguf_chat(
-                    messages = gguf_messages,
+                    messages = _admission_messages,
                     request = request,
                     llama_backend = llama_backend,
                     payload = payload,
@@ -53286,6 +53292,7 @@ async def _mlx_count_chat_tokens(
     _budget = getattr(payload, "max_tool_calls_per_message", None)
     _tools_to_use = None
     _none_survived = False
+    _noted_deep_research = False
     inventory = {} if payload.breakdown else None
     skill_sections = []
     if _takes_tools and (_tools_on or _mcp_on) and (_budget is None or _budget > 0):
@@ -53464,6 +53471,11 @@ async def _mlx_count_chat_tokens(
             else _msg
             for _msg in messages
         ]
+        _before_note = messages
+        messages = note_deep_research(
+            messages, _count_studio_tools, getattr(payload, "tool_choice", None)
+        )
+        _noted_deep_research = messages is not _before_note
         # The first turn renders only a forced tool (all, if the sanitizer drops it); the nudge names them all.
         _choice = getattr(payload, "tool_choice", None)
         if forced_tool_name(_choice):
@@ -53518,6 +53530,8 @@ async def _mlx_count_chat_tokens(
         instructions = system_prompt if include_system else ""
         if instructions and _tools_to_use and not tools:
             instructions = _without_tool_nudge(instructions, _nudge)
+        if _noted_deep_research and not tools:
+            count_messages = [without_deep_research_note(m) for m in count_messages]
         if omit_text:
             instructions, count_messages = _omit_context_section(
                 instructions, count_messages, omit_text
@@ -53697,6 +53711,7 @@ def _count_chat_context_tokens(
     skill_sections = (),
     inventory = None,
     branch_states = None,
+    noted_deep_research = False,
 ):
     """Returns (total, parts, rendered prompt); the last two only for a breakdown."""
     from core.inference.llama_cpp import (
@@ -53814,8 +53829,11 @@ def _count_chat_context_tokens(
         include_system = True,
         omit_text = None,
     ):
-        if include_system and not candidate_tools:
-            candidate = without_nudge(candidate)
+        if not candidate_tools:
+            if include_system:
+                candidate = without_nudge(candidate)
+            if noted_deep_research:
+                candidate = [without_deep_research_note(m) for m in candidate]
         if omit_text:
             _, candidate = _omit_context_section("", candidate, omit_text)
         return count_tokens(
@@ -54031,6 +54049,7 @@ async def chat_count_tokens(
                 status_code = 503,
                 detail = "Cannot count tokens until enabled MCP tools have been discovered.",
             )
+    _noted_deep_research = False
     if (
         not _takes_passthrough
         and llama_backend.supports_tools
@@ -54101,6 +54120,12 @@ async def chat_count_tokens(
                         auto_heal_tool_calls = _count_auto_heal,
                         enabled_tool_names = _count_history_gate,
                     ).strip()
+            if payload.max_tool_calls_per_message != 0:
+                _before_note = openai_messages
+                openai_messages = note_deep_research(
+                    openai_messages, tools_to_use, getattr(payload, "tool_choice", None)
+                )
+                _noted_deep_research = openai_messages is not _before_note
 
     if not openai_messages and not openai_tools:
         raise HTTPException(
@@ -54154,6 +54179,7 @@ async def chat_count_tokens(
             skill_sections,
             inventory,
             _count_states,
+            _noted_deep_research,
         )
     except CountAborted:
         raise HTTPException(

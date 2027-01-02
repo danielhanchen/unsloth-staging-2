@@ -673,6 +673,9 @@ def run_safetensors_tool_loop(
         messages = note_attached_image(
             messages, mcp_image_targets(_active_tool_names(studio_tools))
         )
+    if max_tool_iterations > 0:
+        from core.inference.deep_research_note import note_deep_research
+        messages = note_deep_research(messages, studio_tools, tool_choice)
     conversation = restore_replayed_tool_results(messages)
     # The caller attachment is never dropped, but replayed pictures are not exempt from the cap.
     caller_images = tuple(caller_image_indexes)

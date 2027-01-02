@@ -228,6 +228,84 @@ def test_the_token_count_of_mlx_is_of_what_is_sent(monkeypatch, over):
     assert json.loads(counted.body)["input_tokens"] == (HALF if over == 0 else 1050)
 
 
+@pytest.mark.parametrize("armed", [False, True])
+def test_the_token_count_of_mlx_has_the_deep_research_reminder(monkeypatch, armed):
+    from core.inference.deep_research_note import DEEP_RESEARCH_NOTE
+
+    backend = _other_engine(monkeypatch, "mlx")
+    monkeypatch.setattr(
+        inf, "_sf_rendered_features", lambda *_a, **_k: ({"supports_tools": True}, None)
+    )
+    counted = []
+
+    def count(messages, *_args, **_kwargs):
+        counted.append(messages)
+        return 1050, messages
+
+    monkeypatch.setattr(backend, "count_chat_tokens", count, raising = False)
+    request = ChatCountTokensRequest(
+        model = "m",
+        messages = [{"role": "user", "content": "Write a report on heat pumps."}],
+        enable_tools = True,
+        enabled_tools = [],
+        deep_research_armed = armed,
+    )
+    asyncio.run(inf._mlx_count_chat_tokens(request))
+    assert (DEEP_RESEARCH_NOTE in counted[-1][-1]["content"]) is armed
+
+
+def test_mlx_count_tokens_strips_tool_xml_first_and_attributes_note_to_tools(monkeypatch):
+    from core.inference.deep_research_note import DEEP_RESEARCH_NOTE
+
+    backend = _other_engine(monkeypatch, "mlx")
+    monkeypatch.setattr(
+        inf, "_sf_rendered_features", lambda *_a, **_k: ({"supports_tools": True}, None)
+    )
+    calls = []
+
+    def count(
+        messages,
+        system = "",
+        *,
+        tools = None,
+        **_kwargs,
+    ):
+        calls.append((messages, tools))
+        text = " ".join([system, *(str(m.get("content") or "") for m in messages)])
+        return len(text.split()) + (10 if tools else 0), messages
+
+    monkeypatch.setattr(backend, "count_chat_tokens", count, raising = False)
+    request = ChatCountTokensRequest(
+        model = "m",
+        messages = [
+            {"role": "user", "content": "First"},
+            {
+                "role": "assistant",
+                "content": '<tool_call>{"name":"deep_research","arguments":{}}</tool_call>',
+            },
+            {"role": "user", "content": "Short follow-up"},
+        ],
+        enable_tools = True,
+        enabled_tools = [],
+        deep_research_armed = True,
+        breakdown = True,
+    )
+    resp = asyncio.run(inf._mlx_count_chat_tokens(request))
+    body = json.loads(resp.body)
+    assert DEEP_RESEARCH_NOTE in calls[0][0][-1]["content"]
+    assert all(
+        DEEP_RESEARCH_NOTE not in str(m.get("content") or "")
+        for batch, tools in calls
+        if not tools
+        for m in batch
+    )
+    assert (
+        body["breakdown"]["system"] + body["breakdown"]["tools"] + body["breakdown"]["messages"]
+        == body["input_tokens"]
+    )
+    assert body["breakdown"]["messages"] == len("First".split()) + len("Short follow-up".split())
+
+
 def _with_tags(
     self,
     messages,

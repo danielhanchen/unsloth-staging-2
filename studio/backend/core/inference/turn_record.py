@@ -40,6 +40,7 @@ from core.inference.context_window import (
     source_of,
 )
 from core.inference.cut_thought import notes_alone
+from core.inference.deep_research_note import without_turn_notes
 from core.inference.instruction_pin import _FUNCTION_WORDS, LATIN, UNSPACED
 from core.inference.message_content import is_injected
 from core.inference.tool_loop_controller import is_tool_error, own_output
@@ -1292,7 +1293,7 @@ def _said(messages: list[dict], calls: bool) -> list[tuple]:
     rows = (
         (
             m.get("role"),
-            _text_of(m).strip(),
+            _text_of(without_turn_notes(m)).strip(),
             [_named(c) for c in m.get("tool_calls") or () if calls],
         )
         for m in messages

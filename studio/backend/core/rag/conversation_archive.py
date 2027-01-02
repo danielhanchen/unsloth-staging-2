@@ -24,6 +24,7 @@ from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from typing import Callable, Optional
 
+from core.inference.deep_research_note import without_turn_notes
 from core.inference.mcp_images import without_image_names, without_image_notes
 from core.inference.message_content import is_injected, with_attachments
 from storage import rag_db
@@ -189,6 +190,8 @@ def _dropped_answer_copy(message: dict) -> str:
 
 def _probe_text(message: dict) -> str:
     """Must match render_turn's order: text after a tool call flushes pending calls first."""
+    if message.get("role") in (None, "user"):
+        message = without_turn_notes(message)
     chunks: list[str] = []
     calls: list[str] = []
     texts: list[str] = []
@@ -264,6 +267,8 @@ def _render_turn(group: list[dict]) -> tuple[str, str | None]:
         role = str(message.get("role") or "")
         if role in _SKIP_ROLES:
             continue
+        if role == "user":
+            message = without_turn_notes(message)
         text = _text_of(message.get("content")).strip()
         calls = message.get("tool_calls") or []
         if not text:
@@ -3396,7 +3401,8 @@ def _transcript_records(messages):
         record = 0
         for message in _archivable(group):
             role = message["role"]
-            text = _text_of(without_image_notes(message).get("content"))
+            clean = without_turn_notes(without_image_notes(message)) if role == "user" else message
+            text = _text_of(clean.get("content"))
             if text:
                 record += 1
                 yield (

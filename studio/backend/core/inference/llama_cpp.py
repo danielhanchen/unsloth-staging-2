@@ -89046,6 +89046,7 @@ class LlamaCppBackend:
             with_shorter_copies,
         )
         from core.inference.chat_media_swap import ask_before_paid
+        from core.inference.deep_research_note import note_deep_research
         from core.inference.mcp_image import note_attached_image
 
         from state.tool_policy import (
@@ -89077,6 +89078,18 @@ class LlamaCppBackend:
             messages = note_attached_image(
                 messages, mcp_image_targets(_gguf_active_tool_names(tools))
             )
+        if max_tool_iterations > 0:
+            _studio_tools = (
+                [
+                    tool
+                    for tool in tools or ()
+                    if isinstance(tool, dict)
+                    and (tool.get("function") or {}).get("name") not in client_tool_names
+                ]
+                if client_tool_names
+                else tools
+            )
+            messages = note_deep_research(messages, _studio_tools, tool_choice)
         # Copied, so an earlier copy of an attachment can give way to a newer one below.
         conversation = [
             dict(message) if message.get("name") == "search_knowledge_base" else message
