@@ -56,3 +56,8 @@ test("menus take the export format names without the HTML renderer (marked)", ()
     "features/chat/prompt-storage/prompt-storage-dialog.tsx",
   ]);
 });
+
+test("the release notes text helpers load with the notes, not at startup", () => {
+  assert.deepEqual(staticValueImporters("@/lib/release-notes-preview"), []);
+  assert.deepEqual(staticValueImporters("@/lib/release-body-links"), []);
+});
