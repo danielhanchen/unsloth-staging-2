@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+"""Refuse a name bound twice in one scope of a Python file.
+
+Made for merges: when git splits a function into a conflict, the rest can auto-merge below it and
+leave two complete copies. That is valid Python, and ruff's rules here (E9 / F63 / F7 / F82) do not
+see it. The second copy wins silently and the first is dead code.
+
+Two checks on the AST:
+
+  1. duplicate definition -- def / async def / class / ALL_CAPS assignment bound twice as a
+     DIRECT child of the same module or class body.
+  2. duplicate import binding -- a name imported twice inside one `from x import a, a`, or
+     twice from the same module by two separate statements.
+
+Not findings:
+
+  - One definition per branch of an if/else or try/except; two copies inside ONE branch count.
+  - @typing.overload, and one accessor per kind (@x.setter, @x.deleter, @x.getter). A bare
+    @property is the FIRST binding, so two of them are a finding.
+  - Assignments that are not ALL_CAPS, and `X = frozenset(X)` style self-transforms.
+  - A DECORATED `def _`: the decorator keeps the function. An undecorated `def _` twice counts.
+  - Two implicit import bindings from different sources, as `import urllib.parse` and
+    `import urllib.request`. An explicit `as` alias bound twice is a finding.
+
+Exit codes: 0 = clean, 1 = findings, 2 = usage error.
+
+Run from repo root:
+  python3 scripts/lint_duplicate_definitions.py --self-test
+  python3 scripts/lint_duplicate_definitions.py unsloth studio        # paths or dirs
+  python3 scripts/lint_duplicate_definitions.py --before SHA --after SHA FILE.py [FILE.py ...]
+
+--before/--after scans both revisions and fails only for a finding that the diff INTRODUCED;
+older ones are printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import io
+import re
+import subprocess
+import sys
+import tokenize
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+
+
+class Finding(NamedTuple):
+    line: int
+    key: str
+    message: str
+
+
+OVERLOAD_DECORATORS = {"overload", "typing.overload", "typing_extensions.overload"}
+PROPERTY_ATTRS = {"setter", "deleter", "getter"}
+SKIP_DIRS = re.compile(r"(^|/)(unsloth_compiled_cache|node_modules|build|dist|\.git|\.venv)/")
+
+
+def _decorator_name(node) -> str:
+    if isinstance(node, ast.Call):
+        node = node.func
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _overload_names(tree) -> set:
+    return _overload_names_in(tree.body, OVERLOAD_DECORATORS)
+
+
+def _overload_names_in(body, base) -> set:
+    names: set = set(base)
+    modules = {"typing", "typing_extensions"}
+
+    def visit(nested) -> None:
+        for node in nested:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in modules and alias.asname:
+                        names.add(f"{alias.asname}.overload")
+            elif isinstance(node, ast.ImportFrom) and node.module in modules and not node.level:
+                for alias in node.names:
+                    if alias.name == "overload" and alias.asname:
+                        names.add(alias.asname)
+            for field in ("body", "orelse", "finalbody"):
+                visit(getattr(node, field, []) or [])
+            for handler in getattr(node, "handlers", []) or []:
+                visit(handler.body)
+            for case in getattr(node, "cases", []) or []:
+                visit(case.body)
+
+    visit(body)
+    return names
+
+
+def _branch_bodies(node):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    for field in ("body", "orelse", "finalbody"):
+        nested = getattr(node, field, None)
+        if isinstance(nested, list) and nested:
+            yield nested
+    for handler in getattr(node, "handlers", []) or []:
+        if handler.body:
+            yield handler.body
+    for case in getattr(node, "cases", []) or []:
+        if case.body:
+            yield case.body
+
+
+def _is_overload_def(node, overloads) -> bool:
+    return any(
+        _decorator_name(decorator) in overloads for decorator in getattr(node, "decorator_list", [])
+    )
+
+
+def _accessor_kind(node) -> str:
+    for decorator in getattr(node, "decorator_list", []):
+        name = _decorator_name(decorator)
+        if name.count(".") == 1 and name.split(".")[1] in PROPERTY_ATTRS:
+            return name.split(".")[1]
+    return ""
+
+
+def _constant_targets(target):
+    if isinstance(target, ast.Name):
+        return [target.id] if target.id.isupper() else []
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for element in target.elts for name in _constant_targets(element)]
+    return []
+
+
+def _defined_names(node, overloads):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if _is_overload_def(node, overloads):
+            return []
+        if node.name == "_" and node.decorator_list:
+            return []
+        kind = _accessor_kind(node)
+        if kind:
+            return [(f"{node.name}.{kind}", f"{kind} accessor")]
+        return [(node.name, "def")]
+    if isinstance(node, ast.ClassDef):
+        return [(node.name, "class")]
+    if isinstance(node, ast.Assign):
+        targets, value = node.targets, node.value
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        targets, value = [node.target], node.value
+    else:
+        return []
+    referenced = {sub.id for sub in ast.walk(value) if isinstance(sub, ast.Name)}
+    names = []
+    for target in targets:
+        for name in _constant_targets(target):
+            if name not in referenced and name not in names:
+                names.append(name)
+    return [(name, "constant") for name in names]
+
+
+def _scope_duplicates(body, scope, out, overloads, module_overloads) -> None:
+    seen = {}
+    for node in body:
+        for name, kind in _defined_names(node, overloads):
+            if name in seen:
+                first_line, first_kind = seen[name]
+                out.append(
+                    Finding(
+                        node.lineno,
+                        f"def:{scope}{name}",
+                        f"{scope}{name} is defined twice "
+                        f"({first_kind} at line {first_line}, {kind} here)",
+                    )
+                )
+            else:
+                seen[name] = (node.lineno, kind)
+        if isinstance(node, ast.ClassDef):
+            _scope_duplicates(
+                node.body,
+                f"{scope}{node.name}.",
+                out,
+                _overload_names_in(node.body, module_overloads),
+                module_overloads,
+            )
+        for nested in _branch_bodies(node):
+            _scope_duplicates(nested, scope, out, overloads, module_overloads)
+
+
+def _import_duplicates(body, scope, out) -> None:
+    seen_implicit: dict = {}
+    seen_explicit: dict = {}
+    for node in body:
+        if isinstance(node, ast.ImportFrom):
+            module = f"{'.' * node.level}{node.module or ''}"
+        elif isinstance(node, ast.Import):
+            module = None
+        else:
+            if isinstance(node, ast.ClassDef):
+                _import_duplicates(node.body, f"{scope}{node.name}.", out)
+            for nested in _branch_bodies(node):
+                _import_duplicates(nested, scope, out)
+            continue
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            source = module if module is not None else alias.name
+            bound = alias.asname or (alias.name if module is not None else alias.name.split(".")[0])
+            implicit = alias.asname is None
+            first = seen_explicit.get(bound)
+            if implicit:
+                first = seen_implicit.get((bound, source), first)
+            elif first is None:
+                first = min(
+                    (line for (name, _), line in seen_implicit.items() if name == bound),
+                    default = None,
+                )
+            if first is not None:
+                where = (
+                    "twice in this statement"
+                    if first == node.lineno
+                    else f"twice from the same module (first at line {first})"
+                )
+                out.append(
+                    Finding(
+                        node.lineno,
+                        f"import:{scope}|{source}:{bound}",
+                        f"{scope}{bound} is imported {where}",
+                    )
+                )
+            elif implicit:
+                seen_implicit[(bound, source)] = node.lineno
+            else:
+                seen_explicit[bound] = node.lineno
+
+
+def scan_source(source: str, filename: str = "<unknown>"):
+    try:
+        tree = ast.parse(source, filename = filename)
+    except SyntaxError as exc:
+        return [Finding(exc.lineno or 0, "parse", f"does not parse ({exc.msg})")]
+    found = []
+    module_overloads = _overload_names(tree)
+    _scope_duplicates(tree.body, "", found, module_overloads, module_overloads)
+    _import_duplicates(tree.body, "", found)
+    return sorted(found)
+
+
+def _git(args, cwd = None):
+    return subprocess.run(["git", *args], cwd = cwd, capture_output = True, text = True)
+
+
+def _decode_source(data: bytes) -> str:
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    except SyntaxError:
+        encoding = "utf-8"
+    return data.decode(encoding)
+
+
+def _revision_findings(revision: str, path: str):
+    shown = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output = True)
+    if shown.returncode != 0:
+        return None
+    try:
+        source = _decode_source(shown.stdout)
+    except (UnicodeDecodeError, LookupError) as exc:
+        return [Finding(0, "parse", f"does not decode ({exc})")]
+    return scan_source(source, f"{revision}:{path}")
+
+
+def _rename_map(before: str, after: str):
+    listed = _git(["diff", "--name-status", "-z", "-M", "--diff-filter=R", before, after])
+    if listed.returncode != 0:
+        return {}
+    fields = [field for field in listed.stdout.split("\0") if field]
+    renames = {}
+    for index in range(0, len(fields) - 2, 3):
+        status, old, new = fields[index : index + 3]
+        if status.startswith("R"):
+            renames[new] = old
+    return renames
+
+
+def _iter_paths(targets):
+    for target in targets:
+        path = Path(target)
+        if path.is_dir():
+            for child in sorted(path.rglob("*.py")):
+                if not SKIP_DIRS.search(child.as_posix()):
+                    yield child
+        elif path.suffix == ".py":
+            yield path
+
+
+_SELF_TEST_CASES = [
+    (
+        1,
+        "def toggle(page):\n    # click it\n    page.click('#r')\n\n\n"
+        "def toggle(page):\n    # open the panel\n    page.click('#r')\n",
+    ),
+    (1, "from floor_table import latest_attempt_rows, refuse_collisions, latest_attempt_rows\n"),
+    (1, "TOGGLE_JS = '() => 1'\nOTHER = 2\nTOGGLE_JS = '() => 2'\n"),
+    (1, "class A:\n    pass\n\n\nclass A:\n    pass\n"),
+    (1, "class A:\n    def go(self):\n        pass\n\n    def go(self):\n        pass\n"),
+    (1, "from a import x\nfrom a import x\n"),
+    (1, "def go():  # takes (a, b\n    pass\n\n\ndef go():\n    pass\n"),
+    (1, "<<<<<<< HEAD\ndef go():\n    pass\n"),
+    (1, "MAX_FUSED_SIZE: int = 65536\nMAX_FUSED_SIZE: int = 131072\n"),
+    (1, "REGISTRY: dict = {}\nOTHER = 1\nREGISTRY = {'a': 1}\n"),
+    (1, "from m import x as value\nfrom m import y as value\n"),
+    (1, "from m import x as value, y as value\n"),
+    (1, "class A:\n    from m import x\n    from m import x\n"),
+    (
+        1,
+        "class A:\n    @property\n    def v(self):\n        return 1\n\n"
+        "    @property\n    def v(self):\n        return 2\n",
+    ),
+    (
+        1,
+        "import functools\n\n\nclass A:\n    @functools.cached_property\n"
+        "    def v(self):\n        return 1\n\n    @functools.cached_property\n"
+        "    def v(self):\n        return 2\n",
+    ),
+    (4, "B, H, N, D = 1, 16, 50345, 128\nB, H, N, D = 2, 3, 4, 5\n"),
+    (1, "import urllib.parse\nimport urllib.parse as urllib\n"),
+    (0, "if FAST:\n    def go():\n        pass\nelse:\n    def go():\n        pass\n"),
+    (0, "try:\n    from fast import x\nexcept ImportError:\n    from slow import x\n"),
+    (
+        0,
+        "from typing import overload\n\n\n@overload\ndef go(a: int) -> int: ...\n"
+        "@overload\ndef go(a: str) -> str: ...\ndef go(a):\n    return a\n",
+    ),
+    (
+        0,
+        "class A:\n    @property\n    def v(self):\n        return self._v\n\n"
+        "    @v.setter\n    def v(self, x):\n        self._v = x\n",
+    ),
+    (0, "import urllib.parse\nimport urllib.request\n"),
+    (0, "import sys as _sys\nimport sys\n"),
+    (0, "from a import x\nfrom b import x\n"),
+    (0, "NAMES = ['a']\nNAMES = frozenset(n.lower() for n in NAMES)\n"),
+    (0, "COUNT: int = 1\nCOUNT = COUNT + 1\n"),
+    (0, "REGISTRY: dict\nREGISTRY = {}\n"),
+    (0, "from m import x\nfrom m import x as other\n"),
+    (0, "ROWS = (1,)\nROWS = ROWS + (2,)\n"),
+    (0, "A = 1\nB = 2\nA, B = B, A\n"),
+    (0, "import urllib.parse as parse\nimport urllib.request as request\n"),
+    (0, "value = 1\nvalue = 2\n"),
+    (0, "import os\nfrom a import b\n\nX = 1\n\n\ndef go():\n    return os, b, X\n"),
+    (2, "N = K = 256\nN = K = 512\n"),
+    (0, "N = K = 256\nM = 512\n"),
+    (0, "X = X = 1\n"),
+    (
+        0,
+        "import typing as t\n@t.overload\ndef f(x: int) -> int: ...\n"
+        "@t.overload\ndef f(x: str) -> str: ...\ndef f(x):\n    return x\n",
+    ),
+    (
+        0,
+        "from typing import overload as ov\n@ov\ndef f(x: int) -> int: ...\n"
+        "@ov\ndef f(x: str) -> str: ...\ndef f(x):\n    return x\n",
+    ),
+    (1, "import types as t\n@t.overload\ndef f(x): ...\n@t.overload\ndef f(x): ...\n"),
+    (1, "import urllib.parse as client\nimport urllib.request as client\n"),
+    (1, "from os import path as v\nfrom sys import modules as v\n"),
+    (0, "import urllib.parse\nimport urllib.request\n"),
+    (1, "import urllib.parse\nimport urllib.parse as urllib\n"),
+    (1, "from a import x\nfrom b import x\nfrom b import x\n"),
+    (1, "import urllib.parse\nimport urllib.request\nimport urllib.request\n"),
+    (0, "from a import x\nfrom b import x\nfrom c import x\n"),
+    (1, "import urllib.parse as urllib\nimport urllib.request\n"),
+    (
+        1,
+        "import types as t\n\n\ndef helper():\n    import typing as t\n    return t\n\n\n"
+        "@t.overload\ndef f(x): ...\n@t.overload\ndef f(x): ...\n",
+    ),
+    (
+        0,
+        "try:\n    from typing import overload as ov\nexcept ImportError:\n"
+        "    from typing_extensions import overload as ov\n"
+        "@ov\ndef f(x: int) -> int: ...\n@ov\ndef f(x: str) -> str: ...\ndef f(x):\n    return x\n",
+    ),
+    (
+        1,
+        "class C:\n    @property\n    def v(self):\n        return 1\n"
+        "    @v.setter\n    def v(self, x):\n        pass\n"
+        "    @v.setter\n    def v(self, x):\n        pass\n",
+    ),
+    (
+        0,
+        "class C:\n    @property\n    def v(self):\n        return 1\n"
+        "    @v.setter\n    def v(self, x):\n        pass\n"
+        "    @v.deleter\n    def v(self):\n        pass\n",
+    ),
+    (
+        0,
+        "class C:\n    import typing as t\n"
+        "    @t.overload\n    def f(self, x: int): ...\n"
+        "    @t.overload\n    def f(self, x: str): ...\n    def f(self, x):\n        return x\n",
+    ),
+    (
+        1,
+        "import types as t\n\n\nclass Outer:\n    import typing as t\n\n    class Inner:\n"
+        "        @t.overload\n        def f(self, x: int): ...\n"
+        "        @t.overload\n        def f(self, x: str): ...\n",
+    ),
+    (
+        0,
+        "import types as t\n\n\nclass Outer:\n    class Inner:\n        import typing as t\n"
+        "        @t.overload\n        def f(self, x: int): ...\n"
+        "        @t.overload\n        def f(self, x: str): ...\n",
+    ),
+    (
+        0,
+        "import typing as t\n\n\nclass Outer:\n    class Inner:\n"
+        "        @t.overload\n        def f(self, x: int): ...\n"
+        "        @t.overload\n        def f(self, x: str): ...\n",
+    ),
+    (
+        1,
+        "import os\nif os.name:\n    def go():\n        return 1\n    def go():\n        return 2\n",
+    ),
+    (
+        0,
+        "import os\nif os.name:\n    def go():\n        return 1\nelse:\n"
+        "    def go():\n        return 2\n",
+    ),
+    (0, "try:\n    import json\nexcept ImportError:\n    import json\n"),
+    (
+        0,
+        "import torch\n\n\n@torch.library.register_fake('m::a')\ndef _(x):\n    return x\n\n\n"
+        "@torch.library.register_fake('m::b')\ndef _(x):\n    return x\n",
+    ),
+    (1, "def _(x):\n    return x\n\n\ndef _(x):\n    return 2\n"),
+    (1, "try:\n    import json\n    import json\nexcept ImportError:\n    pass\n"),
+]
+
+if sys.version_info >= (3, 10):
+    _SELF_TEST_CASES += [
+        (
+            1,
+            "import os\nmatch os.name:\n    case 'posix':\n        def go():\n"
+            "            return 1\n        def go():\n            return 2\n"
+            "    case _:\n        pass\n",
+        ),
+        (
+            1,
+            "match 1:\n    case 1:\n        import json\n        import json\n"
+            "    case _:\n        pass\n",
+        ),
+        (
+            0,
+            "match 1:\n    case 1:\n        def go():\n            return 1\n"
+            "    case 2:\n        def go():\n            return 2\n",
+        ),
+        (
+            0,
+            "match 1:\n    case 1:\n        import typing as t\n\n        @t.overload\n"
+            "        def f(x: int): ...\n\n        @t.overload\n        def f(x: str): ...\n",
+        ),
+    ]
+
+
+def _self_test() -> int:
+    failures = 0
+    for expected, source in _SELF_TEST_CASES:
+        got = len(scan_source(source, "<self-test>"))
+        if got != expected:
+            failures += 1
+            print(
+                f"self-test: expected {expected} finding(s), got {got} for:\n{source}",
+                file = sys.stderr,
+            )
+    if failures:
+        print(f"self-test FAILED ({failures} case(s))", file = sys.stderr)
+        return 1
+    print(f"self-test passed ({len(_SELF_TEST_CASES)} cases)")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("targets", nargs = "*", help = "Python files or directories to scan")
+    parser.add_argument("--self-test", action = "store_true", help = "check the rule, scan nothing")
+    parser.add_argument("--before", help = "base revision; only findings this diff adds fail")
+    parser.add_argument("--after", help = "head revision, used with --before")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return _self_test()
+    if bool(args.before) != bool(args.after):
+        print("--before and --after must be given together", file = sys.stderr)
+        return 2
+    if not args.targets:
+        print("nothing to scan (pass files or directories, or --self-test)", file = sys.stderr)
+        return 2
+
+    paths = list(_iter_paths(args.targets))
+    blocking, existing = [], []
+    renames = _rename_map(args.before, args.after) if args.before else {}
+    for path in paths:
+        if args.before:
+            after = _revision_findings(args.after, str(path))
+            if after is None:
+                continue
+            old = renames.get(str(path), str(path))
+            before = _revision_findings(args.before, old) if old.endswith(".py") else None
+            was = Counter(f.key for f in (before or []))
+            for finding in after:
+                text = f"{path}:{finding.line}: {finding.message}"
+                if was[finding.key] > 0:
+                    was[finding.key] -= 1
+                    existing.append(text)
+                else:
+                    blocking.append(text)
+        else:
+            try:
+                source = _decode_source(path.read_bytes())
+            except (OSError, UnicodeDecodeError) as exc:
+                blocking.append(f"{path}: unreadable ({exc})")
+                continue
+            for finding in scan_source(source, str(path)):
+                blocking.append(f"{path}:{finding.line}: {finding.message}")
+
+    if existing:
+        print(f"pre-existing in files this diff touches ({len(existing)}; not failing):")
+        for finding in existing:
+            print(f"  {finding}")
+    if blocking:
+        print(f"duplicate definitions ({len(blocking)}):")
+        for finding in blocking:
+            print(f"  {finding}")
+        print(
+            "A name bound twice in one scope is almost always merge damage: delete the "
+            "duplicate copy. The later one wins silently, so the first is dead code and "
+            "whatever tested it now tests nothing."
+        )
+        return 1
+    print(f"clean: {len(paths)} file(s) checked")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

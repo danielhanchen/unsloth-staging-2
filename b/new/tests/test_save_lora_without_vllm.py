@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
+
+import ast
+import pathlib
+
+import pytest
+from real_accelerator import (
+    has_real_accelerator,
+)  # tests/_shared, on sys.path via tests/conftest.py
+
+_UTILS = pathlib.Path(__file__).resolve().parents[1] / "unsloth" / "models" / "_utils.py"
+
+
+def _patch_function():
+    tree = ast.parse(_UTILS.read_text(encoding = "utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "patch_peft_fast_inference":
+            return node
+    pytest.fail("patch_peft_fast_inference has moved or been renamed")
+
+
+def _assigned_attributes(scope):
+    found = set()
+    for node in ast.walk(scope):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                if target.value.id == "model":
+                    found.add(target.attr)
+    return found
+
+
+def _engine_guard(function):
+    for node in function.body:
+        if isinstance(node, ast.If) and "vllm_engine" in ast.unparse(node.test):
+            return node
+    pytest.fail("the vllm_engine guard has moved or been renamed")
+
+
+def _outside_the_guard(function):
+    """Set subtraction would drop names assigned in both places."""
+    return ast.Module(
+        body = [
+            node
+            for node in function.body
+            if not (isinstance(node, ast.If) and "vllm_engine" in ast.unparse(node.test))
+        ],
+        type_ignores = [],
+    )
+
+
+def test_save_lora_is_set_outside_the_engine_guard():
+    function = _patch_function()
+    outside = _assigned_attributes(_outside_the_guard(function))
+    assert "save_lora" in outside, (
+        "save_lora is set only when a vLLM engine exists, so fast_inference=False "
+        "leaves the model without it"
+    )
+
+
+def test_the_engine_path_keeps_the_zoo_helper():
+    guard = ast.unparse(_engine_guard(_patch_function()))
+    assert "from unsloth_zoo.vllm_utils import save_lora" in guard
+    assert "functools.partial(save_lora, model)" in guard
+
+
+def test_save_lora_is_still_set_somewhere_in_the_function():
+    function = _patch_function()
+    assert "save_lora" in _assigned_attributes(function), "save_lora is no longer set at all"
+
+
+def test_load_lora_stays_behind_the_engine_guard():
+    function = _patch_function()
+    guard = _engine_guard(function)
+    assert "load_lora" in _assigned_attributes(guard)
+    outside = _assigned_attributes(function) - _assigned_attributes(guard)
+    assert "load_lora" not in outside
+
+
+def test_fast_generate_stays_behind_the_engine_guard():
+    function = _patch_function()
+    guard = _assigned_attributes(_engine_guard(function))
+    for name in ("vllm_engine", "fast_generate", "fast_generate_batches"):
+        assert name in guard, f"{name} escaped the engine guard"
+
+
+def test_an_existing_save_lora_is_not_replaced():
+    function = _patch_function()
+    source = ast.unparse(function)
+    assert 'hasattr(model, "save_lora")' in source or "hasattr(model, 'save_lora')" in source
+
+
+def test_a_missing_zoo_helper_does_not_break_loading():
+    function = _patch_function()
+    handlers = [node for node in ast.walk(function) if isinstance(node, ast.Try)]
+    assert handlers, "the save_lora import is unguarded, so an older zoo raises on load"
+    guarded = any("save_lora" in ast.unparse(node) for node in handlers)
+    assert guarded, "the guarded import does not cover save_lora"
+
+
+def test_a_missing_zoo_helper_cannot_break_the_engineless_path():
+    assert "unsloth_zoo" not in ast.unparse(_outside_the_guard(_patch_function()))
+
+
+def _peft_case(**lora_kwargs):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    model = peft.get_peft_model(
+        transformers.AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", dtype = torch.float16
+        ),
+        peft.LoraConfig(r = 8, target_modules = ["q_proj", "v_proj"], **lora_kwargs),
+    )
+    return model
+
+
+def _saved_keys(model, save, tmp_path, name):
+    safetensors = pytest.importorskip("safetensors.torch")
+    directory = tmp_path / name
+    save(model, str(directory))
+    return set(safetensors.load_file(str(directory / "adapter_model.safetensors")))
+
+
+@pytest.mark.parametrize(
+    "lora_kwargs",
+    [
+        {},
+        {"modules_to_save": ["embed_tokens", "lm_head"]},
+        {"use_dora": True},
+        {"use_dora": True, "modules_to_save": ["lm_head"]},
+    ],
+    ids = ["plain", "modules_to_save", "dora", "dora_and_modules_to_save"],
+)
+def test_the_adapter_save_keeps_everything_peft_would_keep(tmp_path, lora_kwargs):
+    """Zoo's lora_A/lora_B filter drops keys PEFT keeps, like modules_to_save."""
+    from unsloth.models._utils import save_lora_adapter
+
+    reference = _saved_keys(
+        _peft_case(**lora_kwargs), lambda m, d: m.save_pretrained(d), tmp_path, "peft"
+    )
+    ours = _saved_keys(_peft_case(**lora_kwargs), save_lora_adapter, tmp_path, "ours")
+    assert (
+        ours == reference
+    ), f"missing {sorted(reference - ours)}, extra {sorted(ours - reference)}"
+
+
+def test_the_saved_adapter_still_loads_back(tmp_path):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    from unsloth.models._utils import save_lora_adapter
+
+    model = _peft_case(use_dora = True, modules_to_save = ["lm_head"])
+    directory = tmp_path / "roundtrip"
+    save_lora_adapter(model, str(directory))
+    base = transformers.AutoModelForCausalLM.from_pretrained(
+        "hf-internal-testing/tiny-random-LlamaForCausalLM", dtype = torch.float16
+    )
+    # Pass the device: peft's infer_device() says cuda because the CUDA spoof fakes it.
+    reloaded = peft.PeftModel.from_pretrained(
+        base,
+        str(directory),
+        torch_device = "cuda" if has_real_accelerator() and torch.cuda.is_available() else "cpu",
+    )
+    assert reloaded is not None
+
+
+def test_the_adapter_is_cast_to_the_embedding_dtype(tmp_path):
+    torch = pytest.importorskip("torch")
+    safetensors = pytest.importorskip("safetensors.torch")
+    from unsloth.models._utils import save_lora_adapter
+
+    model = _peft_case()
+    directory = tmp_path / "dtype"
+    save_lora_adapter(model, str(directory))
+    saved = safetensors.load_file(str(directory / "adapter_model.safetensors"))
+    assert {v.dtype for v in saved.values()} == {torch.float16}

@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SMOKE_DIR = ROOT / "tests" / "kaggle" / "t4_smoke"
+sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+
+from kaggle_t4_ci import build_kernel, legs  # noqa: E402
+
+
+def _payload():
+    spec = importlib.util.spec_from_file_location(
+        "_t4_smoke_multi_gpu", SMOKE_DIR / "run_t4_smoke.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(SMOKE_DIR))
+    spec.loader.exec_module(module)
+    return module
+
+
+GOOD = {
+    "device_count": 2,
+    "module_device_count": 2,
+    "torch_gpu_device_is_real_switch": True,
+    "torch_gpu_device_repr": "<class 'torch.cuda.device'>",
+    "cuda_streams_len": 2,
+    "weight_buffers_len": 2,
+    "absmax_buffers_len": 2,
+    "rotary_cache_slots": 2,
+    "parameters_by_device": {"cuda:0": 596049920},
+    "cuda_devices_holding_parameters": ["cuda:0"],
+}
+
+
+def test_the_happy_reading_passes():
+    assert _payload().multi_gpu_failures(GOOD, expected_cards = 2) == []
+
+
+def test_the_nullcontext_shim_is_the_failure_this_leg_exists_for():
+    facts = dict(
+        GOOD,
+        torch_gpu_device_is_real_switch = False,
+        torch_gpu_device_repr = "<function torch_gpu_device at 0x7f>",
+    )
+    broken = _payload().multi_gpu_failures(facts, expected_cards = 2)
+    assert broken and "nullcontext" in broken[0]
+
+
+def test_one_visible_card_fails_and_says_only_that():
+    facts = dict(
+        GOOD,
+        device_count = 1,
+        module_device_count = 1,
+        torch_gpu_device_is_real_switch = False,
+        cuda_streams_len = 1,
+        weight_buffers_len = 1,
+        absmax_buffers_len = 1,
+        rotary_cache_slots = 1,
+    )
+    broken = _payload().multi_gpu_failures(facts, expected_cards = 2)
+    assert len(broken) == 1
+    assert "the driver pinned it" in broken[0]
+
+
+def test_an_import_before_the_cards_were_visible_is_caught_separately():
+    """unsloth.kernels.utils binds devices at import."""
+    facts = dict(GOOD, module_device_count = 1)
+    broken = _payload().multi_gpu_failures(facts, expected_cards = 2)
+    assert broken and "imported before the cards were visible" in broken[0]
+
+
+def test_short_stream_and_buffer_arrays_each_fail():
+    payload = _payload()
+    for key in ("cuda_streams_len", "weight_buffers_len", "absmax_buffers_len"):
+        broken = payload.multi_gpu_failures(dict(GOOD, **{key: 1}), expected_cards = 2)
+        assert broken, key
+        assert "no stream or buffer of its own" in broken[0], key
+        # None means the attribute is gone, not fine.
+        assert payload.multi_gpu_failures(dict(GOOD, **{key: None}), expected_cards = 2)
+
+
+def test_missing_facts_are_a_failure_rather_than_a_silence():
+    payload = _payload()
+    assert payload.multi_gpu_failures(None, expected_cards = 2)
+    assert payload.multi_gpu_failures({}, expected_cards = 2)
+    broken = payload.multi_gpu_failures({"error": "ImportError: no unsloth"}, expected_cards = 2)
+    assert broken and "could not be read" in broken[0]
+
+
+def test_a_model_entirely_off_the_gpu_fails():
+    facts = dict(GOOD, parameters_by_device = {"cpu": 596049920}, cuda_devices_holding_parameters = [])
+    assert _payload().multi_gpu_failures(facts, expected_cards = 2)
+
+
+def test_the_spread_across_cards_is_RECORDED_and_not_required():
+    """Card placement is recorded, not asserted: still an open question."""
+    payload = _payload()
+    one_card = dict(GOOD, cuda_devices_holding_parameters = ["cuda:0"])
+    spread = dict(
+        GOOD,
+        parameters_by_device = {"cuda:0": 300000000, "cuda:1": 296049920},
+        cuda_devices_holding_parameters = ["cuda:0", "cuda:1"],
+    )
+    assert payload.multi_gpu_failures(one_card, expected_cards = 2) == []
+    assert payload.multi_gpu_failures(spread, expected_cards = 2) == []
+
+
+def test_the_reading_is_taken_from_the_module_and_not_recomputed():
+    """Asking torch again would not test the count bound at import."""
+    import ast
+
+    source = (SMOKE_DIR / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    func = next(
+        n
+        for n in ast.walk(ast.parse(source))
+        if isinstance(n, ast.FunctionDef) and n.name == "multi_gpu_facts"
+    )
+    body = ast.unparse(func)
+    assert "from unsloth.kernels import utils" in body
+    assert "binding is torch.cuda.device" in body
+    assert "DEVICE_COUNT" in body
+
+
+def test_the_leg_asks_for_two_cards_and_the_BUILT_payload_enforces_it():
+    leg = legs.LEGS["multi_gpu"]
+    assert leg.all_cards is True
+    notebook = build_kernel.build_payload_notebook(
+        SMOKE_DIR, leg, unsloth_ref = "main", zoo_ref = "main"
+    )
+    source = "".join("".join(c["source"]) for c in notebook["cells"])
+    assert "device_count() == 2" in source, (
+        "the built payload does not require two visible GPUs, so a run the "
+        "driver pinned would measure the single-card branch and pass"
+    )
+    assert "--require-multi-gpu" in source
+    assert "--expected-cards" in source
+
+
+def test_every_OTHER_leg_still_requires_exactly_one():
+    for name, leg in legs.LEGS.items():
+        if name == "multi_gpu":
+            continue
+        notebook = build_kernel.build_payload_notebook(
+            SMOKE_DIR, leg, unsloth_ref = "main", zoo_ref = "main"
+        )
+        source = "".join("".join(c["source"]) for c in notebook["cells"])
+        assert "device_count() == 1" in source, name
+
+
+def test_the_leg_is_small_enough_to_co_tenant():
+    leg = legs.LEGS["multi_gpu"]
+    budget = 13.0  # CARD_VRAM_BUDGET_GB in build_kernel.py
+
+    others = [
+        other.vram_gb
+        for name, other in legs.LEGS.items()
+        if name != "multi_gpu" and other.vram_gb < budget / 2
+    ]
+    assert others
+    assert leg.vram_gb + max(others) <= budget, (
+        f"at {leg.vram_gb} GB on EVERY card this leg cannot share with a "
+        f"{max(others)} GB leg, so it takes both cards outright"
+    )
+    assert leg.vram_gb + legs.LEGS["gptoss"].vram_gb > budget, (
+        "gptoss must still be unable to share a card with this leg; if that "
+        "stopped being true the co-tenancy argument changed"
+    )
+
+
+def test_the_declaration_is_measured_and_not_copied_from_a_sibling():
+    import json
+
+    measured = json.loads((SMOKE_DIR / "measured_vram.json").read_text(encoding = "utf-8"))[
+        "peak_reserved_gb"
+    ]
+    assert (
+        "multi_gpu" in measured
+    ), "the leg is not in the measured file, so the declaration check passes on it vacuously"
+    assert legs.LEGS["multi_gpu"].vram_gb >= measured["multi_gpu"]
+
+
+def test_it_does_not_export_a_gguf_and_the_reason_is_recorded():
+    """The llama.cpp bundle is CPU-only, so a two-card tensor-split check could not fail."""
+    leg = legs.LEGS["multi_gpu"]
+    assert "--export-gguf" not in leg.args
+    source = (ROOT / ".github" / "scripts" / "kaggle_t4_ci" / "legs.py").read_text(encoding = "utf-8")
+    entry = source.split('"multi_gpu": Leg(')[1].split('),\n    "')[0]
+    assert "backend CPU" in entry or "CPU bundle" in entry
+
+
+def _driver_source() -> str:
+    payloads = {}
+    for name in ("default", "gptoss", "multi_gpu"):
+        leg = legs.LEGS[name]
+        payloads[f"t4_{leg.name}.ipynb"] = build_kernel.build_payload_notebook(
+            SMOKE_DIR, leg, unsloth_ref = "main", zoo_ref = "main"
+        )
+    driver = build_kernel.build_driver(
+        payloads,
+        per_run_timeout = 3600,
+        vram_source = {
+            f"t4_{legs.LEGS[n].name}.ipynb": legs.LEGS[n]
+            for n in ("default", "gptoss", "multi_gpu")
+        },
+        all_card = ("t4_Multi_GPU.ipynb",),
+    )
+    return "".join("".join(c["source"]) for c in driver["cells"])
+
+
+def test_the_all_card_payload_is_kept_out_of_the_card_queue():
+    source = _driver_source()
+    assert "ALL_CARD = (" in source
+    assert "t4_Multi_GPU.ipynb" in source.split("ALL_CARD = ")[1][:200]
+    assert "_queue = [(i, n) for i, n in enumerate(ORDER) if n not in ALL_CARD]" in source
+
+
+def test_it_runs_UNPINNED_or_it_measures_the_single_card_branch():
+    """An index here sets CUDA_VISIBLE_DEVICES, and the leg would take the nullcontext branch."""
+    source = _driver_source()
+    lane = source.split("def _all_card_lane")[1].split("threads = []")[0]
+    assert "run_one(name, None, idx)" in lane
+    assert "run_one(name, 0" not in lane
+
+
+def test_the_reservation_is_all_or_nothing():
+    """Checks must run before any card is charged, or a partial hold can deadlock a big leg."""
+    source = _driver_source()
+    body = source.split("def _admit_all(name):")[1].split("def _release_all")[0]
+    check, commit = body.split("for g in range(N_GPU):")[1:3]
+    assert "return False" in check
+    assert "return False" not in commit
+    assert "card_load[g] += want" in commit
+    assert "card_load[g] += want" not in check
+
+
+def test_the_contention_is_global_and_the_vram_is_per_card():
+    source = _driver_source()
+    body = source.split("def _admit_all(name):")[1].split("def _release_all")[0]
+    assert "unpinned_count[0] += 1" in body
+    assert "card_count[" not in body.split("card_load[g] += want")[1], (
+        "the all-card leg is charging a card slot again, which is what put the "
+        "two longest payloads on one card and idled the other for 622.6s"
+    )
+    pinned = source.split("def _admit(gpu_index, name):")[1].split("def _release")[0]
+    for where, text in (("_admit", pinned), ("_admit_all", body)):
+        assert "unpinned_count[0] >= N_GPU * MAX_LEGS_PER_CARD" in text, where
+    release = source.split("def _release_all(name):")[1].split("\n\n")[0]
+    assert "unpinned_count[0] -= 1" in release
+
+
+def test_the_all_card_lane_is_joined_with_the_card_workers():
+    source = _driver_source()
+    assert "for t in all_card_threads:" in source
+    assert source.index("for t in all_card_threads:") < source.index(
+        "if AFTER_GPU and not AFTER_GPU_CONCURRENT:"
+    )
+
+
+def test_a_single_leg_dispatch_still_stands_down_on_one_card():
+    notebooks = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ("multi_gpu",),
+        unsloth_ref = "main",
+        zoo_ref = "main",
+        extra_args = (),
+        per_run_timeout = 3600,
+    )
+    source = "".join("".join(c["source"]) for c in notebooks["cells"])
+    assert "EXPECTED_GPUS = 2" in source, (
+        "a one-leg multi_gpu dispatch accepts a single card, so the leg would "
+        "fail inside the payload instead of standing the kernel down"
+    )
+    other = build_kernel.build_kernel(
+        SMOKE_DIR,
+        ("default",),
+        unsloth_ref = "main",
+        zoo_ref = "main",
+        extra_args = (),
+        per_run_timeout = 3600,
+    )
+    assert "EXPECTED_GPUS = 1" in "".join("".join(c["source"]) for c in other["cells"])
+
+
+def test_the_weights_go_on_one_card_while_both_stay_visible():
+    """--single-device stops accelerate sharding weights, which breaks training."""
+    leg = legs.LEGS["multi_gpu"]
+    assert leg.all_cards is True
+    assert "--single-device" in leg.args
+
+
+def test_single_device_reaches_the_child_and_sets_a_device_map():
+    import ast
+
+    source = (SMOKE_DIR / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    tree = ast.parse(source)
+    train = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "train_once"
+    )
+    body = ast.unparse(train)
+    assert "single_device" in body
+    assert "'device_map'] = {'': 0}" in body or '"device_map"] = {"": 0}' in body
+    main = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main")
+    assert "cmd.append('--single-device')" in ast.unparse(main), (
+        "the flag is parsed but never forwarded, so the cycle child loads "
+        "sharded and dies at step 0 exactly as the probe did"
+    )
+
+
+def test_a_crash_mid_cycle_still_reports_what_was_measured():
+    import ast
+
+    source = (SMOKE_DIR / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    tree = ast.parse(source)
+    facts = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "multi_gpu_facts"
+    )
+    published = ast.unparse(facts)
+    assert "global _LAST_MULTI_GPU_FACTS" in published
+    assert "_LAST_MULTI_GPU_FACTS = facts" in published
+
+    main = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main")
+    child = ast.unparse(main)
+    assert "except BaseException as exc" in child
+    assert "'multi_gpu': _LAST_MULTI_GPU_FACTS" in child
+    assert "'partial': True" in child
+    assert "'cycle_error'" in child
+    assert "\n            raise" in child
+
+
+def test_the_stash_is_populated_by_the_real_function_before_it_can_fail():
+    payload = _payload()
+    payload._LAST_MULTI_GPU_FACTS = None
+
+    class _Exploding:
+        def named_parameters(self):
+            raise RuntimeError("boom")
+
+        def modules(self):
+            return []
+
+    facts = payload.multi_gpu_facts(_Exploding())
+    assert payload._LAST_MULTI_GPU_FACTS is facts
+    assert "device_count" in payload._LAST_MULTI_GPU_FACTS

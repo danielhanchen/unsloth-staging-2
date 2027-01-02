@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+"""Pair the two arms' screenshots for the actions that a red parity verdict called out.
+
+A pair names its arm, action and cell in the picture. The halves are padded onto one canvas, never
+scaled. Each prints its scroll offset; different offsets are labelled MISMATCHED. An action with
+one image is reported as a missing half.
+
+Without Pillow the labelled shots are copied out and the missing composite is stated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):  # pragma: no cover
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from tests.studio.studiobench.analysis import parity as P  # noqa: E402
+from tests.studio.studiobench.scoring.from_payload import latest_attempt_rows  # noqa: E402
+from tests.studio.studiobench.sweep.ui_parity import (  # noqa: E402
+    compare_all,
+    WINDOWED,
+    compare_all_with,
+    confine_to_runner,
+    corroborated,
+    decide_modes,
+    in_arm_repeatability,
+    is_unstable,
+    rung_of_cell,
+    shards_of,
+    swapped_between_arms,
+    unstable_set,
+    visible_unstable_set,
+)
+
+BANNER = 46
+GUTTER = 14
+BG = (24, 24, 27)
+FG = (244, 244, 245)
+ACCENT = (248, 113, 113)
+
+
+def _pil():
+    try:
+        from PIL import Image, ImageDraw  # noqa: PLC0415
+        return Image, ImageDraw
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def shot_index(paths: list[Path]) -> dict:
+    out: dict = {}
+    for path in paths:
+        shard = path.parent.name
+        raw = []
+        for line in path.read_text(encoding = "utf-8").splitlines():
+            if not line.strip():
+                continue
+            raw.append(json.loads(line))
+        for row in latest_attempt_rows(raw):
+            if row.get("row_type") != "action":
+                continue
+            parity = row.get("parity") or {}
+            if not isinstance(parity, dict) or not parity.get("shot"):
+                continue
+            cid = row.get("cell_id") or ""
+            arm = "treatment" if ".treatment." in cid else "base"
+            out[(shard, cid, row.get("action"), arm)] = {
+                "file": parity["shot"],
+                "scroll": parity.get("shot_scroll_top", -1),
+            }
+    return out
+
+
+def differing_actions(
+    result_paths: list[Path],
+    null_paths: list[Path],
+    min_reps: int = 1,
+) -> list[dict]:
+    """--min-reps 2"""
+    unstable, derived, _checks = unstable_set(null_paths or None)
+    if derived:
+        unstable, _dropped = confine_to_runner(unstable, *in_arm_repeatability(result_paths))
+    out = []
+    results, _tally = compare_all(result_paths)
+    swapped = swapped_between_arms(results, min_reps)
+    stable = [
+        (action, shard, cell, r.get("moved", []))
+        for i, (action, shard, cell, r) in enumerate(results)
+        if r["verdict"] == P.DIFFER and not is_unstable(unstable, action, cell) and i not in swapped
+    ]
+    one_sided = [
+        (action, shard, cell, [r.get("reason", "")], r.get("one_sided") or None)
+        for action, shard, cell, r in results
+        if r["verdict"] == P.NOT_EXERCISED
+        and r.get("one_sided")
+        and not P.racy_execution(action, r.get("idle_reason") or "")
+    ]
+    expect_bad = [
+        (action, shard, cell, [r.get("expect_reason", "")], r["expect_regressed"])
+        for action, shard, cell, r in results
+        if r.get("expect_regressed")
+    ]
+    firm, _weak = corroborated(stable, min_reps)
+    firm_one_sided, _weak_one_sided = corroborated(one_sided, min_reps)
+    firm_expect, _weak_expect = corroborated(expect_bad, min_reps)
+    for action, shard, cell, moved, *_dir in firm + firm_one_sided + firm_expect:
+        out.append({"action": action, "shard": shard, "cell": cell, "moved": moved})
+    windowed = {key for key, (mode, _why) in decide_modes(result_paths).items() if mode == WINDOWED}
+    if windowed:
+        floor = visible_unstable_set(null_paths or None)
+        visible, _tally = compare_all_with(result_paths, P.compare_visible, "visible", windowed)
+        for action, shard, cell, r in visible:
+            if (
+                r.get("_ran")
+                and r["verdict"] == P.DIFFER
+                and (r.get("severe") or (rung_of_cell(cell), action) not in floor)
+            ):
+                out.append(
+                    {"action": action, "shard": shard, "cell": cell, "moved": r.get("moved", [])}
+                )
+    return out
+
+
+def _label(
+    draw,
+    x,
+    y,
+    w,
+    text,
+    sub,
+    accent = False,
+):
+    draw.rectangle([x, y, x + w, y + BANNER], fill = (63, 63, 70) if not accent else (69, 26, 26))
+    draw.text((x + 10, y + 6), text, fill = ACCENT if accent else FG)
+    draw.text((x + 10, y + 24), sub, fill = FG)
+
+
+def composite(before: Path, after: Path, out: Path, meta: dict) -> bool:
+    Image, ImageDraw = _pil()
+    if Image is None:
+        return False
+    a, b = Image.open(before).convert("RGB"), Image.open(after).convert("RGB")
+    w = max(a.width, b.width)
+    h = max(a.height, b.height)
+    canvas = Image.new("RGB", (w * 2 + GUTTER, h + BANNER), BG)
+    canvas.paste(a, (0, BANNER))
+    canvas.paste(b, (w + GUTTER, BANNER))
+    draw = ImageDraw.Draw(canvas)
+    mismatched = meta["before_scroll"] != meta["after_scroll"]
+    sub = f"{meta['action']}  {meta['cell']}  scrollTop={meta['before_scroll']}"
+    _label(draw, 0, 0, w, "BEFORE  (base = merge base)", sub)
+    sub2 = f"{meta['action']}  {meta['cell']}  scrollTop={meta['after_scroll']}"
+    _label(draw, w + GUTTER, 0, w, "AFTER  (treatment = head)", sub2, accent = True)
+    if mismatched:
+        draw.text(
+            (10, h + BANNER - 18),
+            "SCROLL OFFSETS DIFFER -- this pair is NOT a like-for-like comparison",
+            fill = ACCENT,
+        )
+    canvas.save(out)
+    return True
+
+
+def build(
+    result_dir: Path,
+    null_dir: Path,
+    shots_dir: Path,
+    out_dir: Path,
+    min_reps: int = 1,
+) -> int:
+    result_paths = shards_of(str(result_dir))
+    null_paths = shards_of(str(null_dir)) if null_dir else []
+    if not result_paths:
+        print(f"no result payload under {result_dir}")
+        return 2
+    diffs = differing_actions(result_paths, null_paths, min_reps)
+    index = shot_index(result_paths)
+    out_dir.mkdir(parents = True, exist_ok = True)
+
+    if not diffs:
+        print(
+            "\nnothing to illustrate: no corroborated stable difference and no corroborated "
+            "one-arm-only action, so the verdict was not red on structure."
+        )
+        return 0
+
+    print(f"\nSCREENSHOT EVIDENCE for {len(diffs)} stable difference(s)")
+    made = missing = 0
+    for d in diffs:
+        rung, rep = d["cell"].split(" ", 1)
+        base_id, treat_id = f"{rung}.base.{rep}", f"{rung}.treatment.{rep}"
+        b = index.get((d["shard"], base_id, d["action"], "base"))
+        t = index.get((d["shard"], treat_id, d["action"], "treatment"))
+        if not b or not t:
+            missing += 1
+            have = "base" if b else ("treatment" if t else "neither")
+            print(f"  {d['action']:<26} {d['cell']}: MISSING HALF (have {have}); not a pair")
+            for side in (b, t):
+                if side:
+                    src = shots_dir / side["file"]
+                    if src.exists():
+                        shutil.copy2(src, out_dir / src.name)
+            continue
+        bp, tp = shots_dir / b["file"], shots_dir / t["file"]
+        if not (bp.exists() and tp.exists()):
+            missing += 1
+            print(f"  {d['action']:<26} {d['cell']}: shot file absent on disk; not a pair")
+            continue
+        stem = f"{d['shard']}__{d['action']}__{rung}_{rep}"
+        ok = composite(
+            bp,
+            tp,
+            out_dir / f"{stem}__composite.png",
+            {
+                "action": d["action"],
+                "cell": d["cell"],
+                "before_scroll": b["scroll"],
+                "after_scroll": t["scroll"],
+            },
+        )
+        shutil.copy2(bp, out_dir / f"{stem}__BEFORE_base.png")
+        shutil.copy2(tp, out_dir / f"{stem}__AFTER_treatment.png")
+        made += 1
+        note = "" if ok else "  (no composite: Pillow is not installed)"
+        scroll = (
+            ""
+            if b["scroll"] == t["scroll"]
+            else f"  SCROLL MISMATCH {b['scroll']} vs {t['scroll']}"
+        )
+        print(f"  {d['action']:<26} {d['cell']}: {', '.join(d['moved'][:2])}{note}{scroll}")
+
+    print(f"\n  {made} pair(s) written to {out_dir}, {missing} incomplete")
+    return 0
+
+
+def prune(payload_dir: Path, shots_dir: Path) -> int:
+    paths = shards_of(str(payload_dir))
+    if not paths or not shots_dir.exists():
+        print(
+            f"prune: nothing to do ({len(paths)} payload(s), shots dir exists: {shots_dir.exists()})"
+        )
+        return 0
+    results, _tally = compare_all(paths)
+    keep: set[str] = set()
+    index = shot_index(paths)
+    for action, _shard, cell, r in results:
+        if r["verdict"] == P.MATCH:
+            continue
+        rung, rep = cell.split(" ", 1)
+        for arm in ("base", "treatment"):
+            got = index.get((_shard, f"{rung}.{arm}.{rep}", action, arm))
+            if got:
+                keep.add(got["file"])
+    removed = kept = 0
+    for f in sorted(shots_dir.glob("*.png")):
+        if f.name in keep:
+            kept += 1
+            continue
+        f.unlink()
+        removed += 1
+    print(f"prune: kept {kept} shot(s) for differing actions, removed {removed} matched one(s)")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description = __doc__, formatter_class = argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument(
+        "--prune",
+        action = "store_true",
+        help = "on an ARM: delete the shots of actions whose two arms matched, then exit",
+    )
+    ap.add_argument("--payload", help = "with --prune: the arm's own output dir")
+    ap.add_argument("--result", help = "the result arm's output dir")
+    ap.add_argument("--null", help = "the null control's output dir, to excuse known noise")
+    ap.add_argument("--shots", required = True, help = "where the arm wrote its PNGs")
+    ap.add_argument("--out", help = "where to write the labelled pairs")
+    ap.add_argument(
+        "--min-reps",
+        type = int,
+        default = 1,
+        dest = "min_reps",
+        help = "illustrate only differences seen in at least this many repetitions. Must match "
+        "the value the verdict was scored with, or the artifact shows differences the gate did "
+        "not fail on",
+    )
+    args = ap.parse_args(argv)
+    if args.prune:
+        if not args.payload:
+            ap.error("--prune needs --payload")
+        return prune(Path(args.payload), Path(args.shots))
+    if not (args.result and args.out):
+        ap.error("--result and --out are required without --prune")
+    return build(
+        Path(args.result),
+        Path(args.null) if args.null else None,
+        Path(args.shots),
+        Path(args.out),
+        min_reps = args.min_reps,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

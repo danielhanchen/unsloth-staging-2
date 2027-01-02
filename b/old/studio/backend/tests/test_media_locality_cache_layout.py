@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Both cache layouts, symlink (Linux, macOS) and copy (Windows), must give one verdict."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import core.inference.media_locality as locality
+import pytest
+
+
+def _cached_file(repo_dir: Path, snapshot: Path, name: str, payload: str, *, layout: str) -> Path:
+    blob = repo_dir / "blobs" / f"blob-{name.replace('/', '-')}"
+    blob.parent.mkdir(parents = True, exist_ok = True)
+    blob.write_bytes(payload.encode("utf-8"))
+    target = snapshot / name
+    target.parent.mkdir(parents = True, exist_ok = True)
+    if layout == "symlink":
+        target.symlink_to(os.path.relpath(blob, target.parent))
+    else:
+        target.write_bytes(payload.encode("utf-8"))
+    return blob
+
+
+def _snapshot(tmp_path: Path, files: dict, *, layout: str) -> tuple[Path, Path]:
+    repo_dir = tmp_path / "models--unsloth--z-image"
+    snapshot = repo_dir / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents = True)
+    for name, payload in files.items():
+        _cached_file(repo_dir, snapshot, name, payload, layout = layout)
+    return repo_dir, snapshot
+
+
+@pytest.mark.parametrize("layout", ["symlink", "copy"])
+def test_a_complete_component_reads_the_same_in_both_cache_layouts(tmp_path, layout):
+    _, snapshot = _snapshot(
+        tmp_path,
+        {
+            "transformer/config.json": "{}",
+            "transformer/diffusion_pytorch_model.safetensors": "weights",
+        },
+        layout = layout,
+    )
+    assert locality._component_present(snapshot / "transformer") is True
+
+
+def test_a_dangling_weight_symlink_is_not_a_downloaded_component(tmp_path):
+    repo_dir, snapshot = _snapshot(
+        tmp_path,
+        {
+            "transformer/config.json": "{}",
+            "transformer/diffusion_pytorch_model.safetensors": "weights",
+        },
+        layout = "symlink",
+    )
+    weight = snapshot / "transformer" / "diffusion_pytorch_model.safetensors"
+    (repo_dir / "blobs" / "blob-transformer-diffusion_pytorch_model.safetensors").unlink()
+
+    assert weight.is_symlink() and not weight.exists()
+    assert locality._component_present(snapshot / "transformer") is False
+
+
+def test_a_dangling_metadata_symlink_is_not_a_downloaded_component(tmp_path):
+    repo_dir, snapshot = _snapshot(
+        tmp_path, {"scheduler/scheduler_config.json": "{}"}, layout = "symlink"
+    )
+    (repo_dir / "blobs" / "blob-scheduler-scheduler_config.json").unlink()
+
+    assert locality._component_present(snapshot / "scheduler") is False
+
+
+def test_a_directory_named_like_a_weight_file_is_not_a_weight(tmp_path):
+    _, snapshot = _snapshot(tmp_path, {"transformer/config.json": "{}"}, layout = "copy")
+    (snapshot / "transformer" / "diffusion_pytorch_model.safetensors").mkdir()
+
+    assert locality._component_present(snapshot / "transformer") is False
+
+
+def test_a_pinned_variant_is_not_satisfied_by_a_dangling_link(tmp_path):
+    """from_pretrained requires the variant by name, so it needs a real file."""
+    repo_dir, snapshot = _snapshot(
+        tmp_path,
+        {
+            "transformer/config.json": "{}",
+            "transformer/diffusion_pytorch_model.fp16.safetensors": "weights",
+        },
+        layout = "symlink",
+    )
+    (repo_dir / "blobs" / "blob-transformer-diffusion_pytorch_model.fp16.safetensors").unlink()
+
+    assert locality._component_present(snapshot / "transformer", "fp16") is False

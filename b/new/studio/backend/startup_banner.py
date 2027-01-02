@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import os
+import sys
+
+from utils.host_policy import is_wildcard_host, wildcard_loopback_host
+
+
+def _safe_print(text: str) -> None:
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            print(text.encode(encoding, errors = "replace").decode(encoding))
+        except LookupError:
+            print(text.encode("ascii", errors = "replace").decode("ascii"))
+
+
+def stdout_supports_color() -> bool:
+    """True if we should emit ANSI colors."""
+    if os.environ.get("NO_COLOR", "").strip():
+        return False
+    if os.environ.get("FORCE_COLOR", "").strip():
+        return True
+    try:
+        return sys.stdout.isatty()
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def print_studio_stop_hint() -> None:
+    use_color = stdout_supports_color()
+    dim = "\033[38;5;245m"
+    stop_hint_style = "\033[38;5;215;1m"
+    reset = "\033[0m"
+
+    def style(text: str, code: str) -> str:
+        return f"{code}{text}{reset}" if use_color else text
+
+    _safe_print(
+        "\n".join(
+            [
+                "",
+                style(
+                    "  To stop Unsloth Studio: press Ctrl+C "
+                    "(Control+C, not Command+C, on macOS).",
+                    stop_hint_style,
+                ),
+                style("─" * 52, dim),
+                "",
+            ]
+        )
+    )
+
+
+def print_studio_access_banner(
+    *,
+    port: int,
+    bind_host: str,
+    display_host: str,
+    network_host: str = "",
+    include_stop_hint: bool = True,
+    lan_addresses: "tuple[str, ...]" = (),
+    scheme: str = "http",
+    remote_access_starting: bool = False,
+) -> None:
+    """display_host may be a public WAN IP, so pass network_host for the LAN URL."""
+    use_color = stdout_supports_color()
+    dim = "\033[38;5;245m"
+    title = "\033[38;5;150m"
+    local_url_style = "\033[38;5;108;1m"
+    secondary = "\033[38;5;109m"
+    stop_hint_style = "\033[38;5;215;1m"
+    reset = "\033[0m"
+
+    def style(text: str, code: str) -> str:
+        return f"{code}{text}{reset}" if use_color else text
+
+    listen_all = is_wildcard_host(bind_host)
+    ipv6_bind = bind_host == "::1" or wildcard_loopback_host(bind_host) == "::1"
+    if ipv6_bind:
+        loopback_url = f"{scheme}://[::1]:{port}"
+        alt_local = f"{scheme}://localhost:{port}"
+    else:
+        loopback_url = f"{scheme}://127.0.0.1:{port}"
+        alt_local = f"{scheme}://localhost:{port}"
+    if ":" in display_host:
+        external_url = f"{scheme}://[{display_host}]:{port}"
+    else:
+        external_url = f"{scheme}://{display_host}:{port}"
+
+    # Falls back to display_host for a caller with only one address to give.
+    resolved_network_host = network_host or display_host
+    if ":" in resolved_network_host:
+        network_url = f"{scheme}://[{resolved_network_host}]:{port}"
+    else:
+        network_url = f"{scheme}://{resolved_network_host}:{port}"
+    # A bind to a specific LAN IP must show its real address, not http://127.0.0.1.
+    loopback_bind = bind_host in ("127.0.0.1", "localhost", "::1")
+
+    primary_url = loopback_url if listen_all or loopback_bind else external_url
+    api_base = primary_url
+
+    lines: list[str] = [
+        "",
+        style("🦥 Unsloth Studio is running", title),
+        style("─" * 52, dim),
+        style("  On this machine -- open this in your browser:", dim),
+        style(f"    {primary_url}", local_url_style),
+    ]
+
+    if (listen_all or loopback_bind) and primary_url != alt_local:
+        lines.append(style(f"    (same as {alt_local})", dim))
+
+    if (
+        listen_all
+        and not is_wildcard_host(resolved_network_host)
+        and resolved_network_host not in ("127.0.0.1", "localhost", "::1")
+    ):
+        lines.extend(
+            [
+                "",
+                style("  From another device on your network / to share:", dim),
+                style(f"    {network_url}", secondary),
+            ]
+        )
+    elif not listen_all and not loopback_bind and external_url != primary_url:
+        lines.extend(
+            [
+                "",
+                style("  Bound address:", dim),
+                style(f"    {external_url}", secondary),
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            style("  API & health:", dim),
+            style(f"    {api_base}/api", secondary),
+            style(f"    {api_base}/api/health", secondary),
+            style("─" * 52, dim),
+        ]
+    )
+
+    if remote_access_starting:
+        lines.extend(
+            [
+                "",
+                style(
+                    "  Remote access is set to start automatically, so a PUBLIC Cloudflare URL "
+                    "is starting.",
+                    stop_hint_style,
+                ),
+                style(
+                    "  Relaunch with --no-cloudflare to skip it, or turn it off in "
+                    "Settings > Remote & LAN.",
+                    secondary,
+                ),
+            ]
+        )
+
+    if loopback_bind and not listen_all:
+        if lan_addresses:
+            lines.append("")
+            lines.append(
+                style("  LAN access is on -- also reachable on your network at:", secondary)
+            )
+            lines.extend(style(f"    {scheme}://{a}:{port}", secondary) for a in lan_addresses)
+            lines.append(style("  Turn it off in Settings > Remote & LAN > LAN access.", secondary))
+        elif not remote_access_starting:
+            lines.extend(
+                [
+                    "",
+                    style(
+                        "  Reachable on this machine only (bound to 127.0.0.1).",
+                        secondary,
+                    ),
+                    style(
+                        "  To expose it, turn on Settings > Remote & LAN > LAN access, or "
+                        f"relaunch with:  unsloth studio -H 0.0.0.0 -p {port}",
+                        secondary,
+                    ),
+                ]
+            )
+        if lan_addresses or not remote_access_starting:
+            lines.append(
+                style(
+                    "  Only on trusted networks -- anyone who reaches this machine can use Unsloth.",
+                    secondary,
+                )
+            )
+
+    if include_stop_hint:
+        lines.extend(
+            [
+                "",
+                style(
+                    "  To stop Unsloth Studio: press Ctrl+C "
+                    "(Control+C, not Command+C, on macOS).",
+                    stop_hint_style,
+                ),
+                style("─" * 52, dim),
+                "",
+            ]
+        )
+
+    _safe_print("\n".join(lines))

@@ -1,0 +1,881 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+"""Runtime cases assert the value's shape, since pwsh's .Count hides the 5.1 null-Count bug."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INSTALL_PS1 = REPO_ROOT / "install.ps1"
+SETUP_PS1 = REPO_ROOT / "studio" / "setup.ps1"
+
+requires_pwsh = pytest.mark.skipif(shutil.which("pwsh") is None, reason = "PowerShell is unavailable")
+
+_RADEON = "AMD Radeon(TM) 8060S Graphics"
+_RX9070 = "AMD Radeon RX 9070 XT"
+_R780M = "AMD Radeon 780M Graphics"
+_R9700 = "AMD Radeon AI PRO R9700"
+_ARC = "Intel(R) Arc(TM) A770 Graphics"
+
+HANDOFF = "_UNSLOTH_ROCM_GFX_ARCH_HANDOFF"
+
+
+def _balanced(src: str, start: int, opener: str, closer: str) -> str:
+    depth, i = 0, src.index(opener, start)
+    while True:
+        if src[i] == opener:
+            depth += 1
+        elif src[i] == closer:
+            depth -= 1
+            if depth == 0:
+                return src[start : i + 1]
+        i += 1
+
+
+def _function(src: str, name: str) -> str:
+    return _balanced(src, src.index(f"function {name} {{"), "{", "}")
+
+
+def _setup_source() -> str:
+    return SETUP_PS1.read_text(encoding = "utf-8")
+
+
+_ARRAY_WRAPS = (
+    (
+        "$wmiGpus = @(if ($healthyGpus.Count -gt 0) { $healthyGpus } else { $amdGpus })",
+        "$wmiGpus = if ($healthyGpus.Count -gt 0) { $healthyGpus } else { $amdGpus }",
+    ),
+    (
+        "$gpuNames = @(if ($script:ROCmGpuLabels) { @($script:ROCmGpuLabels) } else { @($ROCmGpuLabel) })",
+        "$gpuNames = if ($script:ROCmGpuLabels) { @($script:ROCmGpuLabels) } else { @($ROCmGpuLabel) }",
+    ),
+)
+
+
+def _without_the_array_wraps(src: str) -> str:
+    for fixed, unfixed in _ARRAY_WRAPS:
+        assert src.count(fixed) == 1, f"expected exactly one occurrence of {fixed!r}"
+        src = src.replace(fixed, unfixed)
+    return src
+
+
+def _amd_scan_block(src: str) -> str:
+    m = re.search(
+        r"^    if \(-not \$HasROCm\) \{\n        try \{\n.*?^    \}\n",
+        src,
+        re.DOTALL | re.MULTILINE,
+    )
+    assert m, "AMD adapter scan block not found in setup.ps1"
+    return m.group(0)
+
+
+def _arch_resolution_block(src: str) -> str:
+    """Anchored on code, since comment passes rewrite comments."""
+    marker = src.index("$script:ROCmUnsupportedGfxArch = $null")
+    start = src.index("    if (-not $script:ROCmGfxArch) {", marker)
+    end = src.index("    if ($HasROCm -or $HipSdkInstalled) {", start)
+    return src[start:end]
+
+
+def _prelude(src: str) -> str:
+    shadowing = _balanced(src, src.index("$script:ShadowingIntegratedGfx = @("), "(", ")")
+    arch_family = _balanced(src, src.index("$archFamilyMap = @{"), "{", "}")
+    return "\n".join(
+        [
+            "$script:ShadowingIntegratedGfx = " + shadowing[shadowing.index("@(") :],
+            "$archFamilyMap = " + arch_family[arch_family.index("@{") :],
+            _function(src, "Test-VisibleDevicesPinned"),
+            _function(src, "Resolve-VisibleGpuIndex"),
+            _function(src, "Resolve-ShadowingGfxPick"),
+        ]
+    )
+
+
+def _driver(
+    src: str,
+    adapters: list[tuple[str, int]],
+    *,
+    ps51: bool = False,
+    strict: bool = False,
+) -> str:
+    """ps51 nulls Count on stubs, as PowerShell 5.1 does on a bare CimInstance."""
+    count_member = "; Count = $null" if ps51 else ""
+    items = ", ".join(
+        f"[pscustomobject]@{{ Name = '{name}'; ConfigManagerErrorCode = {code}{count_member} }}"
+        for name, code in adapters
+    )
+    return "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            "Set-StrictMode -Version Latest" if strict else "Set-StrictMode -Off",
+            f"function Get-CimInstance {{ param([Parameter(ValueFromRemainingArguments = $true)]$Rest) @({items}) }}",
+            "function substep { param($a, $b) }",
+            "$HasROCm = $false",
+            "$ROCmGpuLabel = $null",
+            "$script:ROCmGpuLabels = @()",
+            "$script:ROCmGfxArch = $null",
+            "$script:GpuNamesProbe = $null",
+            "$wmiGpus = $null",
+            _prelude(src),
+            _amd_scan_block(src),
+            _arch_resolution_block(src).replace(
+                "$nameIdx = Resolve-VisibleGpuIndex $gpuNames.Count",
+                "$script:GpuNamesProbe = $gpuNames\n            $nameIdx = Resolve-VisibleGpuIndex $gpuNames.Count",
+            ),
+            "@{",
+            "  wmi_type    = $(if ($null -ne $wmiGpus) { $wmiGpus.GetType().FullName } else { $null })",
+            "  wmi_array   = [bool]($wmiGpus -is [array])",
+            "  label       = $ROCmGpuLabel",
+            "  labels      = @($script:ROCmGpuLabels)",
+            "  arch        = $script:ROCmGfxArch",
+            "  names_type  = $(if ($null -ne $script:GpuNamesProbe) { $script:GpuNamesProbe.GetType().FullName } else { $null })",
+            "  names_first = $(if ($null -ne $script:GpuNamesProbe) { $script:GpuNamesProbe[0] } else { $null })",
+            "} | ConvertTo-Json -Compress",
+        ]
+    )
+
+
+def _run(
+    tmp_path: Path,
+    adapters: list[tuple[str, int]],
+    *,
+    env: dict[str, str] | None = None,
+    source: str | None = None,
+    ps51: bool = False,
+    strict: bool = False,
+) -> dict:
+    script = tmp_path / "scan.ps1"
+    script.write_text(
+        _driver(source or _setup_source(), adapters, ps51 = ps51, strict = strict), encoding = "utf-8"
+    )
+    # Minimal env so an exported UNSLOTH_ROCM_GFX_ARCH cannot win assertions.
+    child_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    child_env.update(env or {})
+    proc = subprocess.run(
+        [shutil.which("pwsh") or "pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output = True,
+        text = True,
+        timeout = 120,
+        env = child_env,
+    )
+    assert proc.returncode == 0, f"scan block failed:\n{proc.stdout}\n{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def test_scan_wraps_the_whole_if_in_an_array():
+    block = _amd_scan_block(_setup_source())
+    assert "$wmiGpus = @(if (" in block
+    assert re.search(r"\$wmiGpus = if \(", block) is None
+
+
+def test_gpu_name_list_wraps_the_whole_if_in_an_array():
+    block = _arch_resolution_block(_setup_source())
+    assert "$gpuNames = @(if (" in block
+    assert re.search(r"\$gpuNames = if \(", block) is None
+
+
+def test_installer_forwards_the_arch_through_a_private_handoff():
+    src = INSTALL_PS1.read_text(encoding = "utf-8")
+    forward = src.index(f"$env:{HANDOFF} = $ROCmGfxArch")
+    invoke = src.index("Invoke-ManagedUnslothCli -Python $VenvPython -Arguments $studioArgs")
+    assert forward < invoke, "the arch must be handed over before setup.ps1 is invoked"
+
+
+def test_installer_never_exports_the_public_override():
+    """Exporting UNSLOTH_ROCM_GFX_ARCH makes install_llama_prebuilt.py treat auto-detection as manual."""
+    src = INSTALL_PS1.read_text(encoding = "utf-8")
+    assert re.search(r"\$env:UNSLOTH_ROCM_GFX_ARCH\s*=", src) is None
+
+
+def test_installer_restores_the_private_handoff_after_setup():
+    src = INSTALL_PS1.read_text(encoding = "utf-8")
+    assert f"$previousRocmGfxHandoff = $env:{HANDOFF}" in src
+    assert f"$env:{HANDOFF} = $previousRocmGfxHandoff" in src
+    assert f"Remove-Item Env:{HANDOFF} -ErrorAction SilentlyContinue" in src
+    # The bail must sit inside the restoring try.
+    saved = src.index("$previousRocmGfxHandoff = $env:")
+    bail = src.index("--with-llama-cpp-dir path does not exist")
+    restored = src.index(f"$env:{HANDOFF} = $previousRocmGfxHandoff")
+    assert saved < bail < restored, (saved, bail, restored)
+
+
+def test_setup_consumes_the_handoff_only_after_its_own_inference():
+    block = _arch_resolution_block(_setup_source())
+    assert block.index("gfx arch inferred from GPU name") < block.index(f"$env:{HANDOFF}")
+
+
+@requires_pwsh
+@pytest.mark.parametrize("ps51", [False, True], ids = ["pwsh", "ps51"])
+@pytest.mark.parametrize("strict", [False, True], ids = ["lax", "strict"])
+def test_single_amd_adapter_is_reported(tmp_path, ps51, strict):
+    out = _run(tmp_path, [(_RADEON, 0)], ps51 = ps51, strict = strict)
+    assert out["wmi_array"], f"one adapter must stay an array, got {out['wmi_type']}"
+    assert out["labels"] == [_RADEON]
+    assert out["arch"] == "gfx1151"
+    assert out["label"] == "AMD ROCm (gfx1151)"
+
+
+@requires_pwsh
+def test_every_amd_adapter_is_kept_for_shadowing_inference(tmp_path):
+    out = _run(tmp_path, [(_R780M, 0), (_RX9070, 0)])
+    assert out["labels"] == [_R780M, _RX9070]
+
+
+@requires_pwsh
+def test_a_parked_adapter_still_reports_when_it_is_the_only_one(tmp_path):
+    """Error code 45 is routine on a muxless laptop, so do not drop the host."""
+    out = _run(tmp_path, [(_RX9070, 45)])
+    assert out["wmi_array"]
+    assert out["labels"] == [_RX9070]
+
+
+@requires_pwsh
+def test_a_healthy_adapter_wins_over_a_parked_one(tmp_path):
+    out = _run(tmp_path, [(_RX9070, 45), (_RADEON, 0)])
+    assert out["labels"] == [_RADEON]
+
+
+@requires_pwsh
+@pytest.mark.parametrize("adapters", [[], [(_ARC, 0)]], ids = ["no_adapters", "intel_only"])
+def test_a_host_with_no_amd_adapter_is_not_read_as_amd(tmp_path, adapters):
+    out = _run(tmp_path, adapters)
+    assert out["labels"] == []
+    assert out["label"] is None
+    assert out["arch"] is None
+
+
+@requires_pwsh
+def test_the_adapter_name_reaches_inference_whole(tmp_path):
+    """Unwrapped, $gpuNames is a String and $gpuNames[0] is one character."""
+    out = _run(tmp_path, [(_RADEON, 0)])
+    assert out["names_first"] == _RADEON, "the name was indexed as a string, not as a list"
+    assert "Object[]" in (out["names_type"] or "")
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        (_RADEON, "gfx1151"),
+        (_RX9070, "gfx1201"),
+        (_R9700, "gfx1201"),
+        ("ATI Radeon 9700 PRO", None),
+        ("AMD Radeon RX 9060 XT", "gfx1200"),
+        ("AMD Radeon 890M Graphics", "gfx1150"),
+        ("AMD Radeon 860M Graphics", "gfx1152"),
+        ("AMD Radeon RX 7900 XTX", "gfx1100"),
+        ("AMD Radeon RX 7600", "gfx1102"),
+        (_R780M, "gfx1103"),
+        ("AMD Radeon RX 6800 XT", "gfx1030"),
+        ("AMD Radeon RX 6500 XT", "gfx1034"),
+        ("AMD Radeon HD 8570", None),
+    ],
+)
+def test_a_single_adapter_infers_its_arch(tmp_path, name, expected):
+    assert _run(tmp_path, [(name, 0)])["arch"] == expected
+
+
+@requires_pwsh
+@pytest.mark.parametrize("mask", ["0", "1", "", "-1", "not-a-number", "9", " 0 ", "0,1"])
+@pytest.mark.parametrize(
+    "var", ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"]
+)
+def test_a_pinned_single_gpu_host_still_infers_its_arch(tmp_path, mask, var):
+    """A mask disables the $nameArches[0] rescue, so string indexing shows as no arch."""
+    assert _run(tmp_path, [(_RADEON, 0)], env = {var: mask})["arch"] == "gfx1151"
+
+
+@requires_pwsh
+def test_a_discrete_card_is_preferred_over_a_shadowing_igpu(tmp_path):
+    out = _run(tmp_path, [(_R780M, 0), (_RX9070, 0)])
+    assert out["arch"] == "gfx1201", "the gfx1103 iGPU shadowed the discrete card"
+
+
+@requires_pwsh
+def test_a_pinned_mask_is_honoured_over_the_shadowing_preference(tmp_path):
+    out = _run(tmp_path, [(_R780M, 0), (_RX9070, 0)], env = {"HIP_VISIBLE_DEVICES": "0"})
+    assert out["arch"] == "gfx1103", "an explicit selection must never be repicked"
+
+
+@requires_pwsh
+def test_the_handoff_fills_the_gap_when_nothing_else_resolves(tmp_path):
+    out = _run(tmp_path, [], env = {HANDOFF: "gfx1151"})
+    assert out["arch"] == "gfx1151"
+    assert out["label"] == "AMD ROCm (gfx1151)"
+
+
+@requires_pwsh
+def test_the_handoff_never_deposes_setups_own_inference(tmp_path):
+    out = _run(tmp_path, [(_R780M, 0), (_RX9070, 0)], env = {HANDOFF: "gfx1103"})
+    assert out["arch"] == "gfx1201"
+
+
+@requires_pwsh
+def test_a_user_override_still_wins_over_the_handoff(tmp_path):
+    out = _run(
+        tmp_path,
+        [(_R780M, 0)],
+        env = {"UNSLOTH_ROCM_GFX_ARCH": "gfx90a", HANDOFF: "gfx1103"},
+    )
+    assert out["arch"] == "gfx90a", "the documented operator override outranks an inferred value"
+
+
+@requires_pwsh
+@pytest.mark.parametrize("value", ["GFX1151", "  gfx1151  "])
+def test_the_handoff_is_normalized_like_the_override(tmp_path, value):
+    assert _run(tmp_path, [], env = {HANDOFF: value})["arch"] == "gfx1151"
+
+
+@requires_pwsh
+def test_an_empty_handoff_is_ignored(tmp_path):
+    assert _run(tmp_path, [], env = {HANDOFF: ""})["arch"] is None
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "var", ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"]
+)
+def test_a_mask_suppresses_the_handoff(tmp_path, var):
+    """Under a mask, the installer's unmasked arch may target a GPU the runtime hides."""
+    # RX 580 (gfx803) has no routed arch.
+    adapters = [(_R780M, 0), ("AMD Radeon RX 580", 0)]
+    assert _run(tmp_path, adapters, env = {var: "1", HANDOFF: "gfx1103"})["arch"] is None
+
+
+@requires_pwsh
+def test_a_mask_suppresses_the_handoff_even_with_no_adapters_to_check_it_against(tmp_path):
+    assert _run(tmp_path, [], env = {"HIP_VISIBLE_DEVICES": "0", HANDOFF: "gfx1151"})["arch"] is None
+
+
+@requires_pwsh
+def test_a_user_override_is_the_escape_hatch_under_a_mask(tmp_path):
+    out = _run(
+        tmp_path,
+        [(_R780M, 0), ("AMD Radeon RX 5700 XT", 0)],
+        env = {"HIP_VISIBLE_DEVICES": "1", "UNSLOTH_ROCM_GFX_ARCH": "gfx1010", HANDOFF: "gfx1103"},
+    )
+    assert out["arch"] == "gfx1010"
+
+
+def _installer_scan_block() -> str:
+    src = INSTALL_PS1.read_text(encoding = "utf-8")
+    body = src.index("$amdAdapters = @(Get-CimInstance Win32_VideoController")
+    start = src.rindex("        if (-not $HasROCm) {", 0, body)
+    end = src.index("        if ($HasROCm -or $HipSdkInstalled) {", start)
+    return src[start:end]
+
+
+def _run_installer_scan(
+    tmp_path: Path,
+    adapters: list[tuple[str, int]],
+    cim_error: bool = False,
+) -> dict:
+    items = ", ".join(
+        f"[pscustomobject]@{{ Name = '{name}'; ConfigManagerErrorCode = {code} }}"
+        for name, code in adapters
+    )
+    script = tmp_path / "installer_scan.ps1"
+    script.write_text(
+        "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "$script:cimCalls = 0",
+                (
+                    f"function Get-CimInstance {{ [CmdletBinding()] param([Parameter(ValueFromRemainingArguments = $true)]$Rest) $script:cimCalls++; Write-Error 'partial'; @({items}) }}"
+                    if cim_error
+                    else f"function Get-CimInstance {{ param([Parameter(ValueFromRemainingArguments = $true)]$Rest) $script:cimCalls++; @({items}) }}"
+                ),
+                f"function Get-WmiObject {{ param([Parameter(ValueFromRemainingArguments = $true)]$Rest) @({items}) }}",
+                "function substep { param($a, $b) }",
+                "$HasROCm = $false",
+                "$ROCmGpuLabel = $null",
+                "$ROCmGfxArch = $null",
+                _installer_scan_block(),
+                "@{ label = $ROCmGpuLabel; arch = $ROCmGfxArch; cim = $script:cimCalls; peers = @($wmiAmdNames) }"
+                " | ConvertTo-Json -Compress",
+            ]
+        ),
+        encoding = "utf-8",
+    )
+    proc = subprocess.run(
+        [shutil.which("pwsh") or "pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output = True,
+        text = True,
+        timeout = 120,
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+    assert proc.returncode == 0, f"installer scan failed:\n{proc.stdout}\n{proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+@requires_pwsh
+def test_the_installer_skips_a_disabled_adapter(tmp_path):
+    out = _run_installer_scan(tmp_path, [("AMD Radeon RX 9070 XT", 22), ("AMD Radeon RX 580", 0)])
+    assert out["label"] == "AMD Radeon RX 580"
+    assert out["arch"] is None, "the active card is unsupported, so this host belongs on CPU"
+
+
+@requires_pwsh
+def test_the_peer_scan_reuses_the_routing_scan(tmp_path):
+    out = _run_installer_scan(tmp_path, [("AMD Radeon RX 9070 XT", 22), ("AMD Radeon RX 580", 0)])
+    assert out["arch"] is None
+    assert out["peers"] == ["AMD Radeon RX 580"]
+    assert out["cim"] == 1
+
+
+@requires_pwsh
+def test_the_installer_keeps_a_parked_adapter_when_it_is_the_only_one(tmp_path):
+    out = _run_installer_scan(tmp_path, [("AMD Radeon RX 9070 XT", 45)])
+    assert out["arch"] == "gfx1201"
+
+
+@requires_pwsh
+def test_a_lone_r9700_is_detected_by_both_scans(tmp_path):
+    assert _run(tmp_path, [(_R9700, 0)])["arch"] == "gfx1201"
+    assert _run_installer_scan(tmp_path, [(_R9700, 0)])["arch"] == "gfx1201"
+
+
+@requires_pwsh
+def test_the_installer_and_setup_agree_on_which_adapter_is_active(tmp_path):
+    adapters = [("AMD Radeon RX 9070 XT", 22), (_RADEON, 0)]
+    setup = _run(tmp_path, adapters)
+    assert setup["labels"] == [_RADEON], "setup discards the disabled card"
+    assert _run_installer_scan(tmp_path, adapters)["arch"] == setup["arch"] == "gfx1151"
+
+
+# Kept in step with install.ps1 by test_every_saved_variable_in_the_block_is_covered.
+_CALLER_ENV_NAMES = (
+    "SKIP_STUDIO_BASE",
+    "UNSLOTH_STUDIO_HOME",
+    "UNSLOTH_TAURI_MODE",
+    "_UNSLOTH_STUDIO_RUNTIME_GATE_HANDOFF",
+    "_UNSLOTH_PS_PROXY_DEFAULTS",
+    "STUDIO_PACKAGE_NAME",
+    "UNSLOTH_NO_TORCH",
+    "UNSLOTH_INSTALLER_TORCH_TAG",
+    "SKIP_STUDIO_FRONTEND",
+    "STUDIO_LOCAL_INSTALL",
+    "STUDIO_LOCAL_REPO",
+    "UNSLOTH_LOCAL_LLAMA_CPP_DIR",
+    "UNSLOTH_INSTALL_ROLLBACK_MANAGED",
+    "UNSLOTH_SETUP_PYTHON",
+    "UNSLOTH_WOA_HAS_TORCHAUDIO",
+    "UNSLOTH_WOA_TORCH_PRERELEASE",
+    "UNSLOTH_WOA_SELECTED_TORCH_INDEX",
+    "UNSLOTH_WOA_PYPI_PROVIDED",
+)
+
+# Distinct per variable, or a restore from the wrong save reads as a pass.
+_CALLER_ENV = tuple(
+    (name, "outer-" + name.strip("_").lower().replace("_", "-")) for name in _CALLER_ENV_NAMES
+)
+assert len({sentinel for _, sentinel in _CALLER_ENV}) == len(_CALLER_ENV), "sentinels must differ"
+
+# Presence must vary per variable, or a wrong-flag restore passes by luck.
+_PRESENCE_MASK_BITS = max((len(_CALLER_ENV_NAMES) - 1).bit_length(), 1)
+_PRESENCE_PATTERNS = {
+    "all": lambda i: True,
+    "none": lambda i: False,
+    **{f"mask{k}": (lambda i, k = k: bool((i >> k) & 1)) for k in range(_PRESENCE_MASK_BITS)},
+    **{f"cmask{k}": (lambda i, k = k: not ((i >> k) & 1)) for k in range(_PRESENCE_MASK_BITS)},
+}
+
+
+def _present_names(pattern: str) -> tuple[str, ...]:
+    keep = _PRESENCE_PATTERNS[pattern]
+    return tuple(name for i, name in enumerate(_CALLER_ENV_NAMES) if keep(i))
+
+
+def test_the_presence_masks_separate_every_ordered_pair():
+    patterns = [_present_names(p) for p in _PRESENCE_PATTERNS]
+    for a in _CALLER_ENV_NAMES:
+        for b in _CALLER_ENV_NAMES:
+            if a == b:
+                continue
+            assert any(a in p and b not in p for p in patterns), (
+                f"no pattern has {a} present while {b} is absent, so a restore of {a} reading "
+                f"{b}'s $hadPrevious flag is invisible"
+            )
+
+
+def _assert_caller_env_restored(out: dict, present: tuple[str, ...], what: str) -> None:
+    """An empty value still counts as present on pwsh 7.5+."""
+    for name, sentinel in _CALLER_ENV:
+        key = name.lower()
+        if name in present:
+            assert out[key + "_set"] is True, f"{what} removed {name}, which the caller had set"
+            assert out[key] == sentinel, f"{what} left {name} as install.ps1 set it"
+        else:
+            assert (
+                out[key + "_set"] is False
+            ), f"{what} left {name} behind in a shell that never had it, as {out[key]!r}"
+
+
+def _existing_llama_dir(tmp_path: Path) -> Path:
+    path = tmp_path / "llama.cpp"
+    path.mkdir(exist_ok = True)
+    return path
+
+
+def _studio_home_dir(tmp_path: Path) -> Path:
+    path = tmp_path / "studio-home"
+    path.mkdir(exist_ok = True)
+    return path
+
+
+def _studio_repo_dir(tmp_path: Path) -> Path:
+    path = tmp_path / "studio-local-repo"
+    path.mkdir(exist_ok = True)
+    return path
+
+
+# Only env_redirect_local makes the STUDIO_HOME and LOCAL_REPO else-arm restores matter.
+_STUDIO_MODES = ("default", "env_redirect_local")
+
+
+def _studio_mode_lines(tmp_path: Path, studio_mode: str) -> list[str]:
+    if studio_mode == "default":
+        return [
+            "$StudioLocalInstall = $false; $RepoRoot = $null",
+            "$StudioRedirectMode = 'none'; $StudioHome = $null",
+        ]
+    return [
+        f"$StudioLocalInstall = $true; $RepoRoot = '{_studio_repo_dir(tmp_path)}'",
+        f"$StudioRedirectMode = 'env'; $StudioHome = '{_studio_home_dir(tmp_path)}'",
+    ]
+
+
+def _caller_env_report() -> str:
+    return "\n".join(
+        f"  {name.lower()} = $(if (Test-Path Env:{name}) {{ $env:{name} }} else {{ $null }})\n"
+        f"  {name.lower()}_set = [bool](Test-Path Env:{name})"
+        for name, _ in _CALLER_ENV
+    )
+
+
+def _handoff_lifecycle_block() -> str:
+    src = INSTALL_PS1.read_text(encoding = "utf-8")
+    start = src.index("    $previousSkipStudioBase = $env:SKIP_STUDIO_BASE")
+    end = src.index("    if ($setupExit -ne 0) {", start)
+    return src[start:end]
+
+
+def _run_handoff_lifecycle(
+    tmp_path: Path,
+    *,
+    arch: str | None,
+    inherited: str | None,
+    fails: bool,
+    bails: bool = False,
+    with_llama_cpp_dir: bool = False,
+    caller_env: str = "all",
+    studio_mode: str = "default",
+) -> dict:
+    assert not (bails and with_llama_cpp_dir), "the bail and the success path are exclusive"
+    assert studio_mode in _STUDIO_MODES, studio_mode
+    present = _present_names(caller_env)
+    call = "Invoke-ManagedUnslothCli -Python $VenvPython -Arguments $studioArgs"
+    block = _handoff_lifecycle_block()
+    assert call in block, "install.ps1 no longer makes the setup call this harness replaces"
+    # Read at the call: what the child inherits, not what the finally leaves.
+    probe = (
+        "$script:SeenByChild = $env:_UNSLOTH_ROCM_GFX_ARCH_HANDOFF; "
+        "$script:SeenLlamaCppDir = $env:UNSLOTH_LOCAL_LLAMA_CPP_DIR; "
+        "$script:SeenStudioHome = $(if (Test-Path Env:UNSLOTH_STUDIO_HOME) "
+        "{ $env:UNSLOTH_STUDIO_HOME } else { $null }); "
+        "$script:SeenLocalRepo = $(if (Test-Path Env:STUDIO_LOCAL_REPO) "
+        "{ $env:STUDIO_LOCAL_REPO } else { $null })"
+    )
+    body = block.replace(call, probe + ("; throw 'setup exploded'" if fails else ""))
+    script = tmp_path / "handoff.ps1"
+    script.write_text(
+        "\n".join(
+            [
+                "$ErrorActionPreference = 'Stop'",
+                "$UnslothProxyHandoffJson = $null",
+                "$UnslothExe = 'stub'; $studioArgs = @(); $setupExit = 0",
+                # Undefined inputs throw under Stop, get swallowed, and the probe never runs.
+                "$PackageName = 'unsloth'; $SkipTorch = $false; $TauriMode = $false",
+                *_studio_mode_lines(tmp_path, studio_mode),
+                (
+                    f"$WithLlamaCppDir = '{tmp_path / 'no-such-llama.cpp'}'"
+                    if bails
+                    else f"$WithLlamaCppDir = '{_existing_llama_dir(tmp_path)}'"
+                    if with_llama_cpp_dir
+                    else "$WithLlamaCppDir = $null"
+                )
+                + "; $VenvPython = 'stub-python'; $VenvDir = 'stub-venv'",
+                "$TorchIndexUrl = $null; $ROCmIndexUrl = $null",
+                "function Get-ExpectedTorchFlavorTag { param($TorchIndexUrl, $ROCmIndexUrl) 'cu128' }",
+                "function Get-InstalledTorchVersionRaw { param($Python) '' }",
+                "function ConvertTo-TorchNumericRelease { param($Raw) $null }",
+                "function Write-StudioLine { param($Message, $ForegroundColor) }",
+                "function Write-ApplicationControlBlocked { param($Message, $Detail) }",
+                "function Exit-InstallFailure { param($Message) 1 }",
+                "$script:SeenByChild = '<never ran>'; $script:SeenLlamaCppDir = '<never ran>'",
+                "$script:SeenStudioHome = '<never ran>'; $script:SeenLocalRepo = '<never ran>'",
+                "$script:BlockError = $null",
+                "$script:ManagedUnslothCliExit = 0",
+                "$script:PrevTorchPin = $null",
+                "$ROCmGfxArch = " + ("$null" if arch is None else f"'{arch}'"),
+                # In a function so the block's bail returns from it, not the script.
+                "function Invoke-HandoffBlock {",
+                "try {",
+                body,
+                "} catch { $script:BlockError = $_.ToString() }",
+                "}",
+                "Invoke-HandoffBlock | Out-Null",
+                "@{",
+                "  seen_by_child = $script:SeenByChild",
+                "  seen_llama_cpp_dir = $script:SeenLlamaCppDir",
+                "  seen_studio_home = $script:SeenStudioHome",
+                "  seen_local_repo = $script:SeenLocalRepo",
+                "  block_error = $script:BlockError",
+                "  after = $(if (Test-Path Env:_UNSLOTH_ROCM_GFX_ARCH_HANDOFF) { $env:_UNSLOTH_ROCM_GFX_ARCH_HANDOFF } else { $null })",
+                "  after_set = [bool](Test-Path Env:_UNSLOTH_ROCM_GFX_ARCH_HANDOFF)",
+                "  public = $(if (Test-Path Env:UNSLOTH_ROCM_GFX_ARCH) { $env:UNSLOTH_ROCM_GFX_ARCH } else { $null })",
+                _caller_env_report(),
+                "} | ConvertTo-Json -Compress",
+            ]
+        ),
+        encoding = "utf-8",
+    )
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "UNSLOTH_ROCM_GFX_ARCH": "gfx90a"}
+    env.update({name: sentinel for name, sentinel in _CALLER_ENV if name in present})
+    if inherited is not None:
+        env[HANDOFF] = inherited
+    proc = subprocess.run(
+        [shutil.which("pwsh") or "pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output = True,
+        text = True,
+        timeout = 120,
+        env = env,
+    )
+    assert proc.returncode == 0, f"handoff block failed:\n{proc.stdout}\n{proc.stderr}"
+    # Last JSON line only: a stub may emit its return value first.
+    reports = [line for line in proc.stdout.splitlines() if line.startswith("{")]
+    assert reports, f"the handoff block printed no report:\n{proc.stdout}\n{proc.stderr}"
+    out = json.loads(reports[-1])
+    if fails:
+        assert "setup exploded" in (
+            out.get("block_error") or ""
+        ), f"the block failed before the injected throw: {out.get('block_error')}"
+    else:
+        assert not out.get("block_error"), f"the handoff block threw: {out['block_error']}"
+    return out
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "caller_env", list(_PRESENCE_PATTERNS), ids = [f"caller_env_{p}" for p in _PRESENCE_PATTERNS]
+)
+@pytest.mark.parametrize("fails", [False, True], ids = ["setup_ok", "setup_throws"])
+@pytest.mark.parametrize(
+    "arch, inherited",
+    [(None, None), ("gfx1151", None), (None, "gfx1030"), ("gfx1151", "gfx1030")],
+    ids = ["nothing", "resolved", "inherited", "resolved_over_inherited"],
+)
+def test_the_caller_environment_survives_the_setup_call(
+    tmp_path, arch, inherited, fails, caller_env
+):
+    out = _run_handoff_lifecycle(
+        tmp_path,
+        arch = arch,
+        inherited = inherited,
+        fails = fails,
+        caller_env = caller_env,
+    )
+    assert out["after_set"] is (inherited is not None), "the handoff outlived the setup call"
+    assert out["after"] == inherited
+    assert out["public"] == "gfx90a", "a user's own override must come back untouched"
+    _assert_caller_env_restored(out, _present_names(caller_env), "the setup call")
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "caller_env", list(_PRESENCE_PATTERNS), ids = [f"caller_env_{p}" for p in _PRESENCE_PATTERNS]
+)
+@pytest.mark.parametrize("fails", [False, True], ids = ["setup_ok", "setup_throws"])
+def test_the_optional_handoffs_are_restored_when_this_run_sets_them(tmp_path, fails, caller_env):
+    out = _run_handoff_lifecycle(
+        tmp_path,
+        arch = "gfx1151",
+        inherited = None,
+        fails = fails,
+        caller_env = caller_env,
+        studio_mode = "env_redirect_local",
+    )
+    assert out["seen_studio_home"] == str(
+        _studio_home_dir(tmp_path)
+    ), "the env-redirect install did not hand its studio home to the child"
+    assert out["seen_local_repo"] == str(
+        _studio_repo_dir(tmp_path)
+    ), "the --local install did not hand its repo to the child"
+    _assert_caller_env_restored(out, _present_names(caller_env), "the env-redirect local install")
+
+
+def test_every_save_sits_above_the_handoff_try():
+    block = _handoff_lifecycle_block()
+    assert block.count("\n    try {") == 1, "the block no longer has exactly one handoff try"
+    try_at = block.index("\n    try {")
+    saves = list(re.finditer(r"\$previous(\w+) = \$env:(\w+)", block))
+    flags = list(re.finditer(r"\$hadPrevious(\w+) = \(\$null -ne \$previous\w+\)", block))
+    assert {m.group(2) for m in saves} == {name for name, _ in _CALLER_ENV} | {HANDOFF}
+    assert len(flags) == len(saves), (
+        f"{len(saves)} saves but {len(flags)} $hadPrevious flags; a save without its flag "
+        "restores through an unbound $null and takes the remove arm"
+    )
+    for m in saves:
+        assert m.start() < try_at, (
+            f"the save of {m.group(2)} sits inside the try, so anything that throws above it "
+            "leaves $hadPrevious unbound and the finally removes a value the caller owned"
+        )
+    for m in flags:
+        assert m.start() < try_at, (
+            f"$hadPrevious{m.group(1)} is bound inside the try, so a throw above it leaves the "
+            "flag $null and the finally takes the remove arm against a caller that had a value"
+        )
+
+
+_RESTORE_INLINE = re.compile(r"\$env:(\w+) = \$previous\w+")
+_RESTORE_TABLE_ROW = re.compile(
+    r"""@\(\s*["'](\w+)["']\s*,\s*\$hadPrevious\w+\s*,\s*\$previous\w+\s*\)"""
+)
+_RESTORE_TABLE_APPLY = re.compile(r"""Set-Item\s+["']Env:\$\(""")
+
+
+def _restored_names(block: str) -> set[str]:
+    names = set(_RESTORE_INLINE.findall(block))
+    rows = set(_RESTORE_TABLE_ROW.findall(block))
+    if rows:
+        assert _RESTORE_TABLE_APPLY.search(block), (
+            "the finally carries a restore table for "
+            f'{sorted(rows)} but nothing walks it with Set-Item "Env:$(...)", so those '
+            "variables are left exactly as install.ps1 set them for the child"
+        )
+        names |= rows
+    return names
+
+
+def test_the_restore_reader_sees_both_spellings_and_no_others():
+    inline = "    $env:SKIP_STUDIO_BASE = $previousSkipStudioBase\n"
+    table = (
+        "    foreach ($_p in @(\n"
+        '            @("UNSLOTH_WOA_HAS_TORCHAUDIO", $hadPreviousA, $previousA),\n'
+        '            @("UNSLOTH_WOA_PYPI_PROVIDED", $hadPreviousB, $previousB))) {\n'
+        '        if ($_p[1]) { Set-Item "Env:$($_p[0])" $_p[2] }\n'
+        "    }\n"
+    )
+    assert _restored_names(inline) == {"SKIP_STUDIO_BASE"}
+    assert _restored_names(table) == {"UNSLOTH_WOA_HAS_TORCHAUDIO", "UNSLOTH_WOA_PYPI_PROVIDED"}
+    assert _restored_names(inline + table) == {
+        "SKIP_STUDIO_BASE",
+        "UNSLOTH_WOA_HAS_TORCHAUDIO",
+        "UNSLOTH_WOA_PYPI_PROVIDED",
+    }
+    assert _restored_names("    $previousSkipStudioBase = $env:SKIP_STUDIO_BASE\n") == set()
+    with pytest.raises(AssertionError, match = "nothing walks it"):
+        _restored_names(table.split("        if (")[0])
+
+
+def test_every_saved_variable_in_the_block_is_covered():
+    """UV_CACHE_DIR, TMP and TEMP are saved far outside this block, so are excluded."""
+    block = _handoff_lifecycle_block()
+    covered = {name for name, _ in _CALLER_ENV} | {HANDOFF}
+    saved = set(re.findall(r"\$previous\w+ = \$env:(\w+)", block))
+    # A save above the slice anchor is invisible here, but its restore is not.
+    restored = _restored_names(block)
+    assert restored == covered, (
+        "the block restores variables this file does not claim to cover: "
+        f"{sorted(restored - covered)} (a save prepended above the slice anchor looks like this); "
+        f"and claims ones it no longer restores: {sorted(covered - restored)}"
+    )
+    assert saved == restored, (
+        "saves and restores in the block disagree: saved but never restored "
+        f"{sorted(saved - restored)}; restored but not saved inside the slice "
+        f"{sorted(restored - saved)}"
+    )
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "caller_env", list(_PRESENCE_PATTERNS), ids = [f"caller_env_{p}" for p in _PRESENCE_PATTERNS]
+)
+def test_the_bail_restores_the_caller_environment(tmp_path, caller_env):
+    out = _run_handoff_lifecycle(
+        tmp_path,
+        arch = "gfx1151",
+        inherited = "gfx1030",
+        fails = False,
+        bails = True,
+        caller_env = caller_env,
+    )
+    assert out["seen_by_child"] == "<never ran>", "the bail did not happen before the setup call"
+    assert out["after"] == "gfx1030", "the caller's inherited handoff was not restored by the bail"
+    assert out["after_set"] is True
+    _assert_caller_env_restored(out, _present_names(caller_env), "the bail")
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "caller_env", list(_PRESENCE_PATTERNS), ids = [f"caller_env_{p}" for p in _PRESENCE_PATTERNS]
+)
+def test_a_real_llama_cpp_dir_is_handed_over_and_then_put_back(tmp_path, caller_env):
+    out = _run_handoff_lifecycle(
+        tmp_path,
+        arch = "gfx1151",
+        inherited = "gfx1030",
+        fails = False,
+        with_llama_cpp_dir = True,
+        caller_env = caller_env,
+    )
+    assert out["seen_by_child"] == "gfx1151", "the block did not reach the setup call"
+    assert out["seen_llama_cpp_dir"] == str(
+        _existing_llama_dir(tmp_path).resolve()
+    ), "the child did not inherit the --with-llama-cpp-dir directory"
+    assert out["after"] == "gfx1030", "the caller's inherited handoff was not restored"
+    _assert_caller_env_restored(out, _present_names(caller_env), "the llama.cpp handoff")
+
+
+@requires_pwsh
+@pytest.mark.parametrize(
+    "arch, inherited, expected",
+    [("gfx1151", None, "gfx1151"), ("gfx1151", "gfx1030", "gfx1151"), (None, "gfx1030", None)],
+    ids = ["resolved", "resolved_over_inherited", "stale_only"],
+)
+@pytest.mark.parametrize("caller_env", sorted(_PRESENCE_PATTERNS), ids = sorted(_PRESENCE_PATTERNS))
+def test_only_this_runs_arch_is_handed_to_the_child(
+    tmp_path, arch, inherited, expected, caller_env
+):
+    """Only the empty-caller pattern catches a clear keyed off the $hadPrevious flag."""
+    out = _run_handoff_lifecycle(
+        tmp_path, arch = arch, inherited = inherited, fails = False, caller_env = caller_env
+    )
+    assert out["seen_by_child"] == expected
+
+
+@requires_pwsh
+def test_these_assertions_fail_without_the_array_wraps(tmp_path):
+    unfixed = _without_the_array_wraps(_setup_source())
+    before = _run(tmp_path, [(_RADEON, 0)], source = unfixed, ps51 = True)
+    pinned = _run(tmp_path, [(_RADEON, 0)], source = unfixed, env = {"HIP_VISIBLE_DEVICES": "0"})
+    assert not before["wmi_array"], "the unwrapped scan should collapse to a scalar"
+    assert before["label"] is None, "the unwrapped scan should report no GPU under 5.1 semantics"
+    assert pinned["arch"] is None, "the unwrapped name list should infer nothing when pinned"
+
+
+@requires_pwsh
+def test_the_peer_scan_asks_again_after_a_routing_scan_error(tmp_path):
+    out = _run_installer_scan(
+        tmp_path, [("AMD Radeon RX 9070 XT", 22), ("AMD Radeon RX 580", 0)], cim_error = True
+    )
+    assert out["arch"] is None
+    assert out["cim"] == 2

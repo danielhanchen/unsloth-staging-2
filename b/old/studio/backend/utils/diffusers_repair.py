@@ -1,0 +1,324 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable
+
+import structlog
+
+logger = structlog.get_logger(__name__)
+
+DISABLE_ENV_VAR = "UNSLOTH_DISABLE_DIFFUSERS_AUTOREPAIR"
+_STUDIO_DIR = Path(__file__).resolve().parents[2]
+_INSTALLER = _STUDIO_DIR / "install_python_stack.py"
+_MAIN_PIN = _STUDIO_DIR / "backend" / "requirements" / "diffusers-main.txt"
+# With app import, must fit desktop app's 300 s start limit.
+_REPAIR_TIMEOUT_S = 120
+_INSTALL_MIN_TIMEOUT_S = 30
+_INSTALLED, _NOTHING_TO_DO = 0, 1
+# Mirrors installer's DIFFUSERS_MAIN_MIN_PYTHON.
+_MAIN_MIN_PYTHON = (3, 11)
+
+# Unattended: no secrets or index redirects; startup needs the Windows names.
+_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "UV_SYSTEM_CERTS",
+        "UV_NATIVE_TLS",
+        "UV_OFFLINE",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "UNSLOTH_DIFFUSERS_MAIN",
+    }
+)
+
+
+def _opted_out(main_active: bool = True) -> bool:
+    if os.environ.get(DISABLE_ENV_VAR) == "1":
+        return True
+    if not main_active:
+        return False
+    value = (os.environ.get("UNSLOTH_DIFFUSERS_MAIN") or "").strip().lower()
+    return value in ("0", "false", "no", "off")
+
+
+def _target(main_active: bool) -> str:
+    return "main build" if main_active else "release"
+
+
+def _main_pin_active() -> bool:
+    try:
+        text = _MAIN_PIN.read_text(encoding = "utf-8-sig")
+    except (OSError, ValueError):
+        return False
+    return any(
+        line.strip() and not line.strip().startswith("#") and "git+" in line
+        for line in text.splitlines()
+    )
+
+
+def _release_behind() -> bool:
+    try:
+        from importlib.metadata import version
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        installed = version("diffusers")
+        text = (_MAIN_PIN.parent / "diffusers-pin.txt").read_text(encoding = "utf-8-sig")
+    except Exception:  # noqa: BLE001 - no diffusers or no pin file is the installer's job
+        return False
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        try:
+            requirement = Requirement(line) if line else None
+        except Exception:  # noqa: BLE001 - a line packaging cannot parse names no target
+            requirement = None
+        if requirement is None or requirement.name.lower() != "diffusers":
+            continue
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
+        for spec in requirement.specifier:
+            if spec.operator == "==":
+                try:
+                    return Version(installed) < Version(spec.version)
+                except Exception:  # noqa: BLE001 - an unparseable version is left alone
+                    return False
+    return False
+
+
+def _diffusers_is_an_index_install() -> bool:
+    try:
+        from importlib.metadata import distribution
+        dist = distribution("diffusers")
+    except Exception:  # noqa: BLE001 - no diffusers at all is the installer's job, not this one
+        return False
+    try:
+        payload = json.loads(dist.read_text("direct_url.json") or "{}")
+    except (ValueError, OSError):
+        payload = {}
+    if not isinstance(payload, dict):
+        return True
+    # dir_info: a user's local or editable checkout, not ours to replace.
+    return not ("vcs_info" in payload or "archive_info" in payload or "dir_info" in payload)
+
+
+def _repair_env() -> dict[str, str]:
+    env = {key: os.environ[key] for key in _ENV_ALLOWLIST if key in os.environ}
+    env["VIRTUAL_ENV"] = sys.prefix
+    try:
+        from utils.mlx_repair import _uv_executable
+        uv = _uv_executable()
+    except Exception:  # noqa: BLE001 - without uv the installer falls back to pip
+        uv = None
+    # GUI launches get a minimal PATH, where the installer looks up uv.
+    if uv:
+        env["PATH"] = os.pathsep.join(filter(None, (str(Path(uv).parent), env.get("PATH"))))
+    return env
+
+
+def _peer_holds_pass() -> bool:
+    try:
+        from studio.install_manifest import pass_lock
+    except Exception:  # noqa: BLE001 - no lock to read is no peer to wait for
+        return False
+    with pass_lock() as uncontended:
+        return not uncontended
+
+
+class PeerInstallInProgress(RuntimeError):
+    """A peer still holds the install lock at timeout: imports are unsafe."""
+
+
+class InstallInterrupted(RuntimeError):
+    """Our install was stopped at its deadline: environment may be half replaced."""
+
+
+PEER_INSTALL_MESSAGE = (
+    "Another Unsloth install or update is still changing this environment after "
+    f"{_REPAIR_TIMEOUT_S}s. Start Unsloth Studio again once it has finished."
+)
+INTERRUPTED_MESSAGE = (
+    "Installing the pinned Diffusers build was stopped part way, so this environment may be "
+    "half updated. Start Unsloth Studio again to finish it, or run `unsloth studio update`."
+)
+
+
+def _record_failure(main_active: bool = True) -> None:
+    key = "diffusers_main_repair" if main_active else "diffusers_release_repair"
+    try:
+        from studio.install_manifest import update_manifest
+        update_manifest(**{key: "failed"})
+    except Exception as exc:  # noqa: BLE001 - unrecorded means the next start tries again
+        logger.warning("diffusers self-heal could not record its failure: %s", exc)
+
+
+def _installer_would_skip(main_active: bool = True) -> bool:
+    if main_active and sys.version_info[:2] < _MAIN_MIN_PYTHON:
+        return True
+    try:
+        from studio.install_manifest import read_manifest
+        manifest = read_manifest() or {}
+    except Exception:  # noqa: BLE001 - an unreadable manifest is no record of a failed try
+        return False
+    if not main_active:
+        return manifest.get("diffusers_release_repair") == "failed"
+    step_results = manifest.get("step_results")
+    update_failed = (
+        isinstance(step_results, dict) and step_results.get("diffusers-main.txt") == "failed"
+    )
+    return manifest.get("diffusers_main_repair") == "failed" or update_failed
+
+
+def _run_installer(flag: str, timeout: float) -> "tuple[int | None, str]":
+    from utils.child_stdio import utf8_child_env
+    from utils.process_lifetime import adopt_pid, child_popen_kwargs, forget_pid, terminate_pid
+
+    kwargs = child_popen_kwargs()
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [sys.executable, str(_INSTALLER), flag],
+        env = utf8_child_env(_repair_env()),
+        stdout = subprocess.PIPE,
+        stderr = subprocess.STDOUT,
+        text = True,
+        encoding = "utf-8",
+        errors = "replace",
+        **kwargs,
+    )
+    adopt_pid(proc.pid)
+    try:
+        output, _ = proc.communicate(timeout = timeout)
+    except subprocess.TimeoutExpired:
+        terminate_pid(proc.pid, owner_verified = True)
+        proc.kill()
+        proc.wait()
+        return None, ""
+    finally:
+        if proc.poll() is not None:
+            forget_pid(proc.pid)
+    return proc.returncode, output or ""
+
+
+def _run_repair(
+    echo: Callable[[str], None],
+    prefetch: bool = True,
+    main_active: bool = True,
+) -> bool:
+    started = time.monotonic()
+    if prefetch:
+        try:
+            code, output = _run_installer("--prefetch-diffusers-main", _REPAIR_TIMEOUT_S)
+        except OSError as exc:
+            logger.warning("diffusers self-heal could not start the installer: %s", exc)
+            return False
+        if code is None:
+            # Prefetch takes no lock: a peer may be replacing packages.
+            if _peer_holds_pass():
+                logger.warning("diffusers self-heal timed out while a peer's dependency pass ran")
+                raise PeerInstallInProgress(PEER_INSTALL_MESSAGE)
+            _record_failure(main_active)
+            echo(
+                f"  - the pinned Diffusers build took over {_REPAIR_TIMEOUT_S}s to download and "
+                "was stopped; run `unsloth studio update` to install it"
+            )
+            logger.warning("diffusers self-heal timed out after %ss", _REPAIR_TIMEOUT_S)
+            return False
+        if code not in (0, _NOTHING_TO_DO):
+            logger.warning("diffusers prefetch failed. Installer output:\n%s", output[-4000:])
+    budget = max(_INSTALL_MIN_TIMEOUT_S, _REPAIR_TIMEOUT_S - (time.monotonic() - started))
+    try:
+        code, output = _run_installer("--repair-diffusers-main", budget)
+    except OSError as exc:
+        logger.warning("diffusers self-heal could not start the installer: %s", exc)
+        return False
+    if code is None:
+        # Remaining lock is a peer's: abort, don't change its manifest.
+        if _peer_holds_pass():
+            logger.warning("diffusers self-heal timed out behind a peer's dependency pass")
+            raise PeerInstallInProgress(PEER_INSTALL_MESSAGE)
+        # May be half replaced: unsafe to import; not marked failed, so retries.
+        logger.warning("diffusers self-heal install stopped after %.0fs", budget)
+        raise InstallInterrupted(INTERRUPTED_MESSAGE)
+    if code == _INSTALLED:
+        echo("  - installed the pinned Diffusers build")
+        logger.info("diffusers self-heal installed the pinned Diffusers %s", _target(main_active))
+        return True
+    if code != _NOTHING_TO_DO:
+        echo(
+            "  - could not install the pinned Diffusers build; run `unsloth studio update` to retry"
+        )
+        logger.warning(
+            "diffusers self-heal could not install the pinned build; run `unsloth studio "
+            "update` to retry. Installer output:\n%s",
+            output[-4000:],
+        )
+    return False
+
+
+def _loaded_replaceable_modules() -> "list[str]":
+    return [name for name in ("huggingface_hub", "diffusers") if name in sys.modules]
+
+
+def repair_diffusers_before_imports(echo: Callable[[str], None] = lambda _line: None) -> bool:
+    main_active = _main_pin_active()
+    if _opted_out(main_active) or not _MAIN_PIN.is_file() or not _INSTALLER.is_file():
+        return False
+    candidate = _diffusers_is_an_index_install() and (main_active or _release_behind())
+    if candidate and not _installer_would_skip(main_active):
+        loaded = _loaded_replaceable_modules()
+        if loaded:
+            echo(
+                f"  - skipped the pinned Diffusers build: {', '.join(loaded)} is already imported "
+                "in this process; run `unsloth studio update`, then restart it"
+            )
+            logger.warning("diffusers self-heal skipped: %s already imported", ", ".join(loaded))
+            return False
+        echo("  - installing the pinned Diffusers build (first start after an update)...")
+        prefetch = True
+    elif _peer_holds_pass():
+        echo("  - waiting for another Unsloth install or update to finish...")
+        prefetch = False
+    else:
+        return False
+    logger.info(
+        "installing the pinned Diffusers %s. Set %s=1 to disable.",
+        _target(main_active),
+        DISABLE_ENV_VAR,
+    )
+    return _run_repair(echo, prefetch = prefetch, main_active = main_active)

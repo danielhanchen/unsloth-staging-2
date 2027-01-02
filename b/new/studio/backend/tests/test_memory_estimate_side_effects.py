@@ -1,0 +1,788 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+import sys
+import threading
+import time
+import types as _types
+from pathlib import Path
+
+import pytest
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+_loggers_stub = _types.ModuleType("loggers")
+_loggers_stub.get_logger = lambda name: __import__("logging").getLogger(name)
+sys.modules.setdefault("loggers", _loggers_stub)
+
+_structlog_stub = _types.ModuleType("structlog")
+_structlog_stub.get_logger = lambda *a, **k: __import__("logging").getLogger("stub")
+sys.modules.setdefault("structlog", _structlog_stub)
+
+# Only stub httpx when missing; otherwise huggingface_hub.errors imports break.
+try:
+    import httpx as _httpx_real  # noqa: F401
+except ImportError:
+    _httpx_stub = _types.ModuleType("httpx")
+    for _exc_name in (
+        "ConnectError",
+        "TimeoutException",
+        "ReadTimeout",
+        "ReadError",
+        "RemoteProtocolError",
+        "CloseError",
+        "HTTPError",
+        "RequestError",
+    ):
+        setattr(_httpx_stub, _exc_name, type(_exc_name, (Exception,), {}))
+
+    class _FakeTimeout:
+        def __init__(self, *a, **kw):
+            pass
+
+    _httpx_stub.Timeout = _FakeTimeout
+    _httpx_stub.Response = type("Response", (), {})
+    _httpx_stub.Client = type(
+        "Client",
+        (),
+        {
+            "__init__": lambda self, **kw: None,
+            "__enter__": lambda self: self,
+            "__exit__": lambda self, *a: None,
+        },
+    )
+    sys.modules["httpx"] = _httpx_stub
+
+import asyncio  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import routes.inference as ri  # noqa: E402
+from models.inference import EstimateMemoryRequest  # noqa: E402
+
+import importlib.util as _ilu  # noqa: E402
+
+_kv_spec = _ilu.spec_from_file_location(
+    "_kv_cache_estimation_for_estimate_side_effects",
+    Path(__file__).resolve().parent / "test_kv_cache_estimation.py",
+)
+_kv_mod = _ilu.module_from_spec(_kv_spec)
+_kv_spec.loader.exec_module(_kv_mod)
+_make_gguf_bytes = _kv_mod._make_gguf_bytes
+
+
+@pytest.fixture(autouse = True)
+def _side_effect_caches_are_clean():
+    ri._estimate_files_cache.clear()
+    ri._estimate_config_cache.clear()
+    yield
+    ri._estimate_files_cache.clear()
+    ri._estimate_config_cache.clear()
+
+
+_SIDE_EFFECT_GQA_FIELDS = {
+    "context_length": 8192,
+    "block_count": 12,
+    "attention.head_count": 8,
+    "attention.head_count_kv": 4,
+    "attention.key_length": 64,
+    "attention.value_length": 64,
+    "embedding_length": 512,
+}
+
+
+@pytest.fixture
+def side_effect_gguf(tmp_path) -> str:
+    arch = "qwen3"
+    kv = {"general.architecture": arch}
+    kv.update({f"{arch}.{k}": v for k, v in _SIDE_EFFECT_GQA_FIELDS.items()})
+    path = tmp_path / "side_effects.gguf"
+    path.write_bytes(_make_gguf_bytes(arch, kv))
+    return str(path)
+
+
+def _run_estimate(fastapi_request = None, **kwargs):
+    return asyncio.run(
+        ri.estimate_memory(
+            EstimateMemoryRequest(**kwargs),
+            fastapi_request = fastapi_request,
+            current_subject = "test",
+        )
+    )
+
+
+def _request_carrying_slots(slots: int):
+    return SimpleNamespace(app = SimpleNamespace(state = SimpleNamespace(llama_parallel_slots = slots)))
+
+
+def _priced_locally(monkeypatch, gguf_path: str):
+    config = SimpleNamespace(
+        identifier = "local/model",
+        gguf_file = gguf_path,
+        is_gguf = True,
+        gguf_mmproj_file = None,
+        gguf_mtp_file = None,
+        gguf_dspark_file = None,
+        gguf_dflash_file = None,
+    )
+    monkeypatch.setattr(ri, "_cached_estimate_config", lambda *a, **kw: config)
+    monkeypatch.setattr(ri, "_gguf_resident_file_gb", lambda cfg, **kw: 2.0)
+    return config
+
+
+def _pin_on_disk(monkeypatch):
+    monkeypatch.setattr(ri, "_estimate_target_is_on_this_disk", lambda _id: True)
+    monkeypatch.setattr(
+        ri,
+        "_estimate_disk_residency",
+        lambda _id: getattr(ri, "_ESTIMATE_DISK_PRESENT", "present"),
+        raising = False,
+    )
+
+
+def _hub_offline_now() -> bool:
+    """Read the HF_HUB_OFFLINE constant: the env var is only read at import."""
+    import huggingface_hub.constants as _hf_constants
+    return bool(_hf_constants.HF_HUB_OFFLINE)
+
+
+class TestTheOnDiskGateAndTheNetwork:
+    def test_a_host_with_no_establishable_cache_root_yields_no_roots(self, monkeypatch):
+        def _tier_one_import_fails():
+            raise ModuleNotFoundError("No module named 'structlog'")
+
+        monkeypatch.setattr(
+            ri, "_estimate_hf_cache_roots", ri._estimate_hf_cache_roots, raising = False
+        )
+        import hub.utils.hf_cache_state as _state
+        import utils.hf_cache_settings as _settings
+
+        monkeypatch.setattr(_state, "hf_cache_roots", _tier_one_import_fails)
+        monkeypatch.setattr(_settings, "known_hf_hub_caches", lambda: [])
+        import huggingface_hub.constants as _hf_constants
+
+        monkeypatch.setattr(_hf_constants, "HF_HUB_CACHE", "/nonexistent/hf/hub")
+
+        assert ri._estimate_hf_cache_roots() == []
+
+    def test_no_cache_root_means_the_gate_cannot_refuse_anything(self, monkeypatch):
+        monkeypatch.setattr(ri, "_estimate_hf_cache_roots", list)
+        assert ri._estimate_target_is_on_this_disk("org/definitely-not-cached") is True
+
+    def test_a_gate_that_could_not_be_answered_never_resolves_online(self, monkeypatch):
+        # The gate fails open and resolution retries online; observe the offline switch.
+        monkeypatch.setattr(ri, "_estimate_hf_cache_roots", list)
+        offline_at_each_call = []
+
+        def _fake_from_identifier(**kwargs):
+            offline_at_each_call.append(_hub_offline_now())
+            return None
+
+        monkeypatch.setattr(ri.ModelConfig, "from_identifier", staticmethod(_fake_from_identifier))
+
+        resp = _run_estimate(model_path = "org/definitely-not-cached")
+        assert resp.available is False
+        assert offline_at_each_call, "the resolution never ran at all"
+        assert False not in offline_at_each_call, (
+            "the on-disk gate could not be answered and the resolution was allowed "
+            "online anyway: that is a Hub round trip and an HF-cache write behind a "
+            f"slider, offline flag per attempt was {offline_at_each_call}"
+        )
+
+    def test_the_fail_open_path_dials_no_socket_and_writes_no_cache_file(self, monkeypatch):
+        # Socket guard instead of HF_HUB_OFFLINE so the online branch is under test.
+        import socket
+
+        attempts = []
+        guarded_connect = socket.socket.connect
+        guarded_connect_ex = socket.socket.connect_ex
+        guarded_resolve = socket.getaddrinfo
+
+        def _record_connect(self, address, *a, **kw):
+            attempts.append(("connect", address))
+            return guarded_connect(self, address, *a, **kw)
+
+        def _record_connect_ex(self, address, *a, **kw):
+            attempts.append(("connect_ex", address))
+            return guarded_connect_ex(self, address, *a, **kw)
+
+        def _record_resolve(host, port, *a, **kw):
+            attempts.append(("getaddrinfo", host))
+            return guarded_resolve(host, port, *a, **kw)
+
+        monkeypatch.setattr(socket.socket, "connect", _record_connect)
+        monkeypatch.setattr(socket.socket, "connect_ex", _record_connect_ex)
+        monkeypatch.setattr(socket, "getaddrinfo", _record_resolve)
+
+        monkeypatch.setattr(ri, "_estimate_hf_cache_roots", list)
+
+        from utils.hf_cache_settings import get_hf_cache_paths
+
+        hub_cache = Path(get_hf_cache_paths().hub_cache)
+
+        def _snapshot():
+            if not hub_cache.is_dir():
+                return []
+            return sorted(str(p.relative_to(hub_cache)) for p in hub_cache.rglob("*"))
+
+        before = _snapshot()
+        resp = _run_estimate(model_path = "org/definitely-not-cached-side-effects")
+        assert resp.available is False
+
+        after = _snapshot()
+        assert after == before, (
+            "the estimate wrote into the HF cache: " f"{sorted(set(after) - set(before))[:12]}"
+        )
+        _LOCAL = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+        outbound = [
+            a
+            for a in attempts
+            if not (isinstance(a[1], str) and a[1] in _LOCAL)
+            and not (isinstance(a[1], tuple) and a[1] and str(a[1][0]) in _LOCAL)
+        ]
+        assert (
+            outbound == []
+        ), f"the estimate tried to leave the machine {len(outbound)}x: {outbound[:5]}"
+
+    def test_an_unreadable_cache_root_answers_not_downloaded(self, tmp_path, monkeypatch):
+        if sys.platform == "win32":
+            pytest.skip("POSIX permission bits")
+        import os
+
+        if os.geteuid() == 0:
+            pytest.skip("root reads through any mode")
+
+        root = tmp_path / "locked"
+        (root / "models--org--Model-GGUF" / "snapshots" / "rev1").mkdir(parents = True)
+        root.chmod(0o000)
+        try:
+            monkeypatch.setattr(ri, "_estimate_hf_cache_roots", lambda: [root])
+            answered = ri._estimate_target_is_on_this_disk("org/Model-GGUF")
+        finally:
+            root.chmod(0o755)
+        assert (
+            answered is False
+        ), "behaviour changed to match the docstring; update the docstring too"
+
+    def test_passing_the_gate_does_not_mean_the_resolution_can_stay_local(
+        self, tmp_path, monkeypatch
+    ):
+        # Gate scans every root but offline readers use only the configured one.
+        from utils.models.model_config import _iter_hf_cache_snapshots
+
+        other_root = tmp_path / "legacy"
+        snap = other_root / "models--org--Model-GGUF" / "snapshots" / "rev1"
+        snap.mkdir(parents = True)
+        (snap / "model.gguf").write_bytes(b"\0" * 8)
+
+        monkeypatch.setattr(ri, "_estimate_hf_cache_roots", lambda: [other_root])
+        assert ri._estimate_target_is_on_this_disk("org/Model-GGUF") is True
+        assert list(_iter_hf_cache_snapshots("org/Model-GGUF")) == []
+
+        offline_at_each_call = []
+
+        def _fake_from_identifier(**kwargs):
+            offline_at_each_call.append(_hub_offline_now())
+            return None
+
+        monkeypatch.setattr(ri.ModelConfig, "from_identifier", staticmethod(_fake_from_identifier))
+        _run_estimate(model_path = "org/Model-GGUF")
+        assert offline_at_each_call, "the resolution never ran"
+        # Not a fix: the online retry exists for exactly this case.
+        assert offline_at_each_call[0] is True, "the first attempt must still be offline"
+
+
+class TestInertProbeFallback:
+    def test_a_fault_inside_the_constructor_is_not_answered_by_reaping(self, monkeypatch):
+        constructions = []
+        reaps = []
+
+        class _FaultyBackend:
+            def __init__(self, *, manages_processes: bool = True):
+                constructions.append(manages_processes)
+                if not manages_processes:
+                    raise TypeError("'NoneType' object is not subscriptable")
+                reaps.append("_kill_orphaned_servers")
+
+        monkeypatch.setattr(ri, "LlamaCppBackend", _FaultyBackend)
+
+        raised = None
+        try:
+            ri._probe_backend()
+        except TypeError as exc:
+            raised = exc
+
+        assert reaps == [], (
+            "a TypeError from inside __init__ was answered by constructing the "
+            "process-reaping backend; an estimate must never be able to kill a server"
+        )
+        assert constructions == [False], (
+            "the constructor ran twice for one probe: the fallback must only fire when "
+            f"the keyword itself is unsupported, saw {constructions}"
+        )
+        assert raised is not None, "a fault inside the constructor must surface, not be masked"
+
+    def test_a_stand_in_that_predates_the_keyword_still_gets_the_bare_constructor(
+        self, monkeypatch
+    ):
+        class _PlainStandIn:
+            is_diffusion = False
+            _architecture = None
+
+        monkeypatch.setattr(ri, "LlamaCppBackend", _PlainStandIn)
+        assert isinstance(ri._probe_backend(), _PlainStandIn)
+
+        class _NoKeywordStandIn:
+            def __init__(self):
+                self.built = True
+
+        monkeypatch.setattr(ri, "LlamaCppBackend", _NoKeywordStandIn)
+        assert ri._probe_backend().built is True
+
+    def test_the_real_constructor_cannot_raise_the_typeerror_the_except_catches(self):
+        import ast
+        import inspect
+
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        tree = ast.parse(inspect.getsource(inspect.getmodule(LlamaCppBackend)))
+        init = next(
+            f
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef) and node.name == "LlamaCppBackend"
+            for f in node.body
+            if isinstance(f, ast.FunctionDef) and f.name == "__init__"
+        )
+        guarded = {
+            getattr(n, "lineno", None)
+            for st in init.body
+            if isinstance(st, ast.If)
+            for n in ast.walk(st)
+        }
+        unguarded_calls = [
+            ast.unparse(n)
+            for n in ast.walk(init)
+            if isinstance(n, ast.Call) and n.lineno not in guarded
+        ]
+        # .set() on an Event this __init__ just created cannot raise.
+        own_events = {
+            ast.unparse(t)
+            for st in ast.walk(init)
+            if isinstance(st, ast.Assign) and ast.unparse(st.value) == "threading.Event()"
+            for t in st.targets
+        }
+        unguarded_calls = [
+            c for c in unguarded_calls if c not in {f"{e}.set()" for e in own_events}
+        ]
+        assert set(unguarded_calls) <= {
+            "set()",
+            "frozenset()",
+            "threading.Lock()",
+            "threading.RLock()",
+            "threading.Event()",
+            "threading.local()",
+        }, (
+            "the inert branch of LlamaCppBackend.__init__ grew a call that could "
+            f"raise: {sorted(set(unguarded_calls))}"
+        )
+
+
+class TestSlotResolutionStaysOffTheEventLoop:
+    def test_the_capability_probe_never_runs_on_the_event_loop_thread(
+        self, monkeypatch, side_effect_gguf
+    ):
+        _priced_locally(monkeypatch, side_effect_gguf)
+
+        probe_threads = []
+
+        def _caps(*a, **kw):
+            probe_threads.append(threading.get_ident())
+            return {"found": True, "supports_kv_unified": True}
+
+        monkeypatch.setattr(ri.LlamaCppBackend, "probe_server_capabilities", staticmethod(_caps))
+
+        async def _drive():
+            loop_thread = threading.get_ident()
+            resp = await ri.estimate_memory(
+                EstimateMemoryRequest(model_path = side_effect_gguf, n_ctx = 4096),
+                fastapi_request = _request_carrying_slots(4),
+                current_subject = "test",
+            )
+            return loop_thread, resp
+
+        loop_thread, resp = asyncio.run(_drive())
+        assert resp.available is True
+        assert probe_threads, "the slot clamp never asked the binary; the probe moved"
+        assert loop_thread not in probe_threads, (
+            "the capability probe ran on the event loop thread; on a cold cache that is "
+            "`llama-server --help` with a ten second timeout, in front of chat streaming"
+        )
+
+    def test_the_slot_default_is_still_read_from_the_app_state(self, monkeypatch, side_effect_gguf):
+        _priced_locally(monkeypatch, side_effect_gguf)
+        monkeypatch.setattr(
+            ri.LlamaCppBackend,
+            "probe_server_capabilities",
+            staticmethod(lambda *a, **kw: {"found": True, "supports_kv_unified": True}),
+        )
+        resp = _run_estimate(
+            fastapi_request = _request_carrying_slots(4),
+            model_path = side_effect_gguf,
+            n_ctx = 4096,
+        )
+        assert resp.n_parallel == 4, (
+            "the server's published slot default was lost; blank Parallel Slots must "
+            "price the 4 slots a standard launch serves, not 1"
+        )
+
+    def test_a_single_slot_never_reaches_the_probe(self, monkeypatch):
+        def boom(*a, **kw):
+            raise AssertionError("a single slot must not probe the binary")
+
+        monkeypatch.setattr(ri.LlamaCppBackend, "probe_server_capabilities", staticmethod(boom))
+        assert ri._effective_parallel_slots(1) == 1
+        assert ri._effective_parallel_slots(0) == 1
+
+
+class TestTheRequestParameterAnnotation:
+    """The bare `Request = None` annotation is deliberate."""
+
+    def test_the_route_registers_and_receives_a_real_request(self):
+        from fastapi import FastAPI, Request
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+
+        @app.post("/probe")
+        async def _probe(request: EstimateMemoryRequest, fastapi_request: Request = None):
+            return {"injected": type(fastapi_request).__name__}
+
+        with TestClient(app) as client:
+            body = client.post("/probe", json = {"model_path": "x"}).json()
+        assert body["injected"] == "Request"
+
+    def test_optional_request_would_break_route_registration(self):
+        # Optional[Request] breaks FastAPI route registration; keep the bare annotation.
+        from typing import Optional
+
+        import fastapi
+        from fastapi import FastAPI, Request
+
+        app = FastAPI()
+        with pytest.raises(fastapi.exceptions.FastAPIError):
+
+            @app.post("/broken")
+            async def _broken(
+                request: EstimateMemoryRequest, fastapi_request: Optional[Request] = None
+            ):
+                return {}
+
+    def test_the_route_signature_matches_the_convention_in_this_module(self):
+        import inspect
+
+        from fastapi import Request
+
+        param = inspect.signature(ri.estimate_memory).parameters["fastapi_request"]
+        assert param.annotation is Request
+        assert param.default is None
+
+
+class TestEstimateCachesUnderConcurrency:
+    def test_evicting_and_inserting_from_many_threads_never_raises(self, monkeypatch):
+        threads = 64
+        keys = ri._ESTIMATE_CONFIG_CACHE_MAX * 4
+        _pin_on_disk(monkeypatch)
+
+        class _FakeModelConfig:
+            @staticmethod
+            def from_identifier(*, model_id, **kw):
+                return SimpleNamespace(identifier = model_id, is_gguf = True)
+
+        monkeypatch.setattr(ri, "ModelConfig", _FakeModelConfig)
+
+        start = threading.Barrier(threads)
+        errors = []
+        sizes = []
+
+        def _worker(n: int):
+            start.wait()
+            try:
+                for i in range(40):
+                    ri._cached_estimate_config(f"org/model-{(n + i) % keys}", None, None, False)
+                    sizes.append(len(ri._estimate_config_cache))
+            except Exception as exc:  # noqa: BLE001 - the point is that none escape
+                errors.append(exc)
+
+        workers = [threading.Thread(target = _worker, args = (n,)) for n in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+        assert errors == [], f"concurrent eviction raised {errors[:3]}"
+        # Ceiling is MAX + concurrent inserters; asserting exact would assert a race.
+        assert max(sizes) <= ri._ESTIMATE_CONFIG_CACHE_MAX + threads
+        assert len(ri._estimate_config_cache) <= ri._ESTIMATE_CONFIG_CACHE_MAX + threads
+
+    def test_the_files_cache_evicts_under_the_same_pressure(self, monkeypatch):
+        threads = 64
+        keys = ri._ESTIMATE_FILES_CACHE_MAX * 4
+        monkeypatch.setattr(ri, "_estimate_gguf_required_gb", lambda *a, **kw: 3.0)
+        monkeypatch.setattr(ri, "_remote_gguf_compute_reserve_gb", lambda **kw: 0.5)
+
+        start = threading.Barrier(threads)
+        errors = []
+        sizes = []
+
+        def _worker(n: int):
+            start.wait()
+            try:
+                for i in range(40):
+                    ri._gguf_resident_file_gb(
+                        SimpleNamespace(
+                            identifier = f"org/files-{(n + i) % keys}",
+                            gguf_file = None,
+                            gguf_variant = None,
+                        ),
+                    )
+                    sizes.append(len(ri._estimate_files_cache))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        workers = [threading.Thread(target = _worker, args = (n,)) for n in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+        assert errors == [], f"concurrent files-cache eviction raised {errors[:3]}"
+        assert max(sizes) <= ri._ESTIMATE_FILES_CACHE_MAX + threads
+
+    def test_a_cold_key_is_resolved_once_per_caller_not_once(self, monkeypatch):
+        # No in-flight dedup by design; change this test if single-flight is added.
+        threads = 32
+        _pin_on_disk(monkeypatch)
+        resolutions = []
+        lock = threading.Lock()
+        start = threading.Barrier(threads)
+        inside = threading.Barrier(threads, timeout = 30)
+
+        class _CountingModelConfig:
+            @staticmethod
+            def from_identifier(*, model_id, **kw):
+                with lock:
+                    resolutions.append(model_id)
+                inside.wait()
+                return SimpleNamespace(identifier = model_id, is_gguf = True)
+
+        monkeypatch.setattr(ri, "ModelConfig", _CountingModelConfig)
+
+        errors = []
+
+        def _worker():
+            start.wait()
+            try:
+                ri._cached_estimate_config("org/one-cold-key", None, None, False)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        workers = [threading.Thread(target = _worker) for _ in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+
+        assert errors == []
+        assert (
+            len(resolutions) == threads
+        ), "the stampede shape changed; if a single-flight was added, say so here"
+        assert len(ri._estimate_config_cache) == 1
+
+    def test_an_entry_is_not_born_already_expired(self, monkeypatch):
+        clock = {"t": 1000.0}
+        _pin_on_disk(monkeypatch)
+        monkeypatch.setattr(
+            ri,
+            "time",
+            SimpleNamespace(monotonic = lambda: clock["t"], time = time.time),
+        )
+
+        resolutions = []
+        slow = ri._ESTIMATE_CONFIG_TTL_SECONDS + 10.0
+
+        class _SlowModelConfig:
+            @staticmethod
+            def from_identifier(*, model_id, **kw):
+                resolutions.append(model_id)
+                clock["t"] += slow
+                return SimpleNamespace(identifier = model_id, is_gguf = True)
+
+        monkeypatch.setattr(ri, "ModelConfig", _SlowModelConfig)
+
+        ri._cached_estimate_config("org/slow", None, None, False)
+        assert len(resolutions) == 1
+        ri._cached_estimate_config("org/slow", None, None, False)
+        assert len(resolutions) == 1, (
+            "the entry was born expired: its TTL stamp was taken before a "
+            f"{slow:.0f}s resolution, so an immediate repeat re-resolved"
+        )
+
+    def test_the_files_entry_is_not_born_already_expired_either(self, monkeypatch):
+        clock = {"t": 5000.0}
+        monkeypatch.setattr(
+            ri, "time", SimpleNamespace(monotonic = lambda: clock["t"], time = time.time)
+        )
+        walks = []
+        slow = ri._ESTIMATE_FILES_TTL_SECONDS + 10.0
+
+        def _slow_required(cfg, **kw):
+            walks.append(1)
+            clock["t"] += slow
+            return 3.0
+
+        monkeypatch.setattr(ri, "_estimate_gguf_required_gb", _slow_required)
+        monkeypatch.setattr(ri, "_remote_gguf_compute_reserve_gb", lambda **kw: 0.5)
+
+        config = SimpleNamespace(identifier = "org/many-shards", gguf_file = None, gguf_variant = None)
+        ri._gguf_resident_file_gb(config)
+        assert len(walks) == 1
+        ri._gguf_resident_file_gb(config)
+        assert len(walks) == 1, (
+            "the files entry was born expired: its TTL stamp was taken before a "
+            f"{slow:.0f}s walk"
+        )
+
+
+class TestTokenAndSubjectIsolation:
+    def test_two_tokens_never_receive_each_others_config(self, monkeypatch):
+        _pin_on_disk(monkeypatch)
+
+        class _PerTokenModelConfig:
+            @staticmethod
+            def from_identifier(
+                *,
+                model_id,
+                hf_token = None,
+                **kw,
+            ):
+                if hf_token is None:
+                    raise PermissionError("gated repo needs a token")
+                return SimpleNamespace(identifier = model_id, is_gguf = True, resolved_with = hf_token)
+
+        monkeypatch.setattr(ri, "ModelConfig", _PerTokenModelConfig)
+
+        for _round in range(3):
+            alice = ri._cached_estimate_config("org/gated", None, "token-alice", False)
+            bob = ri._cached_estimate_config("org/gated", None, "token-bob", False)
+            assert alice.resolved_with == "token-alice"
+            assert bob.resolved_with == "token-bob"
+
+        assert ri._cached_estimate_config("org/gated", None, None, False) is None
+
+    def test_the_token_is_fingerprinted_not_stored_in_the_key(self):
+        secret = "hf_thisIsASecretToken"
+        fingerprint = ri._estimate_token_fingerprint(secret)
+        assert secret not in fingerprint
+        assert len(fingerprint) == 16
+        assert ri._estimate_token_fingerprint(secret) == fingerprint
+        assert ri._estimate_token_fingerprint("hf_other") != fingerprint
+        assert ri._estimate_token_fingerprint(None) == ""
+        assert ri._estimate_token_fingerprint("") == ""
+
+    def test_the_subject_is_absent_from_the_key_and_the_token_is_what_isolates(self, monkeypatch):
+        _pin_on_disk(monkeypatch)
+        monkeypatch.setattr(
+            ri,
+            "ModelConfig",
+            SimpleNamespace(
+                from_identifier = staticmethod(
+                    lambda *, model_id, **kw: SimpleNamespace(identifier = model_id, is_gguf = True)
+                )
+            ),
+        )
+        ri._cached_estimate_config("org/model", "Q4_K_M", "tok", True)
+        (key,) = list(ri._estimate_config_cache)
+        assert key == ("org/model", "Q4_K_M", True, ri._estimate_token_fingerprint("tok"))
+
+    def test_the_native_grant_is_keyed_as_a_flag_not_as_an_identity(self, monkeypatch):
+        # Grant is a boolean key; sound only because the lease is verified before keying.
+        _pin_on_disk(monkeypatch)
+        seen = []
+
+        class _GrantAwareModelConfig:
+            @staticmethod
+            def from_identifier(
+                *,
+                model_id,
+                drafter_accept = None,
+                **kw,
+            ):
+                seen.append(drafter_accept is not None)
+                return SimpleNamespace(identifier = model_id, is_gguf = True)
+
+        monkeypatch.setattr(ri, "ModelConfig", _GrantAwareModelConfig)
+
+        ri._cached_estimate_config("org/model", None, "tok", False)
+        ri._cached_estimate_config("org/model", None, "tok", True)
+        assert seen == [False, True], "the grant flag must reach the resolution"
+        assert len(ri._estimate_config_cache) == 2, "a grant-backed resolve must not "
+        "overwrite the ungranted one"
+
+
+class TestNoDeviceIsTouched:
+    def test_a_full_request_allocates_nothing_and_launches_nothing(
+        self, monkeypatch, side_effect_gguf
+    ):
+        # Only CUDA device enumeration is allowed; no context, properties or probes.
+        import subprocess
+
+        import torch
+
+        touched = []
+
+        def _forbid(name):
+            def _hit(*a, **kw):
+                touched.append(name)
+                raise AssertionError(f"the estimate touched the GPU via {name}")
+
+            return _hit
+
+        enumerated = []
+        real_is_available = torch.cuda.is_available
+        monkeypatch.setattr(
+            torch.cuda,
+            "is_available",
+            lambda: (enumerated.append("is_available"), real_is_available())[1],
+        )
+        real_device_count = torch.cuda.device_count
+        monkeypatch.setattr(
+            torch.cuda,
+            "device_count",
+            lambda: (enumerated.append("device_count"), real_device_count())[1],
+        )
+
+        for attr in (
+            "init",
+            "set_device",
+            "mem_get_info",
+            "get_device_properties",
+            "synchronize",
+            "empty_cache",
+        ):
+            if hasattr(torch.cuda, attr):
+                monkeypatch.setattr(torch.cuda, attr, _forbid(f"torch.cuda.{attr}"))
+        monkeypatch.setattr(subprocess, "run", _forbid("subprocess.run"))
+        monkeypatch.setattr(subprocess, "Popen", _forbid("subprocess.Popen"))
+        monkeypatch.setattr(subprocess, "check_output", _forbid("subprocess.check_output"))
+
+        _priced_locally(monkeypatch, side_effect_gguf)
+        resp = _run_estimate(
+            fastapi_request = _request_carrying_slots(1),
+            model_path = side_effect_gguf,
+            n_ctx = 8192,
+        )
+        assert resp.available is True
+        assert touched == [], f"the estimate touched the GPU: {touched}"
+        # Subset: CPU-only runners never reach device_count, Vulkan short-circuits earlier.
+        assert set(enumerated) <= {"is_available", "device_count"}, enumerated

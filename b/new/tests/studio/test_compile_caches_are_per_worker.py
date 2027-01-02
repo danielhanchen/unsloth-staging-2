@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Inductor's caches are per user, not per process, so each xdist worker needs its own."""
+
+import importlib.util
+import os
+import re
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+HELPER = REPO / "tests" / "_shared" / "compile_cache_isolation.py"
+CONFTESTS = (REPO / "tests" / "conftest.py", REPO / "studio" / "backend" / "tests" / "conftest.py")
+WORKFLOW = REPO / ".github" / "workflows" / "studio-backend-ci.yml"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("compile_cache_isolation_under_test", HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_each_worker_gets_a_different_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    module = _load()
+
+    seen = set()
+    for worker in ("gw0", "gw1", "gw2", "gw3"):
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+        module.isolate_compile_caches()
+        seen.add(os.environ["TORCHINDUCTOR_CACHE_DIR"])
+    assert len(seen) == 4, f"four workers landed on {len(seen)} directories: {sorted(seen)}"
+
+
+def test_triton_is_split_too(monkeypatch, tmp_path):
+    """Triton follows TORCHINDUCTOR_CACHE_DIR only when TRITON_CACHE_DIR is unset."""
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", "/somewhere/shared")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw1")
+    module = _load()
+    module.isolate_compile_caches()
+    assert os.environ["TRITON_CACHE_DIR"].startswith(os.environ["TORCHINDUCTOR_CACHE_DIR"]), (
+        f"TRITON_CACHE_DIR is {os.environ['TRITON_CACHE_DIR']}, outside this worker's "
+        f"inductor directory, so the Triton half is still shared"
+    )
+
+
+def test_a_single_process_run_is_left_alone(monkeypatch, tmp_path):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising = False)
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    module = _load()
+    assert module.isolate_compile_caches() is None
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(tmp_path)
+
+
+def test_an_explicit_location_is_split_underneath_not_replaced(monkeypatch, tmp_path):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "chosen"))
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    module = _load()
+    module.isolate_compile_caches()
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"].startswith(
+        str(tmp_path / "chosen")
+    ), "an explicit TORCHINDUCTOR_CACHE_DIR was discarded rather than split underneath"
+
+
+@pytest.mark.parametrize("conftest", CONFTESTS, ids = lambda p: str(p.relative_to(REPO)))
+def test_every_parallel_suite_reaches_the_helper(conftest):
+    assert conftest.is_file(), f"{conftest} is gone"
+    text = conftest.read_text(encoding = "utf-8")
+    assert "compile_cache_isolation" in text, (
+        f"{conftest.relative_to(REPO)} no longer loads the cache isolation helper, so its "
+        f"workers share one inductor directory again. Nothing else would report it."
+    )
+
+
+def test_the_suites_this_protects_really_do_run_in_parallel():
+    text = WORKFLOW.read_text(encoding = "utf-8")
+    assert re.search(r"pytest[^\n]*-n\s+\d", text), (
+        f"no parallel pytest invocation left in {WORKFLOW.name}; if the suites went back "
+        f"to one process, remove the isolation helper instead of keeping it around"
+    )

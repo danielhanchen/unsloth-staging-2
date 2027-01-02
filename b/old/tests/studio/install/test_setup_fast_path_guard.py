@@ -1,0 +1,531 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+import pytest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+SETUP_SH = REPO_ROOT / "studio" / "setup.sh"
+SETUP_PS1 = REPO_ROOT / "studio" / "setup.ps1"
+
+
+@pytest.mark.parametrize("script", [SETUP_SH, SETUP_PS1], ids = ["setup.sh", "setup.ps1"])
+def test_fast_path_consults_the_install_manifest(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    assert "install_manifest" in text, (
+        f"{script.name} no longer consults studio/install_manifest.py. Without it "
+        "the 'up to date' fast path skips the dependency pass on an interrupted "
+        "install, and `unsloth studio update` becomes a silent no-op."
+    )
+    assert "verify_install" in text, (
+        f"{script.name} must call install_manifest.verify_install() so the check "
+        "matches what `unsloth studio verify-install` and the desktop preflight use."
+    )
+
+
+@pytest.mark.parametrize("script", [SETUP_SH, SETUP_PS1], ids = ["setup.sh", "setup.ps1"])
+def test_guard_can_still_force_the_dependency_pass(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    if script.name.endswith(".ps1"):
+        pattern = r"studio install incomplete[\s\S]{0,200}?\$SkipPythonDeps\s*=\s*\$false"
+    else:
+        pattern = r"studio install incomplete[\s\S]{0,200}?_SKIP_PYTHON_DEPS=false"
+    assert re.search(pattern, text), (
+        f"{script.name} detects an incomplete install but does not clear the "
+        "skip flag, so the dependency pass would still be skipped."
+    )
+
+
+@pytest.mark.parametrize("script", [SETUP_SH, SETUP_PS1], ids = ["setup.sh", "setup.ps1"])
+def test_duplicate_core_metadata_cannot_take_the_version_fast_path(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    probe = text.find("install_manifest.installed_version_probe")
+    zoo_probe = text.find("'unsloth-zoo'", probe)
+    repair = text.find("duplicate metadata found", probe)
+    if script.name.endswith(".ps1"):
+        skip = text.find("$SkipPythonDeps = $true", repair)
+    else:
+        skip = text.find("_SKIP_PYTHON_DEPS=true", repair)
+
+    assert probe != -1 and zoo_probe != -1 and repair != -1 and skip != -1
+    assert probe <= zoo_probe < repair < skip, (
+        f"{script.name} must detect duplicate metadata before an arbitrary "
+        "version can select the up-to-date fast path"
+    )
+
+
+def test_ps1_drops_the_manifest_before_its_first_install():
+    text = SETUP_PS1.read_text(encoding = "utf-8")
+    pass_start = text.index("if (-not $SkipPythonDeps) {")
+    removal = text.find("remove_manifest", pass_start)
+    first_install = text.index("Fast-Install", pass_start)
+    stack = text.index(r'python "$PSScriptRoot\install_python_stack.py"', pass_start)
+
+    assert removal != -1, (
+        "setup.ps1 never drops the install manifest; install_python_stack.py "
+        "only does so after setup.ps1 has already replaced pip and torch"
+    )
+    assert removal < first_install < stack, (
+        "setup.ps1 must invalidate the install manifest before its first "
+        "Fast-Install, not leave it to install_python_stack.py"
+    )
+
+
+def test_sh_dependency_pass_mutates_nothing_before_the_stack():
+    """setup.sh relies on install_python_stack.py dropping the marker, so it must run first."""
+    text = SETUP_SH.read_text(encoding = "utf-8")
+    pass_start = text.index('if [ "$_SKIP_PYTHON_DEPS" = false ]')
+    body = text[pass_start : text.index("install_python_stack", pass_start)]
+    assert "fast_install" not in body and "pip install" not in body, (
+        "setup.sh installs something before install_python_stack.py drops the "
+        "manifest, so an interrupted run would keep a marker that verifies"
+    )
+
+
+def test_sh_guard_runs_before_the_skip_decision():
+    text = SETUP_SH.read_text(encoding = "utf-8")
+    guard = text.find("studio install incomplete")
+    decision = text.find('if [ "$_SKIP_PYTHON_DEPS" = false ]')
+    assert guard != -1 and decision != -1
+    assert guard < decision, (
+        "the incomplete-install guard must run before setup.sh acts on "
+        "_SKIP_PYTHON_DEPS, otherwise it can never change the outcome"
+    )
+
+
+INSTALL_SH = REPO_ROOT / "install.sh"
+INSTALL_PS1 = REPO_ROOT / "install.ps1"
+
+
+@pytest.mark.parametrize("script", [INSTALL_SH, INSTALL_PS1], ids = ["install.sh", "install.ps1"])
+def test_the_installer_reports_duplicate_metadata_on_every_platform(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    assert "installed_version_probe" in text, (
+        f"{script.name} still reports the installed version through "
+        "importlib.metadata.version(), which cannot see a duplicate record"
+    )
+    assert (
+        "duplicate metadata found" in text
+    ), f"{script.name} detects the conflict but never says so"
+
+
+def test_the_sidecar_predicate_asks_the_shim_on_colab_too():
+    text = SETUP_SH.read_text(encoding = "utf-8")
+    start = text.index("_sidecar_current() {")
+    body = text[start : text.index("\n}\n", start)]
+    assert "command -v python" in body
+    assert '"$_sc_python" "$SCRIPT_DIR/install_manifest.py" sidecar' in body
+    shim_guard = body.index('[ ! -f "$SCRIPT_DIR/install_manifest.py" ]')
+    assert shim_guard < body.index("command -v python")
+    assert body.index("command -v python") < body.rindex("_target_has_pkg_version")
+
+
+def test_the_ps1_sidecar_predicate_runs_the_shim_as_a_bounded_process():
+    text = SETUP_PS1.read_text(encoding = "utf-8")
+    start = text.index("function Test-SidecarCurrent {")
+    body = text[start : text.index("\nfunction ", start + 1)]
+    assert "& python $shim" not in body
+    assert "Invoke-BoundedPythonProbe -PythonExe $pythonExe -Code $code -TimeoutSec 60" in body
+    assert "[Convert]::ToBase64String" in body and "base64.b64decode" in body
+    assert "runpy.run_path(sys.argv[0], run_name='__main__')" in body
+    assert body.index("$probe.TimedOut") < body.index('$out = "sidecar: audit did not answer')
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    call = sh.index('install_manifest.py" sidecar "$_sc_dir"')
+    window = sh[call - 400 : call + 900]
+    assert "timeout -k 5 60" in window
+    assert '[ "$_sc_rc" -eq 124 ] || [ "$_sc_rc" -eq 137 ]' in window
+    assert "sidecar: audit did not answer" in window
+
+
+def test_the_ps1_sidecar_installs_are_isolated_from_uv_override():
+    text = SETUP_PS1.read_text(encoding = "utf-8")
+    start = text.index("function Fast-Install-Sidecar {")
+    body = text[start : text.index("\nfunction ", start + 1)]
+    assert "Remove-Item Env:UV_OVERRIDE" in body and "Fast-Install @Args_" in body
+    assert "finally" in body and "$env:UV_OVERRIDE = $savedOverride" in body
+    for name in ("function Repair-SidecarTiktoken {", "function Install-T5Sidecar {"):
+        start = text.index(name)
+        body = text[start : text.index("\nfunction ", start + 1)]
+        assert "Fast-Install --target" not in body, name
+        assert "Fast-Install-Sidecar --target" in body, name
+
+
+def test_the_tiktoken_top_up_checks_the_payload_not_the_dist_info_alone():
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    start = sh.index("_sidecar_top_up_tiktoken() {")
+    assert '"$_stt_dir/tiktoken/__init__.py"' in sh[start : sh.index("\n}\n", start)]
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    start = ps1.index("function Repair-SidecarTiktoken {")
+    body = ps1[start : ps1.index("\nfunction ", start + 1)]
+    assert 'Join-Path $payload "__init__.py"' in body
+    # --target without --upgrade keeps damaged files.
+    assert "--no-deps --upgrade tiktoken" in body
+    sh_body = sh[sh.index("_sidecar_top_up_tiktoken() {") :]
+    assert '--no-deps --upgrade "tiktoken"' in sh_body[: sh_body.index("\n}\n")]
+
+
+def test_windows_never_builds_the_sidecar_tiktoken_from_source():
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    installs = [
+        line for line in ps1.splitlines() if "Fast-Install-Sidecar" in line and "tiktoken" in line
+    ]
+    assert len(installs) == 3
+    assert all("--only-binary tiktoken" in line for line in installs), installs
+
+
+def test_the_ps1_sidecar_predicate_reads_no_version_gated_variable():
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    start = ps1.index("function Test-SidecarCurrent {")
+    body = ps1[start : ps1.index("\nfunction ", start + 1)]
+    assert "$PSNativeCommandUseErrorActionPreference =" not in body
+    assert "PSVersion.Major -ge 7" not in body
+
+
+@pytest.mark.parametrize("script", [SETUP_SH, SETUP_PS1], ids = ["setup.sh", "setup.ps1"])
+def test_an_unreachable_pypi_still_updates_by_default(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    assert text.count('substep "could not reach PyPI, updating to be safe..."') == 1
+
+
+@pytest.mark.parametrize("script", [SETUP_SH, SETUP_PS1], ids = ["setup.sh", "setup.ps1"])
+def test_the_offline_rule_needs_all_three_conditions(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    if script.name.endswith(".ps1"):
+        condition = (
+            "if ($InstalledVer -and (Test-UvOfflineRequested) -and "
+            "(Test-StudioInstallVerified)) {"
+        )
+        taken = "$SkipPythonDeps = $true"
+    else:
+        condition = (
+            'if [ -n "$INSTALLED_VER" ] && _uv_offline_requested '
+            "&& _setup_install_is_verified; then"
+        )
+        taken = "_SKIP_PYTHON_DEPS=true"
+    assert condition in text, f"{script.name} no longer gates the offline skip on all three"
+    start = text.index(condition)
+    body = text[start : start + 400]
+    assert taken in body
+    assert "could not reach PyPI" in body, (
+        f"{script.name} lost the else branch, so a host that fails any one of the three "
+        "conditions now skips silently instead of updating to be safe"
+    )
+
+
+@pytest.mark.parametrize("script", [SETUP_SH, SETUP_PS1], ids = ["setup.sh", "setup.ps1"])
+def test_the_two_callers_share_one_definition_of_complete(script: pathlib.Path):
+    text = script.read_text(encoding = "utf-8")
+    helper = (
+        "function Test-StudioInstallVerified"
+        if script.name.endswith(".ps1")
+        else "_setup_install_is_verified() {"
+    )
+    assert helper in text
+    assert text.count("install_manifest.verify_install(**deep)") == 1, (
+        f"{script.name} has more than one deep verify; the offline rule and the "
+        "incomplete-install guard must ask the same question"
+    )
+
+
+def test_the_posix_offline_switch_reads_the_boolish_spellings(tmp_path):
+    import subprocess
+
+    text = SETUP_SH.read_text(encoding = "utf-8")
+    start = text.index("_uv_offline_requested() {")
+    body = text[start : text.index("\n}\n", start) + 3]
+    probe = tmp_path / "probe.sh"
+    probe.write_text(body + "\nif _uv_offline_requested; then echo yes; else echo no; fi\n")
+    for value, expected in (
+        ("1", "yes"),
+        ("true", "yes"),
+        ("TRUE", "yes"),
+        ("  yes  ", "yes"),
+        ("on", "yes"),
+        # uv's boolish parser takes the single letters too (uv 0.10.7).
+        ("t", "yes"),
+        ("T", "yes"),
+        ("y", "yes"),
+        ("0", "no"),
+        ("false", "no"),
+        ("", "no"),
+        ("maybe", "no"),
+        ("tr", "no"),
+    ):
+        result = subprocess.run(
+            ["sh", str(probe)],
+            capture_output = True,
+            text = True,
+            env = {"PATH": "/usr/bin:/bin", "UV_OFFLINE": value},
+        )
+        assert result.stdout.strip() == expected, (value, result.stdout)
+
+
+def test_the_offline_fast_path_never_wipes_a_sidecar():
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    keep_sh = sh.index("keeping the verified install")
+    assert "_OFFLINE_FAST_PATH=true" in sh[keep_sh : keep_sh + 400]
+    guard_sh = sh.index('if [ "${_OFFLINE_FAST_PATH:-false}" = true ]; then')
+    assert (
+        sh.index('_sidecar_current "$VENV_T5_510_DIR"')
+        < guard_sh
+        < sh.index('if [ "$_NEED_T5_530" = true ]; then')
+    )
+    assert 'eval "_NEED_T5_$_ofp_key=false"' in sh[guard_sh : guard_sh + 900]
+    keep_ps1 = ps1.index("keeping the verified install")
+    assert "$script:OfflineFastPath = $true" in ps1[keep_ps1 : keep_ps1 + 400]
+    guard_ps1 = ps1.index("if ($script:OfflineFastPath) {\n    foreach ($tier in")
+    assert (
+        ps1.index("Test-SidecarCurrent -TargetDir $VenvT5_510Dir")
+        < guard_ps1
+        < ps1.index("if ($_NeedT5_530 -or $_NeedT5_550 -or $_NeedT5_510) {")
+    )
+    assert "Set-Variable -Name $flag -Value $false" in ps1[guard_ps1 : guard_ps1 + 900]
+    assert sh.index(
+        '[ "${_OFFLINE_FAST_PATH:-false}" = true ] || _uv_offline_requested; }; then'
+    ) < sh.index('rm -rf "$STUDIO_HOME/.venv_t5"')
+    assert ps1.index(
+        "(Test-Path -LiteralPath $VenvT5Legacy) -and ($script:OfflineFastPath -or (Test-UvOfflineRequested))"
+    ) < ps1.index("Remove-Item -LiteralPath $VenvT5Legacy -Recurse -Force")
+    top_up = sh[sh.index("_sidecar_top_up_tiktoken() {") :]
+    assert '[ "${_OFFLINE_FAST_PATH:-false}" = true ] && return 0' in top_up[:600]
+    repair = ps1[ps1.index("function Repair-SidecarTiktoken {") :]
+    assert "if ($script:OfflineFastPath) { return }" in repair[:600]
+
+
+def test_uv_offline_without_the_fast_path_still_keeps_an_existing_sidecar():
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    offline_sh = sh.index(
+        'if [ "${_OFFLINE_FAST_PATH:-false}" != true ] && _uv_offline_requested; then'
+    )
+    assert (
+        sh.index('_sidecar_current "$VENV_T5_510_DIR"')
+        < offline_sh
+        < sh.index('if [ "${_OFFLINE_FAST_PATH:-false}" = true ]; then')
+    )
+    block_sh = sh[offline_sh : offline_sh + 1100]
+    # No path in the loop's word list: a space in the Studio home would split it.
+    assert '[ -d "$' not in block_sh.split("for _ofp in", 1)[1].split("done", 1)[0]
+    assert "$VENV_T5_530_DIR" not in block_sh.split("for _ofp in", 1)[1].split("\n", 1)[0]
+    assert (
+        'eval "_NEED_T5_$_ofp_key=false"' in block_sh
+        and 'eval "_DEFER_T5_$_ofp_key=true"' in block_sh
+    )
+    offline_ps1 = ps1.index("if (-not $script:OfflineFastPath -and (Test-UvOfflineRequested)) {")
+    assert (
+        ps1.index("Test-SidecarCurrent -TargetDir $VenvT5_510Dir")
+        < offline_ps1
+        < ps1.index("if ($script:OfflineFastPath) {\n    foreach ($tier in")
+    )
+    block_ps1 = ps1[offline_ps1 : offline_ps1 + 1100]
+    assert "Test-Path -LiteralPath $tier[2]" not in block_ps1
+    assert "Set-Variable -Name $flag -Value $false" in block_ps1
+    top_up = sh[sh.index("_sidecar_top_up_tiktoken() {") :]
+    assert "_uv_offline_requested && return 0" in top_up[:900]
+    repair = ps1[ps1.index("function Repair-SidecarTiktoken {") :]
+    assert "if (Test-UvOfflineRequested) { return }" in repair[:900]
+
+
+def test_the_ps1_offline_flag_is_initialised_before_its_unconditional_reads():
+    text = SETUP_PS1.read_text(encoding = "utf-8")
+    init = text.index("$script:OfflineFastPath = $false")
+    assert init < text.index("$script:OfflineFastPath = $true")
+    assert init < text.index("if ($script:OfflineFastPath)")
+
+
+def test_the_windows_uv_probe_looks_where_the_pinned_installer_put_uv():
+    text = SETUP_PS1.read_text(encoding = "utf-8")
+    assert "function Get-UvInstallDir" in text, (
+        "the install directory is no longer a shared helper; the probe and the installer can "
+        "now disagree about where uv lives"
+    )
+    start = text.index("$UseUv = $false")
+    probe = text[start : start + 700]
+    assert (
+        "Find-InstalledUv" in probe
+    ), "the uv probe checks PATH only again; on Windows that reinstalls uv every update"
+    finder = text[text.index("function Find-InstalledUv {") :]
+    finder = finder[: finder.index("\n}\n") + 3]
+    assert "Get-UvInstallDir" in finder, (
+        "the uv probe no longer starts from the installer's destination helper; the probe and "
+        "the installer can now disagree about where uv lives"
+    )
+    assert 'Combine($dir, "uv.exe")' in finder, "the probe stopped looking for uv.exe itself"
+    # Join-Path terminates on a missing drive under Stop.
+    body = finder[finder.index("$candidates") :]
+    assert (
+        "Join-Path" not in body
+    ), "the candidate paths are built with Join-Path again; one missing drive ends setup"
+    install_arm = text[text.index('substep "installing uv package manager..."') :][:2000]
+    assert "Get-UvInstallDir" in install_arm, (
+        "after installing uv, setup.ps1 relies on Refresh-Environment alone; it rebuilds PATH "
+        "from a registry the pinned installer never edits, so that run falls back to pip"
+    )
+
+
+@pytest.mark.parametrize(
+    "module_src, expected",
+    [
+        ("def verify_install(deep = False): return {'ok': True}", 0),
+        ("def verify_install(deep = False): return {'ok': False}", 1),
+        ("def verify_install(deep = False): raise TypeError('inside')", 1),
+        ("def verify_install(): return {'ok': True}", 0),
+        ("def verify_install(): return {'ok': False}", 1),
+    ],
+)
+def test_the_deep_verify_only_degrades_on_a_tree_that_lacks_the_keyword(
+    tmp_path, module_src, expected
+):
+    import subprocess
+
+    probe = re.search(
+        r'"\$VENV_DIR/bin/python" -c "\n(import os, sys\n.*?)" "\$SCRIPT_DIR"',
+        SETUP_SH.read_text(encoding = "utf-8"),
+        re.S,
+    )
+    assert probe, "the verify probe moved; this test is reading the wrong block"
+    (tmp_path / "install_manifest.py").write_text(module_src + "\n", encoding = "utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", probe.group(1), str(tmp_path)], capture_output = True
+    )
+    assert result.returncode == expected, result.stderr.decode()
+
+
+def test_the_installer_reads_uv_offline_the_same_way_the_shell_does(tmp_path, monkeypatch):
+    import ast as _ast
+    import os
+    import subprocess
+
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    start = sh.index("_uv_offline_requested() {")
+    probe = tmp_path / "probe.sh"
+    probe.write_text(
+        sh[start : sh.index("\n}\n", start) + 3]
+        + "\nif _uv_offline_requested; then echo yes; else echo no; fi\n"
+    )
+
+    stack = (REPO_ROOT / "studio" / "install_python_stack.py").read_text(encoding = "utf-8")
+    wanted = ("_uv_env_flag", "_uv_is_offline")
+    nodes = [
+        n for n in _ast.parse(stack).body if isinstance(n, _ast.FunctionDef) and n.name in wanted
+    ]
+    assert {n.name for n in nodes} == set(wanted), sorted(n.name for n in nodes)
+    namespace: dict = {"os": os}
+    exec(compile(_ast.Module(body = nodes, type_ignores = []), "<stack>", "exec"), namespace)
+
+    for value in (
+        "1",
+        "0",
+        "t",
+        "f",
+        "true",
+        "false",
+        "y",
+        "n",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "",
+        "  ",
+        "TRUE",
+        "On",
+        "T",
+        "Y",
+        "maybe",
+        "2",
+    ):
+        # On Windows `bash` is the WSL stub, which runs nothing.
+        shell = (
+            subprocess.run(
+                ["sh", str(probe)],
+                capture_output = True,
+                text = True,
+                env = {"PATH": "/usr/bin:/bin", "UV_OFFLINE": value},
+            ).stdout.strip()
+            == "yes"
+        )
+        monkeypatch.setenv("UV_OFFLINE", value)
+        assert (
+            shell == namespace["_uv_is_offline"]()
+        ), f"UV_OFFLINE={value!r}: setup.sh says {shell}, install_python_stack.py disagrees"
+
+
+def test_the_installer_pins_come_from_the_audited_pin_list():
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    start = sh.index("_install_sidecar() {")
+    body = sh[start : sh.index("\n}\n", start)]
+    assert "$_SIDECAR_COMMON_PINS" in body, (
+        "_install_sidecar hardcodes the common pins instead of reading "
+        "$_SIDECAR_COMMON_PINS; the audit and the install can now drift apart."
+    )
+    assert "huggingface_hub==" not in body, "a second copy of the pins crept back in"
+
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    start = ps1.index("function Install-T5Sidecar {")
+    body = (
+        ps1[start : ps1.index("\nfunction ", start + 1)]
+        if "\nfunction " in ps1[start + 1 :]
+        else ps1[start:]
+    )
+    assert (
+        "$SidecarCommonPins" in body
+    ), "Install-T5Sidecar hardcodes the common pins instead of reading $SidecarCommonPins."
+    assert "huggingface_hub==" not in body, "a second copy of the pins crept back in"
+
+
+def test_a_tree_without_the_shim_falls_back_to_the_version_grep():
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    start = sh.index("_sidecar_current() {")
+    body = sh[start : sh.index("\n}\n", start)]
+    assert '[ ! -f "$SCRIPT_DIR/install_manifest.py" ]' in body, (
+        "_sidecar_current no longer checks that the shim exists before running it; a tree "
+        "without install_manifest.py now rebuilds all three sidecars."
+    )
+
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    start = ps1.index("function Test-SidecarCurrent {")
+    body = ps1[start : ps1.index("\nfunction ", start + 1)]
+    assert "Test-Path -LiteralPath $shim -PathType Leaf" in body
+
+
+def test_the_sidecar_cleanups_cannot_abort_the_installer():
+    sh = SETUP_SH.read_text(encoding = "utf-8")
+    for fn in ("_sidecar_retire_after_failed_tiktoken() {", "_sidecar_top_up_tiktoken() {"):
+        start = sh.index(fn)
+        body = sh[start : sh.index("\n}\n", start)]
+        for line in body.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("rm -rf") and "&& rm -rf" not in stripped:
+                continue
+            assert "|| true" in stripped, (
+                f"unguarded `rm` in {fn.rstrip('( {')}: {stripped!r}. Under `set -e` this "
+                "aborts the whole installer when the entry cannot be removed."
+            )
+
+
+def test_the_ps1_marker_reason_is_parsed_without_substring():
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    start = ps1.index("function Test-SidecarCurrent {")
+    body = ps1[start : ps1.index("\nfunction ", start + 1)]
+    assert ".Substring(" not in body, (
+        "Test-SidecarCurrent parses the audit's reason with Substring again; a bare "
+        "'sidecar:' answer makes that throw."
+    )
+    assert "-replace '^sidecar:" in body
+
+
+def test_the_ps1_predicate_prefers_the_venv_interpreter():
+    ps1 = SETUP_PS1.read_text(encoding = "utf-8")
+    start = ps1.index("function Test-SidecarCurrent {")
+    body = ps1[start : ps1.index("\nfunction ", start + 1)]
+    assert "$VenvPyExe" in body, (
+        "Test-SidecarCurrent goes straight to a PATH python; setup.sh prefers "
+        "$VENV_DIR/bin/python and the two shells must pick the same interpreter."
+    )

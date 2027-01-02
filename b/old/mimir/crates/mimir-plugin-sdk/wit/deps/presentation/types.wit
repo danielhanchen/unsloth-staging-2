@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:presentation@4.0.0;
+
+interface types {
+    enum image-detail { auto, low, high }
+    record image-source {
+        source-type: string,
+        media-type: option<string>,
+        data: option<string>,
+        url: option<string>,
+        detail: option<image-detail>,
+    }
+    enum tool-display-kind { generic, shell, file-read, image-view, file-change, file-content-search, file-path-search, status, plan, answer, user-request, web, agent, mcp }
+    enum tool-preview-policy { full, compact }
+    enum tool-result-state { normal, empty, no-matches }
+    record tool-location { path: string, line: option<u32> }
+    enum subagent-run-status { queued, running, completed, failed, deadline, stopped, interrupted }
+    record subagent-run-presentation {
+        attempt: option<u32>, agent-id: string, agent: string, model: option<string>,
+        description: string, status: subagent-run-status, continued: bool, background: bool,
+        turns: u32, timeout-ms: option<u64>, remaining-ms: option<u64>, phase: string,
+        tool-uses: u32, tokens: u64, context-percent: option<u8>, compactions: u32, elapsed-ms: u64,
+    }
+    enum tool-semantic-content { answer-markdown, report-markdown }
+    /// Adjacent calls from one model turn that share `key` render as one row.
+    record tool-row-group { key: string, label: string, item: string }
+    /// `title` replaces the catalog title while running; a quiet call shows only in details unless it fails.
+    record tool-row-style { title: option<string>, quiet: bool, group: option<tool-row-group> }
+    /// Never part of a model-facing tool definition; renderers must not guess from tool names.
+    record tool-presentation {
+        title: string, running-title: option<string>, display-kind: tool-display-kind,
+        summary: option<string>, locations: list<tool-location>, result-state: tool-result-state,
+        preview: tool-preview-policy, subagent: option<subagent-run-presentation>,
+        semantic-content: option<tool-semantic-content>, quiet: bool, group: option<tool-row-group>,
+    }
+    /// `generic` and `full` are explicit values, not missing-field sentinels.
+    record tool-presentation-override {
+        title: option<string>, display-kind: option<tool-display-kind>, summary: option<string>,
+        locations: option<list<tool-location>>, result-state: option<tool-result-state>,
+        preview: option<tool-preview-policy>, subagent: option<subagent-run-presentation>,
+    }
+    record tool-invocation { id: string, start: tool-presentation }
+    record display-audio { data: string, mime-type: string }
+    record display-resource-text { uri: string, mime-type: option<string>, text: string }
+    record display-resource-blob { uri: string, mime-type: option<string>, blob: string }
+    record display-resource-link {
+        uri: string, name: string, title: option<string>, description: option<string>,
+        mime-type: option<string>, size: option<u64>,
+    }
+    variant display-content {
+        text(string), image(image-source), audio(display-audio),
+        resource-text(display-resource-text), resource-blob(display-resource-blob), resource-link(display-resource-link),
+    }
+
+    /// Missing counts are unavailable; contents never describe current files.
+    record retrieval-anchor {
+        label: option<string>,
+        read-path: option<string>,
+        start-line: option<u64>,
+        end-line: option<u64>,
+    }
+    record retrieval-profile {
+        subject: string,
+        total: option<u64>,
+        shown: option<u64>,
+        anchors: list<retrieval-anchor>,
+    }
+    record file-read-entry {
+        path: string,
+        start-line: option<u64>,
+        end-line: option<u64>,
+        total-lines: u64,
+        lines-returned: u64,
+        requested-start-line: option<u64>,
+        requested-end-line: option<u64>,
+        content-fingerprint: string,
+    }
+    record file-read-profile { files: list<file-read-entry>, content-fingerprint: string }
+    record file-change-contents { old-text: option<string>, new-text: string }
+    record file-change-line {
+        old-line: option<u64>,
+        new-line: option<u64>,
+        kind: string,
+        content: string,
+    }
+    record file-change-hunk { lines: list<file-change-line> }
+    record file-change-file {
+        path: string,
+        status: string,
+        additions: option<u64>,
+        deletions: option<u64>,
+        binary: bool,
+        partial: bool,
+        truncated: bool,
+        unavailable: bool,
+        replacements: option<u64>,
+        complete: option<file-change-contents>,
+        hunks: list<file-change-hunk>,
+    }
+    record file-change-profile { files: list<file-change-file> }
+    variant tool-output-profile {
+        generic,
+        file-read(file-read-profile),
+        file-change(file-change-profile),
+        retrieval(retrieval-profile),
+    }
+
+}

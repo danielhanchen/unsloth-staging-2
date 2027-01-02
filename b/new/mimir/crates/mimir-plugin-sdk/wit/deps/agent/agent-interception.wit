@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+interface agent-handlers {
+    resource agent-interceptor {
+        constructor(id: string);
+        id: func() -> string;
+    }
+}
+
+/// All callbacks are optional and share the owning Activation.
+interface turn-input-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{turn-input, turn-input-outcome};
+    use agent-handlers.{agent-interceptor};
+    intercept-turn-input: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: turn-input) -> result<turn-input-outcome, string>;
+}
+
+interface model-request-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{model-request, model-request-outcome};
+    use agent-handlers.{agent-interceptor};
+    intercept-model-request: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: model-request) -> result<model-request-outcome, string>;
+}
+
+interface model-response-stream-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{model-response-stream};
+    use agent-handlers.{agent-interceptor};
+    intercept-model-response-stream: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>) -> result<model-response-stream, string>;
+}
+
+interface tool-pre-execution-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{tool-pre-execution, tool-pre-execution-outcome};
+    use agent-handlers.{agent-interceptor};
+    intercept-tool-pre-execution: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: tool-pre-execution) -> result<tool-pre-execution-outcome, string>;
+}
+
+interface tool-execution-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{tool-execution, tool-result};
+    use agent-handlers.{agent-interceptor};
+    intercept-tool-execution: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: tool-execution) -> result<tool-result, string>;
+}
+
+interface tool-post-execution-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{tool-post-execution};
+    use agent-handlers.{agent-interceptor};
+    intercept-tool-post-execution: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: tool-post-execution) -> result<tool-post-execution, string>;
+}
+
+interface turn-stopping-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{turn-stopping, turn-stopping-outcome};
+    use agent-handlers.{agent-interceptor};
+    intercept-turn-stopping: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: turn-stopping) -> result<turn-stopping-outcome, string>;
+}
+
+/// `none` starts directly; `err` refuses with a reason the model reads; more than one launcher also refuses.
+interface shell-launch-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{shell-launch, shell-launcher};
+    use agent-handlers.{agent-interceptor};
+    intercept-shell-launch: async func(callback: borrow<agent-interceptor>, context: borrow<call-context>, input: shell-launch) -> result<option<shell-launcher>, string>;
+}
+
+interface agent-interception {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use agent-types.{point, placement, model-response-stream, tool-execution, tool-result};
+    use agent-handlers.{agent-interceptor};
+    /// Call during activation; handler IDs are unique within one activation.
+    register: func(callback: agent-interceptor, point: point, placement: placement) -> result<_, string>;
+    /// Opens the next around listener or provider stream exactly once.
+    run-next-model-response-stream: async func(context: borrow<call-context>) -> result<model-response-stream, string>;
+    /// Valid exactly once, while the guest's tool-execution callback is active.
+    run-next-tool-execution: async func(context: borrow<call-context>, input: tool-execution) -> result<tool-result, string>;
+}

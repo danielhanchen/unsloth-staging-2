@@ -1,0 +1,957 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+ENTRY_POINTS = (
+    "install.sh",
+    "install.ps1",
+    "studio/setup.sh",
+    "studio/setup.ps1",
+    "studio/setup.bat",
+)
+
+SCANNED_SCRIPTS = ENTRY_POINTS + (
+    "scripts/build_whisper_cpp.sh",
+    "scripts/install_gemma4_mlx.sh",
+    "scripts/install_qwen3_6_mlx.sh",
+    "scripts/install_rocm_wsl_strixhalo.sh",
+    "scripts/uninstall.sh",
+    "scripts/uninstall.ps1",
+    "studio/clean_uv_cache.py",
+    "studio/install_audio_cpp_prebuilt.py",
+    "studio/install_hnsw_prebuilt.py",
+    "studio/install_lemonade_prebuilt.py",
+    "studio/install_llama_prebuilt.py",
+    "studio/install_manifest.py",
+    "studio/install_mxc_prebuilt.py",
+    "studio/install_node_prebuilt.py",
+    "studio/install_python_stack.py",
+    "studio/install_q4nx_converter.py",
+    "studio/install_sd_cpp_prebuilt.py",
+    "studio/install_whisper_prebuilt.py",
+    "studio/nvidia_probe.py",
+    "studio/precompile_bytecode.py",
+    "studio/backend/requirements/single-env/patch_metadata.py",
+    "studio/systemd/install_user_service.sh",
+    "studio/launchd/install_user_agent.sh",
+    "unsloth/_windows_signed_files.py",
+)
+
+# Keyed by (script, question), not line number; never add one just to pass CI.
+APPROVED_PROMPTS: dict[tuple[str, str], str] = {
+    ("install.sh", "start unsloth studio now?"): (
+        "The one sanctioned preference prompt: launch Unsloth after install."
+    ),
+    ("install.ps1", "start unsloth studio now?"): (
+        "Windows half of the sanctioned launch prompt above."
+    ),
+    ("install.sh", "accept?"): (
+        "Consent before `sudo apt-get install` of missing system packages, "
+        "not a preference. Declining prints the command to run by hand."
+    ),
+    ("studio/setup.sh", "accept?"): (
+        "Same sudo consent, for the packages llama.cpp needs to build. "
+        "Declining skips the build rather than aborting."
+    ),
+}
+
+_MARKER = re.compile(
+    r"\[\s*[yn]\s*/\s*[yn]\s*\]|\(\s*[yn]\s*/\s*[yn]\s*\)|\byes\s*/\s*no\b", re.IGNORECASE
+)
+
+# `-p` may be bundled (`read -rp`); the scan stops at `;|&` so a later `mkdir -p` is not matched.
+_POSIX_READ = re.compile(
+    r"(?:^|[\s;&|(])read\s+(?![a-zA-Z_]+=)"
+    r"(?:-[a-zA-Z]*p(?=[\s\"']|$)|[^\n;|&]*?(?:<\s*/dev/tty|\s-[a-zA-Z]*p(?=[\s\"']|$)))"
+)
+
+# An unredirected `read` blocks on the terminal; command position only, so heredoc prose is no prompt.
+_BARE_READ = re.compile(
+    r"(?:^|[;&(]|\b(?:if|elif|then|else)\b)\s*!?\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+    # No variable name is valid: the answer lands in $REPLY.
+    r"read(?:\s+(?:-[a-zA-Z0-9]+|[\d.]+|\"\"|''))*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*"
+    r"(?:\s*(?:;|\|\||&&).*)?\s*(?:#.*)?$"
+)
+_LOOP = re.compile(r"\b(?:while|until|for)\b")
+
+_SELECT = re.compile(r"(?:^|[;&(])\s*select\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s")
+
+_PWSH_READ = re.compile(
+    r"Read-Host|PromptForChoice|(?:Console\]::(?:In\.)?|UI\.)Read(?:Line|Key)?\b|ReadKey\s*\(",
+    re.IGNORECASE,
+)
+
+_PY_READ = re.compile(
+    r"(?<![.\w])(?:input|getpass)\s*\(|getpass\.getpass\s*\("
+    r"|click\.confirm\s*\(|sys\.stdin(?:\.buffer)?\.read(?:line)?\s*\("
+)
+# `pause` asks nothing but still stalls setup waiting for a keypress.
+_BAT_READ = re.compile(
+    r"(?:^\s*|[&(]\s*|\bdo\s+)@?\s*(?:set\s+/p\b|choice\b|pause\b)"
+    r"|^\s*@?\s*(?:if|else)\b.*?\s(?:set\s+/p\b|choice\b|pause\b)",
+    re.IGNORECASE,
+)
+
+_HELPER_REF = re.compile(r"(?<![$\w])((?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:sh|ps1|py|bat))")
+
+_QUOTED = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"' r"|'([^']*)'")
+
+_FIELD = re.compile(r"\{[^}]*\(")
+
+_INLINE_BLOCK = re.compile(r"<#.*?#>", re.DOTALL)
+
+_HERESTRING_OPEN = re.compile(r"@'\s*$")
+_HERESTRING_CLOSE = re.compile(r"^\s*'@")
+
+# A `sed` pattern next to a prompt also contains a `?`.
+_REGEXY = re.compile(r"\\|\(\?|\^|\$\(|\[0|\{[0-9]|\.\*|\|")
+
+_ESCAPE = re.compile(r"\\[nrte]")
+
+# Placeholder, not removal, so wording spliced into an approved question cannot match it.
+_SUBSTITUTION = re.compile(r"%[-#0 +]*\d*(?:\.\d+)*[sdfxbq%]|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?")
+_TRAILING_SUBSTITUTION = re.compile(r"(?:\s*<var>)+$")
+
+
+def _is_comment(line: str) -> bool:
+    return line.lstrip().startswith("#")
+
+
+def _blank_strings(line: str, script: str = "") -> str:
+    def keep(match: re.Match) -> str:
+        text = match.group(0)
+        if script.endswith(".py"):
+            # Past the quotes, so a triple-quoted f-string keeps its prefix.
+            prefix = line[: match.start()].rstrip("\"'")[-2:].lower()
+            expands = "f" in prefix and _FIELD.search(text)
+        else:
+            expands = text.startswith('"') and "$(" in text
+        return text if expands else '""'
+
+    return _QUOTED.sub(keep, line)
+
+
+def _is_interactive_read(
+    line: str,
+    script: str,
+    *,
+    loop_input: bool = False,
+) -> bool:
+    code = _blank_strings(line, script)
+    if script.endswith(".ps1"):
+        return bool(_PWSH_READ.search(code))
+    if script.endswith(".py"):
+        return bool(_PY_READ.search(code))
+    if script.endswith(".bat"):
+        # `set /p v=<file` reads the file; the redirect belongs to that command alone.
+        return any("<" not in part and _BAT_READ.search(part) for part in code.split("&"))
+    if _POSIX_READ.search(code) or _SELECT.search(code):
+        return True
+    # In a file-fed loop only a bare read consumes the file; /dev/tty or -p reads still wait.
+    if loop_input:
+        return False
+    # Per command: `||` is a fallback, not a pipeline, and leaves the read on the terminal.
+    for command in code.split(";"):
+        piped = "|" in command.replace("||", "")
+        if "<" not in command and not piped and _BARE_READ.search(command):
+            return True
+    return False
+
+
+# Not `<<<` nor inside a string: install.sh prints a `# <<< Unsloth ... <<<` profile marker.
+_HEREDOC = re.compile(r"<<(?!<)-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
+_INTERPRETER = re.compile(r"\b(?:python[0-9.]*|node|perl|ruby|osascript)\b[^<]*<<")
+
+
+def _blank_heredocs(lines: list[str]) -> list[str]:
+    out = list(lines)
+    terminator = ""
+    start = 0
+    for index, line in enumerate(lines):
+        if terminator:
+            if line.strip() == terminator:
+                out[start:index] = [""] * (index - start)
+                terminator = ""
+            continue
+        code = _blank_strings(line).split("#")[0]
+        match = _HEREDOC.search(code)
+        # `python - <<PY` runs its body, so it must stay visible to the scan.
+        if match and not _INTERPRETER.search(code):
+            terminator, start = match.group(1), index + 1
+    # An unterminated opener was not one; blanking to EOF would hide every later prompt.
+    return out
+
+
+def _redirected_loop_bodies(lines: list[str]) -> set[int]:
+    inside: set[int] = set()
+    opened: list[int] = []
+    for index, line in enumerate(lines):
+        if re.search(r"(?:^|[;&])\s*do\b|\bdo\s*$", line):
+            opened.append(index)
+        if re.match(r"\s*done\b", line):
+            if not opened:
+                continue
+            start = opened.pop()
+            # Only stdin feeds them: `done | tee` and `done 3<config` do not.
+            if re.search(r"(?<![1-9])<", line):
+                inside.update(range(start, index))
+    return inside
+
+
+def _outside_docstring(line: str, delimiter: str) -> tuple[str, str]:
+    while True:
+        if delimiter:
+            end = line.find(delimiter)
+            if end == -1:
+                return "", delimiter
+            line, delimiter = line[end + 3 :], ""
+            continue
+        opener = min((i for i in (line.find('"""'), line.find("'''")) if i != -1), default = -1)
+        if opener == -1:
+            return line, ""
+        # An f-string field executes, so this is code, not documentation.
+        if "f" in line[max(0, opener - 2) : opener].lower():
+            return line, ""
+        head, delimiter = line[:opener], line[opener : opener + 3]
+        rest, delimiter = _outside_docstring(line[opener + 3 :], delimiter)
+        return head + rest, delimiter
+
+
+def blank_comments(source: str, script: str) -> str:
+    lines = []
+    in_block = False
+    in_docstring = ""
+    powershell = script.endswith(".ps1")
+    batch = script.endswith(".bat")
+    python = script.endswith(".py")
+    opened = -1
+    in_herestring = False
+    for index, line in enumerate(source.splitlines()):
+        if powershell and in_block:
+            lines.append(line.split("#>", 1)[1] if "#>" in line else "")
+            in_block = "#>" not in line
+            continue
+        # A comment naming a delimiter must not open a block that blanks the rest of the file.
+        if _is_comment(line) or (batch and re.match(r"\s*(?:REM\b|::)", line, re.IGNORECASE)):
+            lines.append("")
+            continue
+        if python:
+            line, in_docstring = _outside_docstring(line, in_docstring)
+            if in_docstring and opened < 0:
+                opened = index
+            elif not in_docstring:
+                opened = -1
+        if powershell and in_herestring:
+            lines.append("")
+            in_herestring = not _HERESTRING_CLOSE.match(line)
+            continue
+        if powershell:
+            if _HERESTRING_OPEN.search(_blank_strings(line)):
+                in_herestring = True
+            line = _INLINE_BLOCK.sub("", line)
+            if "<#" in line:
+                lines.append(line.split("<#", 1)[0])
+                in_block, opened = True, index
+                continue
+        lines.append(line)
+    if in_block or in_docstring:
+        original = source.splitlines()
+        lines[opened + 1 :] = original[opened + 1 :]
+    return "\n".join(lines)
+
+
+def _quoted_strings(line: str) -> list[str]:
+    found = []
+    for match in _QUOTED.finditer(line):
+        for group in match.groups():
+            if not group:
+                continue
+            found.append(group)
+            if "$(" in group or _FIELD.search(group):
+                found.extend(_quoted_strings(group))
+    return found
+
+
+def normalise_question(text: str) -> str:
+    text = _MARKER.sub(" ", text)
+    text = _ESCAPE.sub(" ", text)
+    text = _SUBSTITUTION.sub("<var>", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    # A trailing one is the `[Y/n]` hint the marker pass already read.
+    text = _TRAILING_SUBSTITUTION.sub("", text)
+    return text.strip(" -:>*_=").lower()
+
+
+def _looks_like_question(text: str) -> bool:
+    return "?" in text and not _REGEXY.search(text)
+
+
+def _nearby_questions(lines: list[str], index: int, *, direction: int) -> list[str]:
+    candidates = list(_quoted_strings(lines[index]))
+    for step in range(1, 9):
+        neighbour = index + direction * step
+        if not 0 <= neighbour < len(lines):
+            break
+        line = lines[neighbour]
+        if not line.strip():
+            continue
+        candidates.extend(_quoted_strings(line))
+
+    questions = []
+    for text in candidates:
+        if not _looks_like_question(text):
+            continue
+        normalised = normalise_question(text)
+        if normalised and normalised not in questions:
+            questions.append(normalised)
+    return questions
+
+
+def _questions_for_read(lines: list[str], index: int) -> list[str]:
+    return _nearby_questions(lines, index, direction = -1) or [
+        f"<unlabelled read: {normalise_question(lines[index])}>"
+    ]
+
+
+def find_prompts(script: str, source: str) -> list[tuple[str, int, str]]:
+    lines = blank_comments(source, script).splitlines()
+    if not script.endswith((".ps1", ".py", ".bat")):
+        lines = _blank_heredocs(lines)
+    redirected = _redirected_loop_bodies(lines)
+    found: dict[tuple[str, str], tuple[str, int, str]] = {}
+
+    for index, line in enumerate(lines):
+        line_number = index + 1
+
+        for text in _quoted_strings(line):
+            if not _MARKER.search(text):
+                continue
+            # A bare `[Y/n]` is a hint variable; its question is printed below.
+            forward = _nearby_questions(lines, index, direction = 1)
+            question = (
+                normalise_question(text)
+                or (forward[0] if forward else "")
+                or f"<yes/no marker with no question: {text.strip()}>"
+            )
+            found.setdefault((script, question), (script, line_number, question))
+
+        if _is_interactive_read(line, script, loop_input = index in redirected):
+            for question in _questions_for_read(lines, index):
+                found.setdefault((script, question), (script, line_number, question))
+
+    return sorted(found.values(), key = lambda item: item[1])
+
+
+def _failure_message(script: str, line_number: int, question: str) -> str:
+    return (
+        f"\n"
+        f"A new interactive yes/no prompt was added to {script} (line {line_number}):\n"
+        f"\n"
+        f"    {question!r}\n"
+        f"\n"
+        f"Installers and setup scripts must not grow new questions. The only\n"
+        f"preference the setup is allowed to ask about is 'Start Unsloth Studio\n"
+        f"now?'; the remaining approved prompts are sudo consent before we\n"
+        f"elevate. A prompt added here stalls `curl ... | sh` installs and\n"
+        f"persists an answer the user cannot easily find again. This is what\n"
+        f"#7016 did and why it was reverted in #8040.\n"
+        f"\n"
+        f"VERIFY THAT THIS PROMPT IS SUPPOSED TO BE HERE.\n"
+        f"\n"
+        f"  - If it is not: remove it. Take the setting as a flag or an\n"
+        f"    environment variable with a non-interactive default instead.\n"
+        f"  - If it genuinely is: add\n"
+        f"\n"
+        f'        ({script!r}, {question!r}): "why this prompt is needed",\n'
+        f"\n"
+        f"    to APPROVED_PROMPTS in tests/test_installer_interactive_prompts.py\n"
+        f"    in the same PR, so the decision shows up in the diff.\n"
+    )
+
+
+@pytest.mark.parametrize("script", SCANNED_SCRIPTS)
+def test_no_unapproved_interactive_prompts(script: str):
+    path = REPO_ROOT / script
+    assert path.is_file(), f"{script} is missing -- update SCANNED_SCRIPTS if it moved"
+
+    for found_script, line_number, question in find_prompts(
+        script, path.read_text(encoding = "utf-8")
+    ):
+        if (found_script, question) not in APPROVED_PROMPTS:
+            pytest.fail(_failure_message(found_script, line_number, question), pytrace = False)
+
+
+def test_approved_prompts_all_still_exist():
+    live = set()
+    for script in SCANNED_SCRIPTS:
+        source = (REPO_ROOT / script).read_text(encoding = "utf-8")
+        live.update(
+            (found_script, question) for found_script, _, question in find_prompts(script, source)
+        )
+
+    stale = sorted(key for key in APPROVED_PROMPTS if key not in live)
+    assert not stale, (
+        f"APPROVED_PROMPTS lists prompts that no longer exist: {stale}. "
+        f"Remove the entries from tests/test_installer_interactive_prompts.py."
+    )
+
+
+def test_every_installer_script_is_scanned():
+    patterns = (
+        "install*.sh",
+        "install*.ps1",
+        "studio/setup*.sh",
+        "studio/setup*.ps1",
+        "studio/setup*.bat",
+        "setup*.sh",
+        "setup*.ps1",
+        "setup*.bat",
+        "install*.bat",
+        "install*.py",
+        "studio/install_*.py",
+        "scripts/install*.sh",
+        "scripts/install*.ps1",
+        "uninstall*.sh",
+        "uninstall*.ps1",
+        "uninstall*.bat",
+        "uninstall*.py",
+        "scripts/uninstall*.sh",
+        "scripts/uninstall*.ps1",
+    )
+    on_disk = {
+        path.relative_to(REPO_ROOT).as_posix()
+        for pattern in patterns
+        for path in REPO_ROOT.glob(pattern)
+    }
+    unscanned = sorted(on_disk - set(SCANNED_SCRIPTS))
+    assert not unscanned, (
+        f"installer/setup scripts not covered by the prompt guard: {unscanned}. "
+        f"Add them to SCANNED_SCRIPTS in tests/test_installer_interactive_prompts.py "
+        f"and to the paths filter in .github/workflows/cross-platform-parity-ci.yml."
+    )
+
+
+def test_helpers_the_installers_invoke_are_scanned():
+    referenced = set()
+    for script in SCANNED_SCRIPTS:
+        path = REPO_ROOT / script
+        source = blank_comments(path.read_text(encoding = "utf-8"), script)
+        for match in _HELPER_REF.finditer(source):
+            reference = match.group(1).replace("\\", "/")
+            name = reference.rsplit("/", 1)[-1]
+            if name == "__init__.py":
+                # A presence marker, not a helper; by name it would resolve to studio/__init__.py.
+                continue
+            for candidate in (
+                path.parent / reference,
+                REPO_ROOT / reference,
+                path.parent / name,
+                REPO_ROOT / "scripts" / name,
+            ):
+                if candidate.is_file():
+                    referenced.add(candidate.resolve().relative_to(REPO_ROOT).as_posix())
+
+    unscanned = sorted(referenced - set(SCANNED_SCRIPTS))
+    assert not unscanned, (
+        f"helpers invoked by the installers but not scanned: {unscanned}. "
+        f"Add them to SCANNED_SCRIPTS in tests/test_installer_interactive_prompts.py "
+        f"and to the paths filter in .github/workflows/cross-platform-parity-ci.yml."
+    )
+
+
+def test_the_workflow_runs_for_every_scanned_script():
+    """Regex, not yaml, since the parity runner installs pytest only."""
+    workflow = (REPO_ROOT / ".github/workflows/cross-platform-parity-ci.yml").read_text(
+        encoding = "utf-8"
+    )
+    blocks, collecting = [], None
+    for line in workflow.splitlines():
+        entry = re.match(r"^\s*-\s*'([^']+)'\s*$", line)
+        if collecting is not None and entry:
+            collecting.append(entry.group(1))
+            continue
+        if collecting is not None and (not line.strip() or line.strip().startswith("#")):
+            continue
+        if collecting:
+            blocks.append(collecting)
+        collecting = [] if line.strip() == "paths:" else None
+    if collecting:
+        blocks.append(collecting)
+    assert blocks, "no paths: filters found in cross-platform-parity-ci.yml"
+
+    def matcher(pattern: str) -> re.Pattern:
+        body = (
+            re.escape(pattern)
+            .replace(r"\*\*", "\x00")
+            .replace(r"\*", "[^/]*")
+            .replace("\x00", ".*")
+        )
+        return re.compile(body + "$")
+
+    def covered(script: str, patterns: list[str]) -> bool:
+        # GitHub applies `!` exclusions in order, so the last match decides.
+        included = False
+        for pattern in patterns:
+            negated = pattern.startswith("!")
+            if matcher(pattern.lstrip("!")).match(script):
+                included = not negated
+        return included
+
+    # Each event separately: a filter only on push leaves pull requests bare.
+    for patterns in blocks:
+        uncovered = sorted(script for script in SCANNED_SCRIPTS if not covered(script, patterns))
+        assert not uncovered, (
+            f"scanned scripts with no path filter in cross-platform-parity-ci.yml: {uncovered}. "
+            f"A later PR touching only one of these would not run this guard."
+        )
+
+
+def test_approved_prompts_are_documented():
+    for key, reason in APPROVED_PROMPTS.items():
+        assert reason.strip(), f"APPROVED_PROMPTS[{key}] needs a reason, not an empty string"
+
+
+def test_detects_literal_marker_prompt():
+    source = 'printf "  Enable telemetry? [Y/n] "\nread -r _reply </dev/tty || _reply="n"\n'
+    assert find_prompts("install.sh", source) == [("install.sh", 1, "enable telemetry?")]
+
+
+def test_detects_prompt_whose_marker_comes_from_a_variable():
+    source = (
+        '_browser_hint="[Y/n]"\n'
+        'printf "  Open Unsloth Studio in your default browser after launch? %s " "$_browser_hint"\n'
+        'read -r _browser_reply </dev/tty || _browser_reply=""\n'
+    )
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "open unsloth studio in your default browser after launch?" in questions
+
+
+def test_detects_powershell_prompt_whose_marker_comes_from_a_variable():
+    source = (
+        "$_browserHint = if ($_existingPref -eq '0') { '[y/N]' } else { '[Y/n]' }\n"
+        '$_browserReply = Read-Host "  Open Unsloth Studio in your default browser after launch? $_browserHint"\n'
+    )
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == [
+        "open unsloth studio in your default browser after launch?",
+    ]
+
+
+def test_detects_read_dash_p():
+    source = 'read -p "Keep existing config? [y/N] " _reply\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "keep existing config?",
+    ]
+
+
+@pytest.mark.parametrize(
+    "read_line",
+    (
+        'read -p "  Build llama.cpp with CUDA support? " _reply',
+        'read -rp "  Build llama.cpp with CUDA support? " _reply',
+        'read -rsp "  Build llama.cpp with CUDA support? " _reply',
+        'read -r -p "  Build llama.cpp with CUDA support? " _reply',
+        'read -p"  Build llama.cpp with CUDA support? " _reply',
+    ),
+)
+def test_detects_read_dash_p_without_a_marker(read_line: str):
+    assert [question for _, _, question in find_prompts("studio/setup.sh", read_line + "\n")] == [
+        "build llama.cpp with cuda support?",
+    ]
+
+
+def test_ignores_dash_p_belonging_to_a_later_command():
+    source = (
+        'read -r _line < "$config_file"; mkdir -p "$_dest"\n'
+        'while IFS= read -r _root; do mkdir -p "$_root"; done < "$manifest"\n'
+        'read -r _v < "$_pci_vendor" && install -p "$_v" "$_dest"\n'
+    )
+    assert find_prompts("install.sh", source) == []
+
+
+def test_detects_powershell_read_host():
+    source = '$reply = Read-Host "  Install desktop shortcuts? [Y/n]"\n'
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == [
+        "install desktop shortcuts?",
+    ]
+
+
+def test_detects_powershell_console_readline():
+    source = (
+        'Write-Host "  Install desktop shortcuts? $_hint" -NoNewline\n'
+        "$reply = [Console]::ReadLine()\n"
+    )
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == [
+        "install desktop shortcuts?",
+    ]
+
+
+@pytest.mark.parametrize("read_line", ("read -r _reply", "read _reply", "  read -r _reply"))
+def test_detects_a_bare_read_from_inherited_stdin(read_line: str):
+    source = f'printf "  Continue with installation? "\n{read_line}\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_detects_a_bare_read_with_a_fallback():
+    source = 'printf "  Continue with installation? "\nread -r _reply || _reply=n\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+@pytest.mark.parametrize(
+    "read_line", ("read -r -n 1 _reply", "read -r -t 10 _reply", "read -rn1 _reply")
+)
+def test_detects_a_bare_read_with_option_arguments(read_line: str):
+    source = f'printf "  Continue with installation? "\n{read_line}\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_detects_an_assignment_prefixed_read():
+    source = 'printf "  Continue with installation? "\nIFS= read -r _reply\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_a_comment_naming_a_delimiter_opens_nothing():
+    python_source = '# opening delimiter is """\nprint("  Enable telemetry? ")\n_reply = input()\n'
+    assert [
+        question for _, _, question in find_prompts("studio/install_python_stack.py", python_source)
+    ] == ["enable telemetry?"]
+    pwsh_source = '# block comments begin with <#\n$reply = Read-Host "  Enable telemetry? "\n'
+    assert [question for _, _, question in find_prompts("install.ps1", pwsh_source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_an_unterminated_docstring_blanks_nothing():
+    source = '_text = """open\nprint("  Enable telemetry? ")\n_reply = input()\n'
+    questions = [
+        question for _, _, question in find_prompts("studio/install_python_stack.py", source)
+    ]
+    assert "enable telemetry?" in questions
+
+
+def test_detects_a_read_with_a_trailing_comment():
+    source = 'printf "  Enable telemetry? "\nread -r _reply # use the inherited terminal\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_an_inline_comment_does_not_open_a_heredoc():
+    source = ': # example uses <<EOF\nprintf "  Enable telemetry? "\nread -r _reply\n'
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_an_unterminated_heredoc_opener_blanks_nothing():
+    source = 'cat <<EOF\nstuff\nprintf "  Enable telemetry? "\nread -r _reply\n'
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_a_pipe_on_a_later_command_does_not_feed_the_read():
+    source = 'printf "  Enable telemetry? "\nread -r _reply; echo done | tee install.log\n'
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_a_spare_descriptor_on_the_done_is_not_stdin():
+    source = (
+        'while true; do\n    printf "  Enable telemetry? "\n    read -r _reply\ndone 3<config\n'
+    )
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_ignores_code_shaped_text_in_a_literal_string():
+    assert find_prompts("install.ps1", "Write-Host 'Example: $(Read-Host \"Q?\")'\n") == []
+    assert (
+        find_prompts("studio/install_python_stack.py", "print(\"Example: {input('Q?')}\")\n") == []
+    )
+
+
+def test_ignores_a_batch_read_from_a_file():
+    assert find_prompts("studio/setup.bat", "set /p version=<VERSION.txt\n") == []
+
+
+def test_detects_a_read_followed_by_another_command():
+    source = 'printf "  Continue with installation? "\nread -r _reply; echo done\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_keeps_a_loop_read_when_only_the_output_is_piped():
+    source = 'while true; do\n    printf "  Enable telemetry? "\n    read -r _reply\ndone | tee install.log\n'
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_ignores_a_command_documented_in_a_heredoc():
+    source = "_usage() {\n    cat <<EOF\nExample: read -r reply\nEOF\n}\n"
+    assert find_prompts("scripts/uninstall.sh", source) == []
+
+
+def test_a_here_string_does_not_open_a_heredoc():
+    source = (
+        "printf '# <<< Unsloth marker <<<\\n'\nprintf \"  Enable telemetry? \"\nread -r _reply\n"
+    )
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_detects_a_prompt_inside_a_triple_quoted_f_string():
+    source = 'print(f"""Answer: {input(\'Enable telemetry? \')}""")\n'
+    questions = [
+        question for _, _, question in find_prompts("studio/install_python_stack.py", source)
+    ]
+    assert "enable telemetry?" in questions
+
+
+def test_detects_a_directly_imported_getpass():
+    source = 'print("  Continue with installation? ")\n_reply = getpass()\n'
+    assert [
+        question for _, _, question in find_prompts("studio/install_python_stack.py", source)
+    ] == ["continue with installation?"]
+
+
+def test_detects_a_batch_pause():
+    source = "echo   Review the notes above.\npause\n"
+    assert len(find_prompts("studio/setup.bat", source)) == 1
+
+
+def test_detects_a_batch_prompt_in_a_conditional():
+    source = 'if exist config choice /M "Enable telemetry?"\n'
+    assert [question for _, _, question in find_prompts("studio/setup.bat", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_detects_a_negated_read():
+    source = 'printf "  Enable telemetry? "\nif ! read -r _reply; then _reply=n; fi\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_an_interpreter_heredoc_is_not_blanked():
+    source = 'python - <<PY\nprint("Enable telemetry? [Y/n]")\nPY\n'
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_detects_a_read_used_as_a_condition():
+    source = 'printf "  Continue with installation? "\nif read -r _reply; then :; fi\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_keeps_an_explicit_terminal_read_inside_a_fed_loop():
+    source = (
+        'while true; do\n    printf "  Enable telemetry? "\n'
+        "    read -r _reply </dev/tty\ndone < manifest\n"
+    )
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_a_batch_redirection_belongs_to_its_own_command():
+    source = 'choice /M "Enable telemetry?" & set /p version=<VERSION.txt\n'
+    questions = [question for _, _, question in find_prompts("studio/setup.bat", source)]
+    assert "enable telemetry?" in questions
+
+
+def test_ignores_a_powershell_literal_here_string():
+    source = "Write-Host @'\nRead-Host \"Enable telemetry? [Y/n]\"\n'@\n"
+    assert find_prompts("scripts/uninstall.ps1", source) == []
+
+
+def test_ignores_a_read_in_a_loop_redirected_at_the_done():
+    source = 'while true; do\n    read -r _line || break\ndone < "$manifest"\n'
+    assert find_prompts("install.sh", source) == []
+
+
+def test_detects_a_python_stdin_read():
+    source = 'print("  Continue with installation? ")\n_reply = sys.stdin.readline()\n'
+    assert [
+        question for _, _, question in find_prompts("studio/install_python_stack.py", source)
+    ] == [
+        "continue with installation?",
+    ]
+
+
+def test_detects_a_prompt_inside_an_f_string():
+    source = "print(f\"Answer: {input('Enable telemetry? ')}\")\n"
+    questions = [
+        question for _, _, question in find_prompts("studio/install_python_stack.py", source)
+    ]
+    assert "enable telemetry?" in questions
+
+
+def test_ignores_a_python_function_named_confirm():
+    source = "def confirm(value):\n    return value\n"
+    assert find_prompts("studio/install_python_stack.py", source) == []
+
+
+def test_detects_a_batch_prompt_with_echo_suppressed():
+    source = '@choice /M "Enable telemetry?"\n'
+    assert [question for _, _, question in find_prompts("studio/setup.bat", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_detects_a_read_with_no_variable():
+    source = 'printf "  Continue with installation? "\nread -r\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_detects_a_prompt_inside_an_expandable_string():
+    source = "Write-Host \"Response: $(Read-Host 'Enable telemetry?')\"\n"
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_ignores_a_batch_input_command_named_in_a_message():
+    source = 'echo choice /M "Enable telemetry?" is not supported here\n'
+    assert find_prompts("studio/setup.bat", source) == []
+
+
+def test_ignores_a_python_docstring_example():
+    source = '"""Doc.\n\nreply = input("Enable telemetry? [Y/n]")\n"""\nvalue = 1\n'
+    assert find_prompts("studio/install_python_stack.py", source) == []
+
+
+def test_helper_reference_keeps_a_windows_subdirectory():
+    assert _HELPER_REF.findall(r'& "$PSScriptRoot\helpers\setup_extra.ps1"') == [
+        r"helpers\setup_extra.ps1",
+    ]
+
+
+def test_detects_a_python_helper_prompt():
+    source = 'reply = input("Enable telemetry? [Y/n] ")\n'
+    assert [question for _, _, question in find_prompts("studio/install_python_stack.py", source)][
+        0
+    ] == "enable telemetry?"
+
+
+def test_detects_a_batch_prompt():
+    source = 'set /p _reply="Enable telemetry? [Y/n] "\n'
+    assert [question for _, _, question in find_prompts("studio/setup.bat", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_keeps_code_after_a_block_comment_terminator():
+    source = '<#\n.SYNOPSIS\n#> $reply = Read-Host "Enable telemetry? [Y/n]"\n'
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == [
+        "enable telemetry?",
+    ]
+
+
+def test_detects_powershell_host_ui_readline():
+    source = 'Write-Host "  Continue? " -NoNewline\n$reply = $Host.UI.ReadLine()\n'
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == ["continue?"]
+
+
+def test_helper_reference_keeps_its_subdirectory():
+    assert _HELPER_REF.findall('sh "$SCRIPT_DIR/helpers/build_deps.sh"') == [
+        "helpers/build_deps.sh",
+    ]
+
+
+def test_detects_a_select_loop():
+    source = 'PS3="  Continue with installation? "\nselect _reply in Yes No; do break; done\n'
+    assert [question for _, _, question in find_prompts("install.sh", source)] == [
+        "continue with installation?",
+    ]
+
+
+def test_interpolation_cannot_rewrite_an_approved_question():
+    assert normalise_question("Start Unsloth Studio %s now? [Y/n]") == (
+        "start unsloth studio <var> now?"
+    )
+    assert normalise_question("  Start Unsloth Studio now? %s ") == "start unsloth studio now?"
+
+
+def test_ignores_an_input_api_named_in_a_message():
+    source = 'Write-Host "Read-Host is unavailable on this terminal"\n'
+    assert find_prompts("install.ps1", source) == []
+
+
+def test_ignores_a_single_line_powershell_block_comment():
+    source = '<# Read-Host "Enable telemetry? [Y/n]" #>\nWrite-Host "done"\n'
+    assert find_prompts("install.ps1", source) == []
+
+
+def test_detects_powershell_console_read():
+    source = 'Write-Host "  Continue? " -NoNewline\n$key = [Console]::Read()\n'
+    assert [question for _, _, question in find_prompts("install.ps1", source)] == ["continue?"]
+
+
+def test_validates_every_question_a_read_can_ask():
+    source = (
+        'if [ "$_telemetry" = ask ]; then\n'
+        '    printf "  Enable telemetry? [Y/n] "\n'
+        "else\n"
+        '    printf "  Start Unsloth Studio now? [Y/n] "\n'
+        "fi\n"
+        'read -r _reply </dev/tty || _reply="n"\n'
+    )
+    questions = {question for _, _, question in find_prompts("install.sh", source)}
+    assert "enable telemetry?" in questions
+
+
+def test_ignores_a_powershell_block_comment():
+    source = (
+        "<#\n"
+        ".SYNOPSIS\n"
+        '    Historically this asked Read-Host "Enable telemetry? [Y/n]" here.\n'
+        "#>\n"
+        'Write-Host "done"\n'
+    )
+    assert find_prompts("install.ps1", source) == []
+
+
+def test_helper_reference_matches_a_sibling_path():
+    assert _HELPER_REF.findall('run_quiet "$SCRIPT_DIR/build_deps.sh" --yes') == ["build_deps.sh"]
+
+
+def test_detects_unlabelled_read():
+    source = 'read -r _reply </dev/tty || _reply="n"\n'
+    questions = [question for _, _, question in find_prompts("install.sh", source)]
+    assert len(questions) == 1 and questions[0].startswith("<unlabelled read:")
+
+
+def test_ignores_comments_and_non_interactive_reads():
+    source = (
+        "# Ask the user [Y/n] before doing anything.\n"
+        'read -r _line < "$config_file"\n'
+        'while IFS= read -r _entry; do :; done < "$manifest"\n'
+        "read _major _minor <<EOF\n1 2\nEOF\n"
+    )
+    assert find_prompts("install.sh", source) == []
+
+
+def test_reports_the_prompt_in_the_failure_message():
+    message = _failure_message("install.sh", 42, "enable telemetry?")
+    assert "enable telemetry?" in message
+    assert "APPROVED_PROMPTS" in message
+    assert "#8040" in message

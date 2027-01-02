@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Hermes GGUF inventory following hermes_cli's staged_models rule; unservable files stay hidden."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import List, Optional
+
+from loggers import get_logger
+
+from hub.schemas.inventory import LocalModelInfo
+from hub.services.models.common import (
+    _classify_local_path,
+    _is_main_gguf_filename,
+    _sum_file_sizes,
+)
+
+logger = get_logger(__name__)
+
+_SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def staged_model_id(path: Path) -> str:
+    return re.sub(r"-\d{5}-of-\d{5}$", "", path.stem)
+
+
+def staged_gguf_files(hermes_dir: Path) -> List[Path]:
+    """Flat glob, not a walk, so assets/ is skipped."""
+    from utils.models.model_config import split_set_is_loadable
+
+    try:
+        files = sorted(p for p in hermes_dir.glob("*.gguf") if p.is_file())
+    except OSError as exc:
+        logger.warning("Error scanning Hermes directory %s: %s", hermes_dir, exc)
+        return []
+
+    staged: List[Path] = []
+    for path in files:
+        part = _SPLIT_PART.search(path.name)
+        # hermes_cli checks only that every part exists; an empty part fails the load too.
+        if (
+            _is_main_gguf_filename(path.name)
+            and (part is None or part.group(1) == "00001")
+            and split_set_is_loadable(path)
+        ):
+            staged.append(path)
+    return staged
+
+
+def scan_hermes_dir(hermes_dir: Path, *, limit: Optional[int] = None) -> List[LocalModelInfo]:
+    if not hermes_dir.exists() or not hermes_dir.is_dir():
+        return []
+
+    from utils.models.model_config import colocated_split_shards
+
+    rows: List[LocalModelInfo] = []
+    for path in staged_gguf_files(hermes_dir):
+        try:
+            updated_at = path.stat().st_mtime
+        except OSError:
+            updated_at = None
+        classified = _classify_local_path(
+            path,
+            "hermes",
+            display_name = staged_model_id(path),
+            updated_at = updated_at,
+        )
+        shards, _complete = colocated_split_shards(path)
+        if len(shards) > 1:
+            size_bytes = _sum_file_sizes(shards)
+            classified = [row.model_copy(update = {"size_bytes": size_bytes}) for row in classified]
+        rows += classified
+        if limit is not None and len(rows) >= limit:
+            break
+    return rows

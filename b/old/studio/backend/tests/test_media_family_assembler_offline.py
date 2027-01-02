@@ -1,0 +1,485 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import ast
+import json
+import pathlib
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from core.inference import diffusion as diffusion_mod
+
+
+def _call_keyword_sets(module_path: str, function: str, callee: str) -> list[set[str]]:
+    backend_root = pathlib.Path(diffusion_mod.__file__).resolve().parents[2]
+    tree = ast.parse((backend_root / module_path).read_text(encoding = "utf-8"))
+    found: list[set[str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != function:
+            continue
+        for call in ast.walk(node):
+            if not isinstance(call, ast.Call):
+                continue
+            name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+            if name == callee:
+                found.append({kw.arg for kw in call.keywords if kw.arg})
+    if not found:
+        raise AssertionError(f"no call to {callee}() inside {function}()")
+    return found
+
+
+def _h3_te_module():
+    from core.inference import video_minimax_h3_te as te_mod
+    return te_mod
+
+
+def _drive_h3_conditioner(monkeypatch, *, local_files_only):
+    transformers = pytest.importorskip("transformers")
+
+    import utils.hf_xet_fallback as xet
+
+    seen: dict = {}
+    # Without the accelerate stub the loader returns before any Hub read.
+    monkeypatch.setitem(
+        sys.modules, "accelerate", SimpleNamespace(init_empty_weights = lambda **_k: None)
+    )
+
+    def _download(
+        repo_id,
+        filename,
+        token = None,
+        **kwargs,
+    ):
+        seen["download"] = (repo_id, filename, kwargs)
+        return "/nowhere/artifact.safetensors"
+
+    def _config(*args, **kwargs):
+        seen["config"] = kwargs
+        raise RuntimeError("stop after the two Hub reads")
+
+    monkeypatch.setattr(xet, "hf_hub_download_with_xet_fallback", _download)
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", _config, raising = False)
+    assert (
+        _h3_te_module().load_h3_quantized_text_encoder(
+            "MiniMaxAI/MiniMax-H3",
+            "int8",
+            dtype = None,
+            cache_dir = "/live/root",
+            local_files_only = local_files_only,
+        )
+        is None
+    )
+    return seen
+
+
+def test_the_h3_conditioner_is_opened_from_the_cache_on_a_load_nobody_asked_for(monkeypatch):
+    seen = _drive_h3_conditioner(monkeypatch, local_files_only = True)
+    repo, filename, kwargs = seen["download"]
+    te_mod = _h3_te_module()
+    assert (repo, filename) == (te_mod.H3_TE_QUANT_REPO, te_mod.H3_TE_QUANT_FILES["int8"])
+    assert kwargs["local_files_only"] is True
+    assert kwargs["reuse_other_cache_root"] is True
+    # _base_local_dir is None offline, so the component config is a Hub read too.
+    assert seen["config"]["local_files_only"] is True
+
+
+def test_a_user_initiated_h3_load_still_fetches_the_conditioner(monkeypatch):
+    seen = _drive_h3_conditioner(monkeypatch, local_files_only = False)
+    assert seen["download"][2]["local_files_only"] is False
+    assert seen["config"]["local_files_only"] is False
+
+
+def test_the_h3_modular_build_hands_the_flag_to_the_conditioner_loader():
+    for keywords in _call_keyword_sets(
+        "core/inference/video.py",
+        "_load_h3_modular_pipeline",
+        "load_h3_quantized_text_encoder",
+    ):
+        assert "local_files_only" in keywords
+
+
+def _drive_resolve_gguf(monkeypatch, *, cached_here, local_files_only):
+    import huggingface_hub
+
+    seen: list[dict] = []
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "try_to_load_from_cache",
+        lambda repo, name, cache_dir = None: (
+            "/live/checkpoint.gguf" if cache_dir is not None and cached_here else "/other/ck.gguf"
+        ),
+        raising = False,
+    )
+
+    def _download(repo_id, filename, **kwargs):
+        seen.append(kwargs)
+        return "/resolved/checkpoint.gguf"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _download, raising = False)
+    diffusion_mod.DiffusionBackend()._resolve_gguf_path(
+        "unsloth/FLUX.1-dev-GGUF",
+        "flux1-dev-Q4_K_M.gguf",
+        None,
+        local_files_only = local_files_only,
+    )
+    return seen
+
+
+@pytest.mark.parametrize("cached_here", [True, False])
+def test_reopening_the_image_checkpoint_is_a_cache_lookup_offline(monkeypatch, cached_here):
+    """Even a cache hit makes hf_hub_download re-resolve the Hub."""
+    for kwargs in _drive_resolve_gguf(monkeypatch, cached_here = cached_here, local_files_only = True):
+        assert kwargs["local_files_only"] is True
+
+
+@pytest.mark.parametrize("cached_here", [True, False])
+def test_a_user_initiated_image_load_still_revalidates_the_checkpoint(monkeypatch, cached_here):
+    for kwargs in _drive_resolve_gguf(monkeypatch, cached_here = cached_here, local_files_only = False):
+        assert kwargs["local_files_only"] is False
+
+
+def test_the_image_assembly_hands_the_flag_to_the_checkpoint_resolver():
+    for keywords in _call_keyword_sets(
+        "core/inference/diffusion.py", "load_pipeline", "_resolve_gguf_path"
+    ):
+        assert "local_files_only" in keywords
+
+
+def _drive_krea(
+    monkeypatch,
+    tmp_path,
+    *,
+    local_files_only,
+    with_transformer = True,
+):
+    import huggingface_hub
+
+    from core.inference.diffusion_krea2 import load_krea2_pipeline
+
+    index = tmp_path / "model_index.json"
+    index.write_text(json.dumps({"patch_size": 2}), encoding = "utf-8")
+    seen: dict = {}
+    monkeypatch.setattr(
+        huggingface_hub,
+        "hf_hub_download",
+        lambda repo_id, filename, **kwargs: seen.update(model_index = kwargs) or str(index),
+        raising = False,
+    )
+
+    class _Component:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def from_pretrained(self, repo_id, **kwargs):
+            seen[self.tag] = kwargs
+            return SimpleNamespace(tag = self.tag)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "diffusers",
+        SimpleNamespace(
+            FlowMatchEulerDiscreteScheduler = _Component("scheduler"),
+            AutoencoderKLQwenImage = _Component("vae"),
+            Krea2Transformer2DModel = _Component("transformer"),
+            Krea2Pipeline = lambda **kwargs: SimpleNamespace(**kwargs),
+        ),
+    )
+    for name in ("tokenizer", "text_encoder"):
+        monkeypatch.setattr(
+            f"core.inference.diffusion_krea2.load_krea2_{name}",
+            (
+                lambda *_a, tag = name, **kwargs: (
+                    seen.__setitem__(tag, kwargs),
+                    SimpleNamespace(tag = tag),
+                )[1]
+            ),
+        )
+    load_krea2_pipeline(
+        # A local dir would resolve every component off disk and prove nothing.
+        "krea/Krea-2-Turbo",
+        "bf16",
+        with_transformer = with_transformer,
+        local_files_only = local_files_only,
+    )
+    return seen
+
+
+def test_the_krea_assembler_opens_every_component_from_the_cache_offline(monkeypatch, tmp_path):
+    seen = _drive_krea(monkeypatch, tmp_path, local_files_only = True)
+    assert set(seen) == {
+        "scheduler",
+        "vae",
+        "transformer",
+        "tokenizer",
+        "text_encoder",
+        "model_index",
+    }
+    for tag, kwargs in seen.items():
+        assert kwargs.get("local_files_only") is True, tag
+
+
+def test_a_user_initiated_krea_load_still_fetches_every_component(monkeypatch, tmp_path):
+    seen = _drive_krea(monkeypatch, tmp_path, local_files_only = False)
+    for tag, kwargs in seen.items():
+        assert kwargs.get("local_files_only") is False, tag
+
+
+def test_the_krea_model_index_read_is_a_cache_lookup_offline(monkeypatch):
+    import huggingface_hub
+
+    from core.inference.diffusion_krea2 import _load_model_index
+
+    seen: dict = {}
+
+    def _download(repo_id, filename, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop before the read")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _download, raising = False)
+    with pytest.raises(RuntimeError):
+        _load_model_index("krea/Krea-2-Turbo", None, local_files_only = True)
+    assert seen["local_files_only"] is True
+
+
+def test_every_krea_call_site_hands_over_the_flag():
+    sites = _call_keyword_sets(
+        "core/inference/diffusion.py", "load_pipeline", "load_krea2_pipeline"
+    ) + _call_keyword_sets("core/inference/diffusion.py", "_assemble_pipe", "load_krea2_pipeline")
+    assert len(sites) == 3
+    for keywords in sites:
+        assert "local_files_only" in keywords
+
+
+def test_the_ltx23_extras_fetch_is_a_cache_lookup_offline(monkeypatch):
+    pytest.importorskip("safetensors")
+    import utils.hf_xet_fallback as xet
+    from core.inference import video_ltx2
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        xet,
+        "hf_hub_download_with_xet_fallback",
+        lambda repo_id, filename, token = None, **kwargs: seen.update(kwargs) or "/nowhere.st",
+    )
+    monkeypatch.setattr("safetensors.torch.load_file", lambda _path: {}, raising = False)
+    video_ltx2._load_extras_file("vae/x.safetensors", None, True)
+    assert seen["local_files_only"] is True
+    assert seen["reuse_other_cache_root"] is True
+
+    seen.clear()
+    video_ltx2._load_extras_file("vae/x.safetensors", None)
+    assert seen["local_files_only"] is False
+
+
+def _drive_ltx23(monkeypatch, *, local_files_only):
+    diffusers = pytest.importorskip("diffusers")
+
+    from core.inference import video_ltx2
+    from core.inference.ltx2_import_compat import ensure_ltx2_pipelines_importable
+
+    # With the pinned transformers, diffusers' LTX2Pipeline imports only after this.
+    assert ensure_ltx2_pipelines_importable()
+
+    seen: dict = {}
+
+    class _Sub:
+        @classmethod
+        def from_pretrained(cls, repo_id, **kwargs):
+            seen[kwargs["subfolder"]] = kwargs
+            return SimpleNamespace(tag = kwargs["subfolder"])
+
+    class _FakePipeline:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        @classmethod
+        def load_config(cls, repo_id, **kwargs):
+            seen["load_config"] = kwargs
+            return {
+                name: ["diffusers", "_LtxOfflineSub"]
+                for name in ("scheduler", "tokenizer", "text_encoder")
+            }
+
+    monkeypatch.setattr(diffusers, "LTX2Pipeline", _FakePipeline, raising = False)
+    monkeypatch.setattr(diffusers, "_LtxOfflineSub", _Sub, raising = False)
+    monkeypatch.setattr(
+        "diffusers.loaders.single_file_utils.load_single_file_checkpoint",
+        lambda _path: {},
+        raising = False,
+    )
+    monkeypatch.setattr(video_ltx2, "checkpoint_variant", lambda _p: "dev")
+    for name in ("transformer", "connectors", "vae", "audio_vae_and_vocoder"):
+        monkeypatch.setattr(
+            video_ltx2,
+            f"load_ltx23_{name}",
+            (
+                lambda *_a, tag = name, **kwargs: (
+                    seen.__setitem__(tag, kwargs),
+                    (None, None) if tag == "audio_vae_and_vocoder" else None,
+                )[1]
+            ),
+        )
+    video_ltx2.load_ltx23_pipeline(
+        "/models/ltx-2.3-dev-Q4_K_M.gguf",
+        # The 2.3 snapshot lacks the base VAEs, so _run_load sets _base_local_dir to None.
+        base_repo = "Lightricks/LTX-Video-2",
+        torch_dtype = "bf16",
+        is_gguf = True,
+        local_files_only = local_files_only,
+    )
+    return seen
+
+
+def test_the_ltx23_assembler_opens_every_component_from_the_cache_offline(monkeypatch):
+    seen = _drive_ltx23(monkeypatch, local_files_only = True)
+    assert seen["load_config"]["local_files_only"] is True
+    for name in ("scheduler", "tokenizer", "text_encoder"):
+        assert seen[name]["local_files_only"] is True, name
+    for name in ("transformer", "connectors", "vae", "audio_vae_and_vocoder"):
+        assert seen[name]["local_files_only"] is True, name
+
+
+def test_a_user_initiated_ltx23_load_still_fetches_every_component(monkeypatch):
+    seen = _drive_ltx23(monkeypatch, local_files_only = False)
+    assert seen["load_config"]["local_files_only"] is False
+    for name in ("scheduler", "tokenizer", "text_encoder", "transformer", "connectors"):
+        assert seen[name]["local_files_only"] is False, name
+
+
+def test_the_video_assembly_hands_the_flag_to_the_ltx23_assembler():
+    for keywords in _call_keyword_sets(
+        "core/inference/video.py", "load_pipeline", "load_ltx23_pipeline"
+    ):
+        assert "local_files_only" in keywords
+
+
+# The HF cache setting changes only the DB, so pin cache_dir to the live root.
+
+LIVE_ROOT = "/live-hub"
+
+
+@pytest.fixture
+def live_cache_root(monkeypatch):
+    import utils.hf_cache_settings as cache_settings
+    monkeypatch.setattr(cache_settings, "active_hf_hub_cache", lambda: LIVE_ROOT)
+    return LIVE_ROOT
+
+
+def test_the_krea_assembler_pins_every_component_to_the_live_cache(
+    monkeypatch, tmp_path, live_cache_root
+):
+    seen = _drive_krea(monkeypatch, tmp_path, local_files_only = True)
+    # tokenizer and text_encoder are Unsloth helpers that pin internally.
+    for tag in ("scheduler", "vae", "transformer", "model_index"):
+        assert seen[tag].get("cache_dir") == live_cache_root, tag
+
+
+def test_the_krea_tokenizer_and_encoder_helpers_pin_internally(monkeypatch, live_cache_root):
+    from core.inference import diffusion_krea2
+
+    seen: dict = {}
+
+    class _Component:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def from_pretrained(self, repo_id, **kwargs):
+            seen[self.tag] = kwargs
+            return SimpleNamespace(tag = self.tag, text_config = SimpleNamespace())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer = _Component("tokenizer"),
+            AutoConfig = _Component("config"),
+            Qwen3VLModel = _Component("text_encoder"),
+        ),
+    )
+
+    diffusion_krea2.load_krea2_tokenizer("krea/Krea-2-Turbo", local_files_only = True)
+    diffusion_krea2.load_krea2_text_encoder("krea/Krea-2-Turbo", "bf16", local_files_only = True)
+
+    assert set(seen) == {"tokenizer", "config", "text_encoder"}
+    for tag, kwargs in seen.items():
+        assert kwargs.get("cache_dir") == live_cache_root, tag
+        assert kwargs.get("local_files_only") is True, tag
+
+
+def test_the_ltx23_assembler_pins_the_base_reads_to_the_live_cache(monkeypatch, live_cache_root):
+    seen = _drive_ltx23(monkeypatch, local_files_only = True)
+    assert seen["load_config"]["cache_dir"] == live_cache_root
+    for name in ("scheduler", "tokenizer", "text_encoder"):
+        assert seen[name]["cache_dir"] == live_cache_root, name
+
+
+def test_the_hidream_external_encoder_is_pinned_to_the_live_cache(monkeypatch, live_cache_root):
+    transformers = pytest.importorskip("transformers")
+
+    from core.inference import diffusion_hidream
+
+    seen: dict = {}
+
+    class _Component:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def from_pretrained(self, repo_id, **kwargs):
+            seen[self.tag] = kwargs
+            return SimpleNamespace(tag = self.tag)
+
+    monkeypatch.setattr(transformers, "AutoTokenizer", _Component("tokenizer_4"), raising = False)
+    monkeypatch.setattr(
+        transformers, "LlamaForCausalLM", _Component("text_encoder_4"), raising = False
+    )
+    diffusion_hidream.hidream_te4_kwargs(
+        dtype = "bf16",
+        hf_token = None,
+        local_files_only = True,
+    )
+    assert set(seen) == {"tokenizer_4", "text_encoder_4"}
+    for tag, kwargs in seen.items():
+        assert kwargs.get("cache_dir") == live_cache_root, tag
+        assert kwargs.get("local_files_only") is True, tag
+
+
+# from_single_file(config=<repo id>) needs local_files_only, and runs after eviction.
+
+
+def test_the_image_base_file_set_stages_the_transformer_config_but_not_its_shards():
+    from core.inference.diffusion import _base_file_downloaded as keep
+    assert keep("transformer/config.json", include_transformer = False)
+    assert not keep(
+        "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+        include_transformer = False,
+    )
+
+
+def _sf_kwargs_keys(module_path: str) -> list[set[str]]:
+    backend_root = pathlib.Path(diffusion_mod.__file__).resolve().parents[2]
+    tree = ast.parse((backend_root / module_path).read_text(encoding = "utf-8"))
+    found: list[set[str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if not any(getattr(t, "id", None) == "sf_kwargs" for t in targets):
+            continue
+        if isinstance(node.value, ast.Dict):
+            found.append({k.value for k in node.value.keys if isinstance(k, ast.Constant)})
+    if not found:
+        raise AssertionError(f"no sf_kwargs dict literal in {module_path}")
+    return found
+
+
+@pytest.mark.parametrize("module_path", ["core/inference/diffusion.py", "core/inference/video.py"])
+def test_every_single_file_build_hands_over_the_flag(module_path):
+    for keys in _sf_kwargs_keys(module_path):
+        assert "local_files_only" in keys
+        # diffusers does not forward cache_dir to the config lookup.
+        assert "config" in keys

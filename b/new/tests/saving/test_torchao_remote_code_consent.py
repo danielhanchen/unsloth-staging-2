@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+import ast
+from pathlib import Path
+
+_SAVE_PY = Path(__file__).resolve().parents[2] / "unsloth" / "save.py"
+_SRC = _SAVE_PY.read_text(encoding = "utf-8")
+
+
+def _load_helper():
+    tree = ast.parse(_SRC)
+    fn = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_loaded_via_remote_code"
+    )
+    ns = {}
+    exec(compile(ast.Module(body = [fn], type_ignores = []), str(_SAVE_PY), "exec"), ns)
+    return ns["_loaded_via_remote_code"]
+
+
+_loaded_via_remote_code = _load_helper()
+
+
+def _obj(module_name, **attrs):
+    cls = type("Fake", (), {})
+    cls.__module__ = module_name
+    inst = cls()
+    for k, v in attrs.items():
+        setattr(inst, k, v)
+    return inst
+
+
+def test_builtin_class_is_not_remote_code():
+    assert _loaded_via_remote_code(_obj("transformers.models.llama.modeling_llama")) is False
+
+
+def test_transformers_modules_class_is_remote_code():
+    assert _loaded_via_remote_code(_obj("transformers_modules.acme.modeling_x")) is True
+
+
+def test_none_is_not_remote_code():
+    assert _loaded_via_remote_code(None) is False
+
+
+def test_none_module_is_not_remote_code():
+    assert _loaded_via_remote_code(_obj(None)) is False
+
+
+def test_auto_map_in_config_alone_does_not_grant_trust():
+    cfg = type("Cfg", (), {"auto_map": {"AutoModelForCausalLM": "modeling_x.Model"}})()
+    assert (
+        _loaded_via_remote_code(_obj("transformers.models.llama.modeling_llama", config = cfg))
+        is False
+    )
+
+
+def test_peft_base_model_is_unwrapped():
+    base = _obj("transformers_modules.acme.modeling_x")
+    peft = _obj("peft.peft_model", get_base_model = lambda: base)
+    assert _loaded_via_remote_code(peft) is True
+
+
+def test_wrapper_model_attr_is_walked():
+    inner = _obj("transformers_modules.acme.modeling_x")
+    wrapper = _obj("peft.peft_model", model = inner)
+    assert _loaded_via_remote_code(wrapper) is True
+
+
+def test_wrapper_over_builtin_stays_false():
+    inner = _obj("transformers.models.llama.modeling_llama")
+    wrapper = _obj("peft.peft_model", model = inner)
+    assert _loaded_via_remote_code(wrapper) is False
+
+
+def test_processor_held_custom_tokenizer_is_detected():
+    tok = _obj("transformers_modules.acme.tokenization_x")
+    proc = _obj("transformers.processing_utils", tokenizer = tok)
+    assert _loaded_via_remote_code(proc) is True
+
+
+def test_processor_held_custom_image_processor_is_detected():
+    ip = _obj("transformers_modules.acme.image_processing_x")
+    proc = _obj("transformers.processing_utils", image_processor = ip)
+    assert _loaded_via_remote_code(proc) is True
+
+
+def test_builtin_processor_with_builtin_components_stays_false():
+    proc = _obj(
+        "transformers.processing_utils",
+        tokenizer = _obj("transformers.tokenization_utils_fast"),
+        image_processor = _obj("transformers.image_processing_utils"),
+    )
+    assert _loaded_via_remote_code(proc) is False
+
+
+def test_cyclic_wrappers_terminate():
+    a = _obj("peft.peft_model")
+    b = _obj("peft.peft_model", model = a)
+    a.model = b
+    assert _loaded_via_remote_code(a) is False
+
+
+def test_torchao_export_derives_trust_from_load_decision():
+    assert "model_trust = _loaded_via_remote_code(model)" in _SRC
+    assert "tok_trust = _loaded_via_remote_code(tokenizer)" in _SRC
+    assert "trust_remote_code = model_trust" in _SRC
+    assert "trust_remote_code = tok_trust" in _SRC
+    assert 'if "auto_map" in json.load' not in _SRC
+
+
+def test_compressed_and_gguf_lora_paths_drop_auto_map_trust():
+    assert 'bool(getattr(model.config, "auto_map", None))' not in _SRC
+    # Only the GGUF cache guard may take either: it runs tokenizer code and gets no trust flag.
+    either = "_loaded_via_remote_code(model) or _loaded_via_remote_code(tokenizer)"
+    guard = _SRC.split("def _gguf_remote_code_approved(")[1].split("\n@contextmanager\n")[0]
+    assert either in guard and _SRC.count(either) == 1
+    uses = [line.strip() for line in _SRC.splitlines() if "_gguf_remote_code_approved(" in line]
+    assert uses == [
+        "def _gguf_remote_code_approved(model, tokenizer = None):",
+        "remote_code_approved = _gguf_remote_code_approved(self, tokenizer)",
+        "with _gguf_converter_remote_code(_gguf_remote_code_approved(model, tokenizer)):",
+    ]
+    assert "if _loaded_via_remote_code(model):" in _SRC
+
+
+def test_compressed_export_keeps_model_and_tokenizer_trust_separate():
+    # One flag per component: an approved tokenizer must not enable unapproved model code.
+    assert 'cmd.append("--trust-remote-code")' in _SRC
+    assert 'cmd.append("--trust-remote-code-tokenizer")' in _SRC
+    qsrc = (_SAVE_PY.parent / "_compressed_quantize.py").read_text(encoding = "utf-8")
+    assert 'ap.add_argument("--trust-remote-code-tokenizer", action = "store_true")' in qsrc
+    assert "trust_remote_code = args.trust_remote_code_tokenizer" in qsrc
+    assert "args.model, args.trust_remote_code)" in qsrc

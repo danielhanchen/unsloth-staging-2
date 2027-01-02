@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import os
+import sys
+
+import pytest
+
+_backend = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, _backend)
+
+
+@pytest.fixture
+def sandbox_root(tmp_path):
+    return tmp_path / "sandbox"
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch):
+    from core.inference import tools
+
+    monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path))
+    monkeypatch.delenv("UNSLOTH_STUDIO_SANDBOX_HOME", raising = False)
+    monkeypatch.setattr(os.path, "expanduser", lambda path: str(tmp_path))
+    monkeypatch.setattr(tools, "_workdirs", {})
+    monkeypatch.setattr(tools, "_legacy_sandbox_migrated", True)
+    return tools._get_workdir
+
+
+def test_two_conversations_get_two_directories(workdir, tmp_path):
+    a = workdir("thread-alpha")
+    b = workdir("thread-beta")
+    assert a != b
+    assert os.path.basename(a) == "thread-alpha"
+    assert os.path.basename(b) == "thread-beta"
+    assert os.path.isdir(a) and os.path.isdir(b)
+    assert os.path.dirname(a) == os.path.dirname(b) == str(tmp_path / "sandbox")
+
+
+def test_the_same_conversation_keeps_its_directory(workdir):
+    assert workdir("thread-alpha") == workdir("thread-alpha")
+
+
+def test_a_directory_is_private_to_its_conversation(workdir):
+    from core.inference import tools
+
+    a = workdir("thread-alpha")
+    b = workdir("thread-beta")
+    with open(os.path.join(a, "secret.txt"), "w", encoding = "utf-8") as f:
+        f.write("alpha")
+    assert os.listdir(b) == [tools._SANDBOX_MARKER]
+
+
+def test_project_chats_deliberately_share_one_workspace(workdir, monkeypatch, tmp_path):
+    from core.inference import tools
+
+    project_workspace = str(tmp_path / "project-ws")
+    os.makedirs(project_workspace)
+    monkeypatch.setattr(tools, "_get_project_workdir", lambda sid: project_workspace)
+    assert tools._get_workdir("project-abc") == project_workspace
+
+
+@pytest.mark.parametrize(
+    "session_id",
+    ["../escape", "a/b", "", "  ", "x" * 65],
+)
+def test_a_session_id_cannot_escape_the_sandbox_root(workdir, tmp_path, session_id):
+    resolved = workdir(session_id) if session_id else workdir(None)
+    root = os.path.realpath(str(tmp_path / "sandbox"))
+    assert os.path.realpath(resolved).startswith(root + os.sep)
+    # Derived from the id so nothing can traverse and no two ids collide.
+    name = os.path.basename(resolved)
+    assert name == "_default" if not session_id else name.startswith("_id-")
+
+
+def test_no_session_id_falls_back_to_default(workdir):
+    assert os.path.basename(workdir(None)) == "_default"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "POSIX permission bits")
+def test_directories_are_private_to_the_user(workdir):
+    assert os.stat(workdir("thread-alpha")).st_mode & 0o777 == 0o700

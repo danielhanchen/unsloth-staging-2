@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""The bar renders the models[] name; splitting the snapshot path on slash showed a commit sha."""
+
+import asyncio
+import sys
+from pathlib import Path
+
+_BACKEND = Path(__file__).resolve().parents[1]
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
+
+import routes.inference as inf  # noqa: E402
+import routes.models as models_route  # noqa: E402
+
+_POSIX_SNAPSHOT = (
+    "/home/u/.cache/huggingface/hub/models--unsloth--DeepSeek-V4-Flash-0731-GGUF"
+    "/snapshots/57326b941c4603e24d1a5e71c22520c66e086eb8"
+)
+_WINDOWS_SNAPSHOT = (
+    "C:\\Users\\An\\.cache\\huggingface\\hub"
+    "\\models--unsloth--DeepSeek-V4-Flash-0731-GGUF"
+    "\\snapshots\\57326b941c4603e24d1a5e71c22520c66e086eb8"
+)
+
+
+class _FakeLlama:
+    is_vision = False
+
+    def __init__(
+        self,
+        identifier,
+        *,
+        native_grant_backed = False,
+        display_label = None,
+    ):
+        self.is_loaded = True
+        self.model_identifier = identifier
+        self._native_grant_backed = native_grant_backed
+        self._native_display_label = display_label
+
+
+class _FakeUnsloth:
+    default_models: list = []
+    models: dict = {}
+
+
+def _list_models(monkeypatch, llama):
+    monkeypatch.setattr(models_route, "peek_inference_backend", lambda: _FakeUnsloth())
+    monkeypatch.setattr(inf, "get_llama_cpp_backend", lambda: llama)
+    return asyncio.run(models_route.list_models(current_subject = "unsloth")).models
+
+
+def test_hf_cache_snapshot_is_labelled_by_its_repo_leaf(monkeypatch):
+    for snapshot in (_POSIX_SNAPSHOT, _WINDOWS_SNAPSHOT):
+        entries = _list_models(monkeypatch, _FakeLlama(snapshot))
+
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry.id == snapshot
+        assert entry.name == "DeepSeek-V4-Flash-0731-GGUF"
+        assert entry.is_gguf is True
+
+
+def test_standalone_gguf_is_labelled_by_its_file_stem(monkeypatch):
+    entries = _list_models(monkeypatch, _FakeLlama("/srv/models/Qwen3-30B-A3B-Q4_K_M.gguf"))
+
+    assert entries[0].name == "Qwen3-30B-A3B-Q4_K_M"
+
+
+def test_native_lease_keeps_the_path_shaped_id_agents_tab_filters_on(monkeypatch):
+    entries = _list_models(
+        monkeypatch,
+        _FakeLlama(
+            "/private/var/leases/xyz/Qwen3-4B-Q4_K_M.gguf",
+            native_grant_backed = True,
+            display_label = "Qwen3-4B-Q4_K_M.gguf",
+        ),
+    )
+
+    assert entries[0].id == "/private/var/leases/xyz/Qwen3-4B-Q4_K_M.gguf"
+    assert entries[0].name == "Qwen3-4B-Q4_K_M"
+
+
+def test_plain_repo_ids_are_unchanged(monkeypatch):
+    class _Backend(_FakeUnsloth):
+        default_models = ["unsloth/Qwen3-4B-Instruct-2507", "Qwen3-4B"]
+
+    monkeypatch.setattr(models_route, "peek_inference_backend", lambda: _Backend())
+    monkeypatch.setattr(inf, "get_llama_cpp_backend", lambda: _FakeLlama(None))
+
+    entries = asyncio.run(models_route.list_models(current_subject = "unsloth")).models
+
+    assert [(e.id, e.name) for e in entries] == [
+        ("unsloth/Qwen3-4B-Instruct-2507", "Qwen3-4B-Instruct-2507"),
+        ("Qwen3-4B", "Qwen3-4B"),
+    ]
+
+
+def test_already_resident_load_response_never_echoes_the_snapshot_path(monkeypatch):
+    import routes.inference as inf_route
+
+    monkeypatch.setattr(inf_route, "_llama_runtime_fields", lambda backend: {})
+    monkeypatch.setattr(inf_route, "load_inference_config", lambda identifier: {})
+
+    resp = inf_route._gguf_load_response(
+        _FakeLlama(_POSIX_SNAPSHOT),
+        "already_loaded",
+        _POSIX_SNAPSHOT,
+        is_local_model = True,
+    )
+
+    assert resp.display_name == "DeepSeek-V4-Flash-0731-GGUF"
+    assert resp.model == _POSIX_SNAPSHOT
+
+
+def test_load_response_keeps_the_explicit_display_name_and_reports_the_loaded_quant(monkeypatch):
+    import routes.inference as inf_route
+
+    monkeypatch.setattr(inf_route, "_llama_runtime_fields", lambda backend: {})
+    monkeypatch.setattr(inf_route, "load_inference_config", lambda identifier: {})
+
+    backend = _FakeLlama(_POSIX_SNAPSHOT)
+    backend.hf_variant = "UD-IQ2_M"
+    resp = inf_route._gguf_load_response(
+        backend,
+        "loaded",
+        _POSIX_SNAPSHOT,
+        display_name = "DeepSeek-V4-Flash-0731 (UD-IQ2_M)",
+        is_local_model = True,
+    )
+
+    assert resp.display_name == "DeepSeek-V4-Flash-0731 (UD-IQ2_M)"
+    assert resp.gguf_variant == "UD-IQ2_M"
+
+
+def test_a_hub_repo_id_ending_in_gguf_keeps_its_suffix(monkeypatch):
+    class _Backend(_FakeUnsloth):
+        default_models = ["lex-au/Orpheus-3b-FT-Q8_0.gguf"]
+
+    monkeypatch.setattr(models_route, "peek_inference_backend", lambda: _Backend())
+    monkeypatch.setattr(inf, "get_llama_cpp_backend", lambda: _FakeLlama(None))
+
+    entries = asyncio.run(models_route.list_models(current_subject = "unsloth")).models
+
+    assert entries[0].name == "Orpheus-3b-FT-Q8_0.gguf"

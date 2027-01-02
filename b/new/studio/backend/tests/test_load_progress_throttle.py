@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import pytest
+
+import routes.inference as ri
+
+
+class _Capture:
+    def __init__(self):
+        self.events = []
+
+    def info(self, event, **kw):
+        self.events.append((event, kw))
+
+
+@pytest.fixture
+def cap(monkeypatch):
+    capture = _Capture()
+    monkeypatch.setattr(ri, "logger", capture)
+    ri._reset_load_progress_step()
+    return capture
+
+
+def _percents(cap):
+    return [kw["percent"] for _event, kw in cap.events]
+
+
+def test_new_load_first_step_logs_after_reset(cap):
+    ri._log_load_progress_step(1.0, "ready")
+    assert _percents(cap) == [100]
+    ri._log_load_progress_step(1.0, "ready")
+    assert _percents(cap) == [100]
+    # A new load re-arms the throttle at 100%.
+    ri._reset_load_progress_step()
+    ri._log_load_progress_step(1.0, "ready")
+    assert _percents(cap) == [100, 100]
+
+
+def test_steady_poll_dedups_within_a_load(cap):
+    for _ in range(3):
+        ri._log_load_progress_step(0.3, "mmap")
+    assert _percents(cap) == [30]

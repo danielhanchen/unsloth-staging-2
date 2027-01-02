@@ -1,0 +1,113 @@
+{
+  "metrics": [
+    {
+      "step": 1,
+      "loss": 9.580777168273926,
+      "grad_norm": NaN,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 2,
+      "loss": 9.740766525268555,
+      "grad_norm": NaN,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 3,
+      "loss": 9.24218463897705,
+      "grad_norm": NaN,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 4,
+      "loss": 9.64665699005127,
+      "grad_norm": 45.097713470458984,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 5,
+      "loss": 4.723353385925293,
+      "grad_norm": 44.098411560058594,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 6,
+      "loss": 1.618567705154419,
+      "grad_norm": 29.76633644104004,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 7,
+      "loss": 1.6853249073028564,
+      "grad_norm": 59.519309997558594,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 8,
+      "loss": 0.16155938804149628,
+      "grad_norm": 7.566601753234863,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 9,
+      "loss": 2.995142698287964,
+      "grad_norm": 71.98922729492188,
+      "learning_rate": 0.001
+    },
+    {
+      "step": 10,
+      "loss": 1.1274429559707642,
+      "grad_norm": 30.004648208618164,
+      "learning_rate": 0.001
+    }
+  ],
+  "environment": {
+    "python": "3.13.16",
+    "torch": "2.11.0+cu130",
+    "cuda": "13.0",
+    "platform": "Linux-6.18.55+-x86_64-with-glibc2.39",
+    "transformers": "5.5.0",
+    "trl": "0.24.0",
+    "unsloth": "2026.11.12",
+    "resolved": {
+      "torch": "2.11.0+cu130",
+      "transformers": "5.5.0",
+      "trl": "0.24.0",
+      "peft": "0.19.1",
+      "accelerate": "1.13.0",
+      "bitsandbytes": "0.50.0",
+      "vllm": null,
+      "triton": "3.6.0",
+      "xformers": null,
+      "datasets": "4.8.5",
+      "tokenizers": "0.22.2",
+      "safetensors": "0.8.0",
+      "huggingface_hub": "1.33.0",
+      "unsloth": "2026.11.12",
+      "unsloth_zoo": "2026.11.12"
+    },
+    "gpu_name": "Tesla T4",
+    "gpu_capability": "sm_75",
+    "gpu_total_gb": 14.6,
+    "gpu_count_visible": 1,
+    "driver_cuda": "13.0"
+  },
+  "config": {
+    "max_steps": 10,
+    "init_loss_scale": 0.0,
+    "batch_size": 2,
+    "grad_accum": 1,
+    "max_seq_length": 512,
+    "learning_rate": 0.001,
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "optim": "adamw_8bit",
+    "gradient_checkpointing": "unsloth",
+    "repeat": 2,
+    "dataset_digest": "847095f51df8d86429cd2cd095824369d6d95c36bd461c363599651d356946df"
+  },
+  "model": "unsloth/Qwen2.5-0.5B-Instruct",
+  "resolved_checkpoint": "unsloth/Qwen2.5-0.5B-Instruct-unsloth-bnb-4bit",
+  "resolved_revision": "10413c288cb9629acdf60b3e0229f3ba75efe413",
+  "source_kernel": "danielhanchen/unsloth-t4-ci-nb39549a454fc-83f0"
+}

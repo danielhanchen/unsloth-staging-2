@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""An A/B resumes by pair, because drift across sessions skews comparisons."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from studiobench.__main__ import _render_ab, _resume_set  # noqa: E402
+from studiobench.runtime.ab import Target, interleave, skippable_cells  # noqa: E402
+from studiobench.runtime.types import Cell, Paths, Recorder, make_cell_id  # noqa: E402
+
+SIDES = [
+    {"label": "base", "ref": "main", "base_url": "http://127.0.0.1:5399", "owns": True},
+    {"label": "treatment", "ref": "fix", "base_url": "http://127.0.0.1:5400", "owns": True},
+]
+
+
+def _target(label):
+    return Target(label = label, ref = label, base_url = f"http://x/{label}", seeder = None, runner = None)
+
+
+# Each rung needs its own token count: measures_by_cell keys on (rung_tokens, rep).
+RUNG_TOKENS = {"1K": 1_000, "10K": 10_000, "100K": 100_000, "500K": 500_000, "1M": 1_000_000}
+
+
+def _work(reps = 1, rungs = ("10K",)):
+    cells = []
+    for rung in rungs:
+        for rep in range(reps):
+            cells.append(
+                (
+                    Cell(
+                        cell_id = make_cell_id(rung, "A0", rep),
+                        rung = rung,
+                        rung_tokens = RUNG_TOKENS.get(rung, 10_000),
+                        rep = rep,
+                    ),
+                    None,
+                )
+            )
+    return interleave(cells, [_target("base"), _target("treatment")])
+
+
+def _cell_row(
+    cell_id,
+    arm,
+    rep = 0,
+    tokens = 10_000,
+):
+    return {
+        "row_type": "cell",
+        "cell_id": cell_id,
+        "cell": {"arm": arm, "rep": rep},
+        "completed": True,
+        "fidelity": "ok",
+        "target_tokens": tokens,
+    }
+
+
+def _keystroke(cell_id, p95):
+    return {
+        "row_type": "action",
+        "cell_id": cell_id,
+        "action": "keystroke",
+        "window": "film",
+        "ran": True,
+        "expect_ok": True,
+        "expect": {},
+        "timings": {"p95_ms": p95},
+        "slot_missed": False,
+    }
+
+
+def test_a_pair_interrupted_between_its_two_arms_is_re_run_whole():
+    work = _work()
+    done = {"r10K.base.rep0"}
+
+    assert skippable_cells(work, done) == set()
+
+
+def test_a_pair_recorded_on_both_arms_is_skipped():
+    work = _work()
+    done = {"r10K.base.rep0", "r10K.treatment.rep0"}
+
+    assert skippable_cells(work, done) == done
+
+
+def test_a_comparison_with_work_left_re_runs_every_pair():
+    work = _work(reps = 2)
+    done = {"r10K.base.rep0", "r10K.treatment.rep0", "r10K.base.rep1"}
+
+    assert skippable_cells(work, done) == set()
+
+
+def test_a_comparison_with_nothing_left_still_skips_everything():
+    """A finished A/B under --resume runs nothing, and _render_ab must keep its table."""
+
+    work = _work(reps = 2)
+    done = {
+        "r10K.base.rep0",
+        "r10K.treatment.rep0",
+        "r10K.base.rep1",
+        "r10K.treatment.rep1",
+    }
+
+    assert skippable_cells(work, done) == done
+
+
+def test_a_run_without_ab_skips_exactly_what_it_recorded():
+    work = [
+        (None, Cell(cell_id = make_cell_id(rung, "A0", 0), rung = rung, rung_tokens = 1), None)
+        for rung in ("1K", "10K", "100K")
+    ]
+    done = {"r1K.A0.rep0", "r100K.A0.rep0"}
+
+    assert skippable_cells(work, done) == done
+
+
+def _resumed_table(tmp_path, *, pair_granular: bool) -> str:
+    paths = Paths.under(tmp_path / "out")
+    interrupted = Recorder(paths.payload_jsonl, "sess-1")
+    interrupted.emit(_cell_row("r10K.base.rep0", "base"))
+    interrupted.emit(_keystroke("r10K.base.rep0", 100.0))
+    interrupted.close()
+
+    work = _work()
+    done = _resume_set(paths)
+    if pair_granular:
+        done = skippable_cells(work, done)
+
+    resumed = Recorder(paths.payload_jsonl, "sess-2")
+    for target, cell, _plan in work:
+        if cell.cell_id in done:
+            continue
+        resumed.emit(_cell_row(cell.cell_id, target.label))
+        resumed.emit(_keystroke(cell.cell_id, 100.0 if target.label == "base" else 50.0))
+    resumed.close()
+
+    _render_ab(paths, SIDES, "sess-2", "c0ffee")
+    return (paths.out / "ab.md").read_text(encoding = "utf-8")
+
+
+def test_the_resumed_session_measures_both_arms_and_gets_a_table(tmp_path):
+    table = _resumed_table(tmp_path, pair_granular = True)
+
+    assert "VERDICT: INCONCLUSIVE" in table
+    assert "NO READING" not in table
+
+
+def test_without_pair_granularity_the_same_resume_reports_nothing(tmp_path):
+    table = _resumed_table(tmp_path, pair_granular = False)
+
+    assert "VERDICT: NO READING" in table
+
+
+def _two_rung_resumed_table(tmp_path, *, whole_table: bool) -> str:
+    paths = Paths.under(tmp_path / "out")
+    interrupted = Recorder(paths.payload_jsonl, "sess-1")
+    for cell_id, arm, rung, p95 in (
+        ("r10K.base.rep0", "base", "10K", 100.0),
+        ("r10K.treatment.rep0", "treatment", "10K", 130.0),
+        ("r100K.base.rep0", "base", "100K", 100.0),
+    ):
+        interrupted.emit(_cell_row(cell_id, arm, tokens = RUNG_TOKENS[rung]))
+        interrupted.emit(_keystroke(cell_id, p95))
+    interrupted.close()
+
+    work = _work(rungs = ("10K", "100K"))
+    recorded = _resume_set(paths)
+    if whole_table:
+        done = skippable_cells(work, recorded)
+    else:
+        by_pair: dict = {}
+        for _t, cell, _p in work:
+            by_pair.setdefault((cell.rung, cell.rep), []).append(cell.cell_id)
+        done = {cid for ids in by_pair.values() if all(c in recorded for c in ids) for cid in ids}
+
+    resumed = Recorder(paths.payload_jsonl, "sess-2")
+    for target, cell, _plan in work:
+        if cell.cell_id in done:
+            continue
+        resumed.emit(_cell_row(cell.cell_id, target.label, tokens = RUNG_TOKENS[cell.rung]))
+        p95 = 100.0 if target.label == "base" else (130.0 if cell.rung == "10K" else 80.0)
+        resumed.emit(_keystroke(cell.cell_id, p95))
+    resumed.close()
+
+    _render_ab(paths, SIDES, "sess-2", "c0ffee")
+    return (paths.out / "ab.md").read_text(encoding = "utf-8")
+
+
+def test_a_resumed_comparison_publishes_a_verdict_over_every_rung(tmp_path):
+    table = _two_rung_resumed_table(tmp_path, whole_table = True)
+
+    assert "keystroke_p95_ms         2" in table, table
+    assert "0.800-1.300" in table, table
+    assert "VERDICT: IMPROVED" not in table, table
+
+
+def test_skipping_the_recorded_pair_publishes_a_verdict_over_the_remainder(tmp_path):
+    table = _two_rung_resumed_table(tmp_path, whole_table = False)
+
+    assert "keystroke_p95_ms         1" in table, table
+    assert "VERDICT: INCONCLUSIVE" in table, table
+    assert "10K" not in table
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_a_resume_killed_inside_a_cell_does_not_read_as_a_finished_run(tmp_path):
+    """A cell killed before its terminal row must not let an older attempt read as finished."""
+
+    paths = Paths.under(tmp_path / "out")
+    first = Recorder(paths.payload_jsonl, "sess-1")
+    first.emit({**_cell_row("r10K.base.rep0", "base"), "completed": False})
+    first.emit(_keystroke("r10K.base.rep0", 40.0))
+    first.emit(_cell_row("r10K.treatment.rep0", "treatment"))
+    first.emit(_keystroke("r10K.treatment.rep0", 41.0))
+    for arm in ("base", "treatment"):
+        cid = f"r100K.{arm}.rep0"
+        first.emit(_cell_row(cid, arm, tokens = RUNG_TOKENS["100K"]))
+        first.emit(_keystroke(cid, 50.0))
+    first.close()
+
+    killed = Recorder(paths.payload_jsonl, "sess-2")
+    for arm in ("base", "treatment"):
+        cid = f"r10K.{arm}.rep0"
+        killed.emit(_cell_row(cid, arm))
+        killed.emit(_keystroke(cid, 42.0))
+    killed.emit(_keystroke("r100K.base.rep0", 900.0))
+    killed.close()
+
+    done = _resume_set(paths)
+    assert "r100K.base.rep0" not in done
+
+    work = _work(rungs = ("10K", "100K"))
+    assert skippable_cells(work, done) == set()

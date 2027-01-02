@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+import asyncio
+import json
+
+import pytest
+from fastapi import FastAPI
+
+from auth.authentication import get_current_subject
+from core.inference import llama_admission
+import routes.inference as inference_route
+from .llama_backend_double import FakeLlamaCppBackend
+from .asgi_stream_helpers import wait_for_frame
+
+
+@pytest.fixture(autouse = True)
+def _fresh_queues():
+    llama_admission.reset_llama_admission_queues()
+    yield
+    llama_admission.reset_llama_admission_queues()
+
+
+def _active_slots() -> int:
+    with llama_admission._QUEUES_LOCK:
+        queues = list(llama_admission._QUEUES.values())
+    return sum(queue.snapshot().active for queue in queues)
+
+
+_ONE_SLOT = llama_admission.LlamaAdmissionConfig(max_queue = 4)
+
+
+def _reserve_one_slot():
+    """Needs a running loop."""
+    queue = llama_admission.get_llama_admission_queue("http://llama.test")
+    reservation = queue.reserve(capacity = 1, config = _ONE_SLOT)
+    return queue, reservation.lease_nowait()
+
+
+def test_slot_is_freed_at_done_even_if_teardown_never_finishes():
+    wedged = asyncio.Event()
+
+    async def _stream():
+        try:
+            yield 'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n'
+            yield "data: [DONE]\n\n"
+        finally:
+            await wedged.wait()
+
+    async def _admitted(held):
+        iterator = _stream()
+        try:
+            async for chunk in iterator:
+                yield chunk
+                if held is not None and chunk == inference_route._SSE_DONE_CHUNK:
+                    held.release()
+        finally:
+            if held is not None:
+                held.release()
+
+    async def _drive():
+        queue, lease = _reserve_one_slot()
+        assert lease is not None
+        assert _active_slots() == 1
+
+        seen = []
+        saw_done = asyncio.Event()
+
+        async def _consume():
+            # Starlette keeps pulling after the last chunk, so the generator resumes past [DONE] into teardown.
+            async for chunk in _admitted(lease):
+                seen.append(chunk)
+                if chunk == inference_route._SSE_DONE_CHUNK:
+                    saw_done.set()
+
+        task = asyncio.create_task(_consume())
+        try:
+            await asyncio.wait_for(saw_done.wait(), timeout = 5.0)
+            for _ in range(50):
+                if _active_slots() == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert not task.done(), "teardown should still be wedged"
+            assert _active_slots() == 0, (
+                "slot still held after [DONE]; the next chat request would "
+                "queue behind a generation that already finished"
+            )
+            second = queue.reserve(capacity = 1, config = _ONE_SLOT).lease_nowait()
+            assert second is not None, "next request was refused a free slot"
+            second.release()
+        finally:
+            wedged.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions = True)
+        return seen
+
+    seen = asyncio.run(_drive())
+    assert seen[-1] == "data: [DONE]\n\n"
+
+
+def test_release_is_idempotent_so_the_finally_stays_a_backstop():
+    async def _drive():
+        _queue, lease = _reserve_one_slot()
+        assert _active_slots() == 1
+        lease.release()
+        lease.release()
+        assert _active_slots() == 0
+
+    asyncio.run(_drive())
+
+
+def test_stopping_the_disconnect_watcher_cannot_hang():
+    async def _drive():
+        started = asyncio.Event()
+
+        release = asyncio.Event()
+
+        async def _unstoppable():
+            started.set()
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    # Swallow cancellation, as the real watcher does.
+                    if release.is_set():
+                        raise
+                    continue
+
+        watcher = asyncio.create_task(_unstoppable())
+        await started.wait()
+        await asyncio.wait_for(
+            inference_route._stop_local_disconnect_cancel_watcher(watcher, timeout_s = 0.2),
+            timeout = 5.0,
+        )
+        assert not watcher.done(), "watcher should have been abandoned, not awaited"
+        release.set()
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions = True)
+
+    asyncio.run(_drive())
+
+
+class _OneSlotGgufBackend(FakeLlamaCppBackend):
+    base_url = "http://llama.test"
+    effective_parallel_slots = 1
+
+    def generate_chat_completion(self, **kwargs):
+        yield "hi"
+        yield {
+            "type": "metadata",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            "timings": {"prompt_n": 3, "predicted_n": 1},
+            "finish_reason": "stop",
+        }
+
+
+def test_real_stream_frees_the_slot_at_done_with_a_wedged_teardown(monkeypatch):
+    monkeypatch.setattr(inference_route, "get_llama_cpp_backend", lambda: _OneSlotGgufBackend())
+    monkeypatch.setattr(inference_route, "_effective_enable_tools", lambda payload: False)
+
+    app = FastAPI()
+    app.include_router(inference_route.router)
+    app.dependency_overrides[get_current_subject] = lambda: "test-user"
+
+    async def _drive():
+        wedged = asyncio.Event()
+
+        async def _hang(watcher, *args, **kwargs):
+            watcher.cancel()
+            await wedged.wait()
+
+        monkeypatch.setattr(inference_route, "_stop_local_disconnect_cancel_watcher", _hang)
+
+        body = json.dumps(
+            {"messages": [{"role": "user", "content": "hi"}], "stream": True}
+        ).encode()
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/chat/completions",
+            "raw_path": b"/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+            "app": app,
+        }
+
+        sent_body = asyncio.Event()
+        frames = []
+
+        async def receive():
+            if not frames:
+                return {"type": "http.request", "body": body, "more_body": False}
+            # Browsers keep the socket open after [DONE].
+            await asyncio.Event().wait()
+
+        async def send(message):
+            frames.append(message)
+            if message.get("type") == "http.response.body":
+                chunk = message.get("body", b"").decode()
+                if chunk == inference_route._SSE_DONE_CHUNK:
+                    sent_body.set()
+
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            await wait_for_frame(sent_body, task, what = "the [DONE] frame")
+            for _ in range(200):
+                if _active_slots() == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert not task.done(), "response should still be wedged in teardown"
+            assert _active_slots() == 0, (
+                "slot still held after [DONE] on the real route; the next chat "
+                "request would queue behind a finished generation"
+            )
+            queue = llama_admission.get_llama_admission_queue("http://llama.test")
+            second = queue.reserve(capacity = 1, config = _ONE_SLOT).lease_nowait()
+            assert second is not None, "next request was refused a free slot"
+            second.release()
+        finally:
+            wedged.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions = True)
+
+    asyncio.run(_drive())

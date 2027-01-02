@@ -1,0 +1,453 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Structlog config: JSON logs in prod, console in dev, ISO timestamps, context vars, level filter."""
+
+import logging
+import os
+import sys
+import threading
+from collections import deque
+from typing import Optional
+
+import structlog
+
+from loggers.handlers import filter_sensitive_data
+
+
+class _DropTorchDtypeDeprecation(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not ("torch_dtype" in msg and "deprecated" in msg)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        raw = (os.environ.get(name) or "").strip()
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+_MAX_EXC_CHARS = _env_int("UNSLOTH_STUDIO_MAX_EXCEPTION_CHARS", 16384)
+_EXC_TAIL_CHARS = 2048
+_MAX_ERROR_CHARS = 2048
+
+
+def _truncate_middle(text: str, limit: int, tail: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    tail = max(1, min(tail, limit // 4))
+    head = limit - tail
+    dropped = len(text) - limit
+    return (
+        text[:head] + f"\n... [{dropped} chars omitted; "
+        "raise UNSLOTH_STUDIO_MAX_EXCEPTION_CHARS to see it all] ...\n" + text[-tail:]
+    )
+
+
+def truncate_exception(event_dict: dict) -> dict:
+    if _MAX_EXC_CHARS <= 0:
+        return event_dict
+    text = event_dict.get("exception")
+    if isinstance(text, str):
+        event_dict["exception"] = _truncate_middle(text, _MAX_EXC_CHARS, _EXC_TAIL_CHARS)
+    message_cap = min(_MAX_ERROR_CHARS, _MAX_EXC_CHARS)
+    error = event_dict.get("error")
+    if isinstance(error, str):
+        event_dict["error"] = _truncate_middle(error, message_cap, _EXC_TAIL_CHARS)
+    event = event_dict.get("event")
+    if isinstance(event, str):
+        event_dict["event"] = _truncate_middle(event, message_cap, _EXC_TAIL_CHARS)
+    args = event_dict.get("positional_args")
+    if isinstance(args, (list, tuple)) and args:
+        event_dict["positional_args"] = [
+            _truncate_middle(a, message_cap, _EXC_TAIL_CHARS)
+            if isinstance(a, str)
+            else _truncate_middle(str(a), message_cap, _EXC_TAIL_CHARS)
+            for a in args
+        ]
+    return event_dict
+
+
+def _truncate_exception_processor(logger, method_name, event_dict):
+    return truncate_exception(event_dict)
+
+
+def _plain_tracebacks_enabled() -> bool:
+    return (os.environ.get("UNSLOTH_STUDIO_PLAIN_TRACEBACKS") or "").strip().lower() not in (
+        "0",
+        "off",
+        "no",
+        "false",
+    )
+
+
+# '| ' cannot begin JSON; leading whitespace would let a message forge a record (CWE-117).
+_TRACEBACK_ECHO_PREFIX = "| "
+
+
+# Not all of Cf: ZWSP, SHY and BOM are normal text.
+_BIDI_CONTROLS = frozenset("؜‎‏‪‫‬‭‮⁦⁧⁨⁩")
+
+
+def _escape_unprintable(text: str) -> str:
+    """Surrogates crash UTF-8 stdout; ESC can rewrite output."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if ch == "\t":
+            out.append(ch)
+        elif (
+            code < 0x20
+            or code == 0x7F
+            or 0x80 <= code <= 0x9F
+            or 0xD800 <= code <= 0xDFFF
+            or ch in _BIDI_CONTROLS
+        ):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _echoable(exception: str) -> str:
+    lines = [
+        f"{_TRACEBACK_ECHO_PREFIX}{_escape_unprintable(part)}"
+        for part in exception.rstrip().splitlines()
+    ]
+    return _cap_echoed_lines(lines, _MAX_EXC_CHARS)
+
+
+def _cap_echoed_lines(lines: list[str], limit: int) -> str:
+    if limit <= 0:
+        return "\n".join(lines)
+    total = sum(len(line) + 1 for line in lines)
+    if total <= limit:
+        return "\n".join(lines)
+    tail_budget = max(1, limit // 4)
+    head_budget = limit - tail_budget
+    head: list[str] = []
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > head_budget:
+            break
+        head.append(line)
+        used += len(line) + 1
+    tail: list[str] = []
+    used = 0
+    for line in reversed(lines[len(head) :]):
+        if used + len(line) + 1 > tail_budget:
+            room = tail_budget - used - 1
+            if room > 0:
+                tail.append(line[:room])
+            break
+        tail.append(line)
+        used += len(line) + 1
+    tail.reverse()
+    if not head and not tail:
+        head = [lines[0][:head_budget]]
+    dropped = len(lines) - len(head) - len(tail)
+    what = f"{dropped} lines omitted" if dropped else "cut here"
+    notice = (
+        f"{_TRACEBACK_ECHO_PREFIX}... [{what}; raise "
+        "UNSLOTH_STUDIO_MAX_EXCEPTION_CHARS to see it all] ..."
+    )
+    return "\n".join([*head, notice, *tail])
+
+
+def with_readable_traceback(renderer):
+    def _render(logger, method_name, event_dict):
+        exception = event_dict.get("exception")
+        line = renderer(logger, method_name, event_dict)
+        if (
+            isinstance(exception, str)
+            and exception.strip()
+            and isinstance(line, str)
+            and _plain_tracebacks_enabled()
+        ):
+            return f"{line}\n{_echoable(exception)}"
+        return line
+
+    return _render
+
+
+_PROGRESS_BARS_DEFAULTED = "UNSLOTH_STUDIO_PROGRESS_BARS_DEFAULTED"
+
+# Matches huggingface_hub's ENV_VARS_TRUE_VALUES.
+_ENV_TRUE = frozenset({"1", "on", "yes", "true"})
+
+# Latched so quieting cannot undo restored bars.
+_BARS_RESTORED = False
+
+
+def _env_is_true(value: str) -> bool:
+    return (value or "").strip().lower() in _ENV_TRUE
+
+
+def _verbose_logging_requested() -> bool:
+    def _zero(name: str) -> bool:
+        raw = (os.environ.get(name) or "").strip()
+        try:
+            return raw != "" and int(raw) <= 0
+        except ValueError:
+            return False
+
+    return _zero("UNSLOTH_STUDIO_ACCESS_LOG_DEDUP_MS") and _zero(
+        "UNSLOTH_STUDIO_ACCESS_LOG_POLL_DEDUP_MS"
+    )
+
+
+def verbose_logging_requested() -> bool:
+    return _verbose_logging_requested()
+
+
+class _NullStream:
+    def write(self, _data):
+        return 0
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+def _silence_datasets_bar_output() -> None:
+    """Bars stay in tqdm._instances for the chat template poller."""
+    if "datasets" not in sys.modules:
+        return
+    try:
+        from datasets.utils.tqdm import tqdm as bar_cls
+
+        if getattr(bar_cls, "_unsloth_output_silenced", False):
+            return
+        original_init = bar_cls.__init__
+
+        def _quiet_init(self, *args, **kwargs):
+            kwargs.setdefault("file", _NullStream())
+            original_init(self, *args, **kwargs)
+
+        bar_cls.__init__ = _quiet_init
+        bar_cls._unsloth_output_silenced = True
+    except Exception:  # noqa: BLE001 - a datasets build without it just stays noisy
+        pass
+
+
+def _redirect_every_bar_output() -> None:
+    """Disables none of them, so counts survive."""
+    try:
+        from tqdm.std import tqdm as bar_cls
+
+        if getattr(bar_cls, "_unsloth_every_output_silenced", False):
+            return
+        original_init = bar_cls.__init__
+
+        def _quiet_init(self, *args, **kwargs):
+            kwargs.setdefault("file", _NullStream())
+            # disable=None means TTY detection; the UI needs non-TTY counts.
+            if kwargs.get("disable") is None:
+                kwargs["disable"] = False
+            original_init(self, *args, **kwargs)
+
+        bar_cls.__init__ = _quiet_init
+        bar_cls._unsloth_every_output_silenced = True
+    except Exception:  # noqa: BLE001 - an unfamiliar tqdm just stays noisy
+        pass
+
+
+def keep_progress_bars_countable() -> None:
+    value = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
+    if value is None or not _env_is_true(value):
+        return
+    if not os.environ.get(_PROGRESS_BARS_DEFAULTED):
+        return
+    _redirect_every_bar_output()
+    allow_progress_bars()
+    # Undo Hub's cached copy of our default, never an operator opt-out.
+    for name in ("huggingface_hub.constants", "huggingface_hub.utils.tqdm"):
+        module = sys.modules.get(name)
+        if module is not None and getattr(module, "HF_HUB_DISABLE_PROGRESS_BARS", None) is True:
+            module.HF_HUB_DISABLE_PROGRESS_BARS = None
+    bars = sys.modules.get("huggingface_hub.utils.tqdm")
+    enable = getattr(bars, "enable_progress_bars", None)
+    if callable(enable):
+        enable()
+
+
+def quiet_bar_kwargs() -> dict:
+    value = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
+    if value is None or not _env_is_true(value):
+        return {}
+    return {"file": _NullStream()}
+
+
+def allow_progress_bars() -> None:
+    global _BARS_RESTORED
+    _BARS_RESTORED = True
+    if os.environ.pop(_PROGRESS_BARS_DEFAULTED, None):
+        os.environ.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
+
+
+def quiet_third_party_progress_bars() -> None:
+    if _BARS_RESTORED:
+        # A disabled bar never registers in tqdm._instances, which training reads.
+        return
+    if _verbose_logging_requested() and os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS") is None:
+        return
+    if os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS") is None:
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        os.environ[_PROGRESS_BARS_DEFAULTED] = "1"
+    elif not _env_is_true(os.environ["HF_HUB_DISABLE_PROGRESS_BARS"]):
+        return
+
+    # Touch Hub only if already imported, else the base env copy is cached before the sidecar sys.path.
+    if "huggingface_hub" in sys.modules:
+        try:
+            from huggingface_hub.utils import disable_progress_bars
+            disable_progress_bars()
+        except Exception:  # noqa: BLE001 - quieting logs must never break startup
+            pass
+
+    # transformers reads the hub flag at import, so imported modules need this.
+    for _mod in ("transformers", "diffusers"):
+        module = sys.modules.get(_mod)
+        if module is None:
+            continue
+        try:
+            module.utils.logging.disable_progress_bar()
+        except Exception:  # noqa: BLE001
+            pass
+    _silence_datasets_bar_output()
+    _redirect_every_bar_output()
+
+
+# Reentrant: a finalizer run during the write may log on this thread.
+_STDOUT_LOCK = threading.RLock()
+# Writer locks are taken under _STDOUT_LOCK, so a finalizer logging while holding one must queue, not wait.
+stdout_file_writers: list = []
+_left_lines: deque = deque()
+
+
+def _print_left_lines() -> None:
+    """Caller holds _STDOUT_LOCK."""
+    while _left_lines:
+        try:
+            stream, message = _left_lines.popleft()
+        except IndexError:
+            return
+        try:
+            _print_line(stream, message)
+        except Exception:  # noqa: BLE001 -- the line's own caller has moved on
+            pass
+
+
+def _print_line(stream, message: str) -> None:
+    try:
+        stream.write(message + "\n")
+    except UnicodeEncodeError:
+        from .stream_encoding import encodable
+        try:
+            stream.write(encodable(message, stream) + "\n")
+        except UnicodeEncodeError:
+            stream.write(message.encode("ascii", "backslashreplace").decode("ascii") + "\n")
+    stream.flush()
+
+
+class _CurrentStdoutLogger:
+    def msg(self, message: str) -> None:
+        stream = sys.stdout
+        if stream is None:
+            return
+        owned = _STDOUT_LOCK.acquire(blocking = False)
+        if not owned and not any(writer.holds_lock() for writer in stdout_file_writers):
+            owned = _STDOUT_LOCK.acquire()
+        if owned:
+            try:
+                _print_left_lines()
+                _print_line(stream, message)
+            finally:
+                _STDOUT_LOCK.release()
+        else:
+            _left_lines.append((stream, message))
+        # Again after the release: a line can be left just before it.
+        while _left_lines and _STDOUT_LOCK.acquire(blocking = False):
+            try:
+                _print_left_lines()
+            finally:
+                _STDOUT_LOCK.release()
+
+    log = debug = info = warn = warning = msg
+    fatal = failure = err = error = critical = exception = msg
+
+    def __repr__(self) -> str:
+        return "<CurrentStdoutLogger>"
+
+
+def _current_stdout_logger_factory(*args) -> _CurrentStdoutLogger:
+    return _CurrentStdoutLogger()
+
+
+class LogConfig:
+    @staticmethod
+    def setup_logging(
+        service_name: str = "unsloth-studio-backend",
+        env: Optional[str] = None,
+        quiet_progress_bars: bool = True,
+    ) -> structlog.BoundLogger:
+        log_level_name = os.getenv("LOG_LEVEL", "INFO").upper()
+        log_level = getattr(logging, log_level_name, logging.INFO)
+
+        for stream in (sys.stdout, sys.stderr):
+            if getattr(stream, "encoding", "") and not str(stream.encoding).lower().replace(
+                "-", ""
+            ).startswith("utf8"):
+                if hasattr(stream, "reconfigure"):
+                    try:
+                        stream.reconfigure(encoding = "utf-8", errors = "replace")
+                    except Exception:
+                        pass
+
+        structlog.configure(
+            processors = [
+                structlog.processors.TimeStamper(fmt = "iso"),
+                structlog.processors.add_log_level,
+                structlog.contextvars.merge_contextvars,
+                structlog.processors.format_exc_info,
+                filter_sensitive_data,
+                # Truncate after redaction: a half path could evade the redactor.
+                _truncate_exception_processor,
+                lambda logger, method_name, event_dict: {
+                    "timestamp": event_dict.get("timestamp"),
+                    "level": event_dict.get("level"),
+                    "event": event_dict.get("event"),
+                    **(event_dict.get("extra", {})),
+                    **{
+                        k: v
+                        for k, v in event_dict.items()
+                        if k not in ["timestamp", "level", "event", "extra"]
+                    },
+                },
+                (
+                    with_readable_traceback(structlog.processors.JSONRenderer(sort_keys = False))
+                    if env == "production"
+                    else structlog.dev.ConsoleRenderer()
+                ),
+            ],
+            wrapper_class = structlog.make_filtering_bound_logger(log_level),
+            logger_factory = _current_stdout_logger_factory,
+            cache_logger_on_first_use = True,
+        )
+
+        if quiet_progress_bars:
+            quiet_third_party_progress_bars()
+
+        _dtype_filter = _DropTorchDtypeDeprecation()
+        for _name in (
+            "transformers.configuration_utils",
+            "transformers.modeling_utils",
+            "transformers.pipelines.base",
+        ):
+            logging.getLogger(_name).addFilter(_dtype_filter)
+
+        return structlog.get_logger(service_name)

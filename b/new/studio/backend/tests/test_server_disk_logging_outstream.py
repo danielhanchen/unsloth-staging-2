@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import io
+import logging
+import sys
+import weakref
+from pathlib import Path
+
+import pytest
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+import run as run_mod  # noqa: E402
+
+
+class _ColabOutStream(io.TextIOBase):
+    """Mimics Colab's OutStream with watchfd=False: close() raises (ipython/ipykernel#867)."""
+
+    def __init__(self, name: str, sink: io.StringIO):
+        self.name = name
+        self._sink = sink
+
+    def write(self, s):
+        return self._sink.write(s)
+
+    def flush(self):
+        pass
+
+    def writable(self):
+        return True
+
+    def isatty(self):
+        return False
+
+    def close(self):
+        self.watch_fd_thread.join()
+
+    def __del__(self):
+        # Stops GC from calling the buggy close().
+        pass
+
+
+class _WatchingOutStream(_ColabOutStream):
+    def __init__(self, name: str, sink: io.StringIO):
+        super().__init__(name, sink)
+        self.close_ran = False
+        self.watch_fd_thread = type("_T", (), {"join": lambda self: None})()
+
+    def close(self):
+        self.watch_fd_thread.join()
+        self.close_ran = True
+
+
+class _AbslLikeHandler(logging.StreamHandler):
+    def close(self):
+        try:
+            user_managed = (sys.stderr, sys.stdout, sys.__stderr__, sys.__stdout__)
+            if self.stream not in user_managed and (
+                not hasattr(self.stream, "isatty") or not self.stream.isatty()
+            ):
+                self.stream.close()
+        except ValueError:
+            pass
+        super().close()
+
+
+class TestHardenConsoleClose:
+    def test_neutralizes_watchfd_false_close(self):
+        stream = _ColabOutStream("stdout", io.StringIO())
+        with pytest.raises(AttributeError):
+            stream.close()
+
+        stream = _ColabOutStream("stdout", io.StringIO())
+        run_mod._harden_console_close(stream)
+        assert stream.close() is None
+
+    def test_healthy_close_still_runs_fully(self):
+        stream = _WatchingOutStream("stdout", io.StringIO())
+        run_mod._harden_console_close(stream)
+        stream.close()
+        assert stream.close_ran is True
+
+    def test_only_attributeerror_is_swallowed(self):
+        class _Boom:
+            def close(self):
+                raise ValueError("real teardown failure")
+
+        stream = _Boom()
+        run_mod._harden_console_close(stream)
+        with pytest.raises(ValueError):
+            stream.close()
+
+    def test_unrelated_attributeerror_still_propagates(self):
+        class _Console:
+            def close(self):
+                return self.not_a_real_attribute
+
+        stream = _Console()
+        run_mod._harden_console_close(stream)
+        with pytest.raises(AttributeError, match = "not_a_real_attribute"):
+            stream.close()
+
+    def test_swallowed_across_attributeerror_message_shapes(self):
+        # The match must survive 3.12's Did-you-mean tail; pre-3.10 errors carry no name.
+        class _Suggesting:
+            def close(self):
+                raise AttributeError(
+                    "'OutStream' object has no attribute 'watch_fd_thread'. "
+                    "Did you mean: '_watch_pipe_fd'?"
+                )
+
+        stream = _Suggesting()
+        run_mod._harden_console_close(stream)
+        assert stream.close() is None
+
+    def test_unsettable_close_is_left_alone(self):
+        class _Frozen:
+            __slots__ = ()
+
+            def close(self):
+                return "ok"
+
+        stream = _Frozen()
+        run_mod._harden_console_close(stream)
+        assert stream.close() == "ok"
+
+
+class TestTeeStreamClose:
+    def test_tee_close_over_buggy_stream_never_raises(self):
+        console = _ColabOutStream("stdout", io.StringIO())
+        log = io.StringIO()
+        tee = run_mod._TeeStream(console, log)
+        tee.write("before-close")
+        tee.close()
+        assert log.getvalue() == "before-close"
+
+    def test_tee_close_flushes_log(self):
+        class _FlushCounting(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.flushes = 0
+
+            def flush(self):
+                self.flushes += 1
+                super().flush()
+
+        console, log = io.StringIO(), _FlushCounting()
+        tee = run_mod._TeeStream(console, log)
+        tee.write("x")
+        tee.close()
+        assert log.flushes >= 1
+
+
+class TestColabStartupRegression:
+    def _make_console_and_handlers(self, monkeypatch):
+        out_sink, err_sink = io.StringIO(), io.StringIO()
+        out_stream = _ColabOutStream("stdout", out_sink)
+        err_stream = _ColabOutStream("stderr", err_sink)
+        monkeypatch.setattr(sys, "stdout", out_stream)
+        monkeypatch.setattr(sys, "stderr", err_stream)
+        handlers = [_AbslLikeHandler(sys.stdout), _AbslLikeHandler(sys.stderr)]
+        return out_sink, err_sink, out_stream, err_stream, handlers
+
+    def test_baseline_reproduces_crash_without_fix(self, monkeypatch):
+        _, _, out_stream, err_stream, handlers = self._make_console_and_handlers(monkeypatch)
+        try:
+            monkeypatch.setattr(sys, "stdout", io.StringIO())
+            monkeypatch.setattr(sys, "stderr", io.StringIO())
+            with pytest.raises(AttributeError, match = "watch_fd_thread"):
+                logging.shutdown([weakref.ref(h) for h in handlers])
+        finally:
+            run_mod._harden_console_close(out_stream)
+            run_mod._harden_console_close(err_stream)
+            for h in handlers:
+                try:
+                    h.close()
+                except Exception:
+                    pass
+
+    def test_startup_survives_with_harden_and_tee(self, monkeypatch):
+        out_sink, _, out_stream, err_stream, handlers = self._make_console_and_handlers(monkeypatch)
+
+        run_mod._harden_console_close(sys.stdout)
+        run_mod._harden_console_close(sys.stderr)
+        log_fh = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", run_mod._TeeStream(sys.stdout, log_fh))
+        monkeypatch.setattr(sys, "stderr", run_mod._TeeStream(sys.stderr, log_fh))
+
+        # uvicorn's dictConfig runs logging.shutdown, which closes handlers over orphaned streams.
+        logging.shutdown([weakref.ref(h) for h in handlers])
+
+        print("post-startup-line")
+        sys.stdout.flush()
+        assert "post-startup-line" in out_sink.getvalue()
+        assert "post-startup-line" in log_fh.getvalue()

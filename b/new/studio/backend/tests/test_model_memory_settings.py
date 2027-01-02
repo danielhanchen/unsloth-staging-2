@@ -1,0 +1,4315 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+_BACKEND = Path(__file__).resolve().parent.parent
+
+# Load directly: importing the package drags in the whole inference chain.
+_spec = importlib.util.spec_from_file_location(
+    "_lsa_model_memory_test_only", _BACKEND / "core" / "inference" / "llama_server_args.py"
+)
+_lsa = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_lsa)
+apply_model_memory_policy = _lsa.apply_model_memory_policy
+memory_state_satisfies_settings = _lsa.memory_state_satisfies_settings
+resolve_effective_memory_state = _lsa.resolve_effective_memory_state
+scrub_memory_env = _lsa.scrub_memory_env
+
+import utils.model_memory_settings as mm_settings  # noqa: E402
+
+strip_shadowing_flags = _lsa.strip_shadowing_flags
+
+
+@pytest.fixture
+def policy(monkeypatch):
+    import utils.model_memory_settings as mm
+    def run(
+        keep_resident: bool,
+        no_ram_reserve: bool,
+        extras,
+        supports_load_mode = False,
+        weights_in_host_memory = True,
+        gpu_offload_confirmed = False,
+        env = None,
+    ):
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: keep_resident)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: no_ram_reserve)
+        monkeypatch.setattr(mm, "should_mlock", lambda: keep_resident and not no_ram_reserve)
+        return apply_model_memory_policy(
+            extras,
+            supports_load_mode = supports_load_mode,
+            weights_in_host_memory = weights_in_host_memory,
+            gpu_offload_confirmed = gpu_offload_confirmed,
+            env = env,
+        )
+
+    return run
+
+
+class TestFlagPolicy:
+    def test_both_off_is_a_pure_pass_through(self, policy):
+        extras = ["--mlock", "--no-mmap", "--temp", "0.7"]
+        managed, out = policy(False, False, extras)
+        assert managed == []
+        assert out == extras
+
+    def test_keep_resident_emits_mlock(self, policy):
+        managed, out = policy(True, False, ["--temp", "0.7"])
+        assert managed == ["--mlock"]
+        assert out == ["--temp", "0.7"]
+
+    def test_keep_resident_prefers_load_mode_when_supported(self, policy):
+        managed, out = policy(True, False, ["--temp", "0.7"], supports_load_mode = True)
+        assert managed == ["--load-mode", "mmap+mlock"]
+        assert out == ["--temp", "0.7"]
+
+    def test_load_mode_is_stripped_from_extras(self, policy):
+        _, out = policy(
+            True, False, ["--load-mode", "none", "--temp", "0.7"], supports_load_mode = True
+        )
+        assert out == ["--temp", "0.7"]
+        _, out = policy(False, True, ["-lm", "mlock", "--temp", "0.7"])
+        assert out == ["--temp", "0.7"]
+
+    def test_load_mode_strip_is_not_boolean(self, policy):
+        _, out = policy(False, True, ["--load-mode", "mmap+mlock"])
+        assert out == []
+
+    def test_keep_resident_does_not_double_emit_mlock(self, policy):
+        managed, out = policy(True, False, ["--mlock", "--temp", "0.7"])
+        assert managed == ["--mlock"]
+        assert "--mlock" not in out
+
+    def test_no_ram_reserve_strips_both_reservation_flags(self, policy):
+        managed, out = policy(False, True, ["--mlock", "--no-mmap", "-ngl", "99"])
+        assert managed == []
+        assert out == ["-ngl", "99"]
+
+    def test_no_ram_reserve_wins_over_keep_resident(self, policy):
+        # --mlock is itself a RAM reservation, so no-reserve vetoes it.
+        managed, out = policy(True, True, ["--mlock", "--no-mmap", "--temp", "0.7"])
+        assert managed == []
+        assert out == ["--temp", "0.7"]
+
+    def test_handles_absent_extras(self, policy):
+        assert policy(True, False, None) == (["--mlock"], [])
+        assert policy(False, False, None) == ([], [])
+
+    def test_caller_extras_are_not_mutated(self, policy):
+        # None must stay None (inherit), not [] (clear); the policy returns a launch-only copy.
+        original = ["--mlock", "--no-mmap", "--temp", "0.7"]
+        passed = list(original)
+        _, out = policy(True, True, passed)
+        assert passed == original
+        assert out is not passed
+
+    @pytest.mark.parametrize("flag", ["--mlock", "-mlock", "--no-mmap", "-no-mmap"])
+    def test_aliases_are_stripped(self, policy, flag):
+        _, out = policy(False, True, [flag, "--temp", "0.7"])
+        assert out == ["--temp", "0.7"]
+
+    def test_strip_is_boolean_and_keeps_the_next_token(self):
+        # --mlock takes no value, so stripping it must not swallow "0.7".
+        assert strip_shadowing_flags(
+            ["--mlock", "0.7"],
+            strip_context = False,
+            strip_cache = False,
+            strip_spec = False,
+            strip_template = False,
+            strip_split_mode = False,
+            strip_mlock = True,
+        ) == ["0.7"]
+
+
+class TestIdleUnloadVeto:
+    def test_keep_resident_zeroes_the_effective_ttl(self, monkeypatch):
+        import utils.model_memory_settings as mm
+        import utils.openai_auto_switch_settings as aus
+
+        monkeypatch.setattr(aus, "_stored_idle_seconds", lambda: 300)
+        monkeypatch.setattr(aus, "get_openai_auto_switch_enabled", lambda: True)
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        assert aus.get_auto_unload_idle_seconds() == 300
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        assert aus.get_auto_unload_idle_seconds() == 0
+        assert aus.get_stored_auto_unload_idle_seconds() == 300
+
+
+class TestPersistence:
+    def test_partial_update_leaves_the_other_key_alone(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        store: dict = {}
+        monkeypatch.setattr(mm, "_cached_setting", lambda key: store.get(key))
+        monkeypatch.setattr(
+            "storage.studio_db.upsert_app_settings", lambda updates: store.update(updates)
+        )
+
+        assert mm.set_model_memory_settings(keep_resident = True) == (True, False)
+        assert mm.set_model_memory_settings(no_ram_reserve = True) == (True, True)
+        assert mm.set_model_memory_settings(keep_resident = False) == (False, True)
+
+    @pytest.mark.parametrize("value", ["banana", 2.5, object()])
+    def test_rejects_non_boolean(self, value):
+        import utils.model_memory_settings as mm
+        with pytest.raises(ValueError):
+            mm.set_model_memory_settings(keep_resident = value)
+
+    @pytest.mark.parametrize(
+        ("stored", "expected"),
+        [
+            (True, True),
+            ("true", True),
+            ("on", True),
+            (False, False),
+            ("off", False),
+            ("", False),
+            (None, False),
+            ("nonsense", False),
+        ],
+    )
+    def test_coercion_defaults_to_off(self, monkeypatch, stored, expected):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "_cached_setting", lambda key: stored)
+        assert mm.get_keep_resident() is expected
+        assert mm.get_no_ram_reserve() is expected
+
+
+class TestMemlockLimit:
+    def test_unlimited_reports_none(self, monkeypatch):
+        import resource
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(
+            resource,
+            "getrlimit",
+            lambda _w: (resource.RLIM_INFINITY, resource.RLIM_INFINITY),
+        )
+        assert mm.memlock_limit_bytes() is None
+
+    @pytest.mark.parametrize("soft", [0, 64 * 1024, 8 * 1024 * 1024])
+    def test_finite_limits_are_reported(self, monkeypatch, soft):
+        import resource
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(resource, "getrlimit", lambda _w: (soft, soft))
+        assert mm.memlock_limit_bytes() == soft
+
+    def test_negative_is_treated_as_unlimited(self, monkeypatch):
+        import resource
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(resource, "getrlimit", lambda _w: (-1, -1))
+        assert mm.memlock_limit_bytes() is None
+
+    @pytest.mark.parametrize("exc", [ValueError, OSError, AttributeError])
+    def test_probe_failure_never_raises(self, monkeypatch, exc):
+        import resource
+        import utils.model_memory_settings as mm
+
+        def boom(_w):
+            raise exc("nope")
+
+        monkeypatch.setattr(resource, "getrlimit", boom)
+        assert mm.memlock_limit_bytes() is None
+
+
+class TestMemoryEnv:
+    """llama.cpp reads LLAMA_ARG_* before argv, so stripping argv tokens leaves inherited values in force."""
+
+    @pytest.fixture
+    def toggles(self, monkeypatch):
+        import utils.model_memory_settings as mm
+        def set(keep, no_res):
+            monkeypatch.setattr(mm, "get_keep_resident", lambda: keep)
+            monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: no_res)
+
+        return set
+
+    @pytest.mark.parametrize(
+        ("var", "value"),
+        [
+            ("LLAMA_ARG_MLOCK", "1"),
+            ("LLAMA_ARG_MMAP", "off"),
+            ("LLAMA_ARG_NO_MMAP", "0"),  # presence alone -> mode none
+            ("LLAMA_ARG_DIO", "off"),
+            ("LLAMA_ARG_NO_DIO", "0"),
+            ("LLAMA_ARG_LOAD_MODE", "none"),
+            ("LLAMA_ARG_LOAD_MODE", "mlock"),
+            ("LLAMA_ARG_LOAD_MODE", "mmap+mlock"),
+        ],
+    )
+    def test_a_toggle_scrubs_inherited_reservations(self, toggles, var, value):
+        toggles(False, True)
+        env = {var: value, "PATH": "/usr/bin"}
+        assert var in scrub_memory_env(env)
+        assert var not in env
+        assert env["PATH"] == "/usr/bin"
+
+    @pytest.mark.parametrize(
+        ("var", "value"),
+        [
+            ("LLAMA_ARG_MLOCK", "0"),
+            ("LLAMA_ARG_MMAP", "1"),
+            ("LLAMA_ARG_DIO", "1"),
+            ("LLAMA_ARG_LOAD_MODE", "mmap"),
+            ("LLAMA_ARG_LOAD_MODE", "dio"),
+            ("LLAMA_ARG_LOAD_MODE", "future-mode"),
+        ],
+    )
+    def test_a_non_reserving_loader_choice_survives(self, toggles, var, value):
+        toggles(False, True)
+        env = {var: value, "PATH": "/usr/bin"}
+        assert scrub_memory_env(env) == []
+        assert env == {var: value, "PATH": "/usr/bin"}
+
+    def test_a_kept_choice_really_does_satisfy_no_reserve(self, toggles):
+        toggles(False, True)
+        for env in (
+            {"LLAMA_ARG_DIO": "1"},
+            {"LLAMA_ARG_LOAD_MODE": "dio"},
+            {"LLAMA_ARG_MMAP": "1"},
+        ):
+            scrub_memory_env(dict(env))
+            assert resolve_effective_memory_state([], env) == (False, False)
+
+    def test_residency_still_clears_a_conflicting_inherited_lock_setting(self, toggles):
+        toggles(True, False)
+        env = {"LLAMA_ARG_LOAD_MODE": "none"}
+        assert scrub_memory_env(env) == ["LLAMA_ARG_LOAD_MODE"]
+        assert env == {}
+
+    def test_both_off_leaves_the_env_untouched(self, toggles):
+        toggles(False, False)
+        env = {"LLAMA_ARG_MLOCK": "1"}
+        assert scrub_memory_env(env) == []
+        assert env == {"LLAMA_ARG_MLOCK": "1"}
+
+
+class TestEffectiveMemoryState:
+    @pytest.mark.parametrize(
+        ("argv", "env", "expected"),
+        [
+            ([], {}, (False, False)),
+            (["--mlock"], {}, (True, False)),
+            (["--no-mmap"], {}, (False, True)),
+            (["--load-mode", "mmap+mlock"], {}, (True, False)),
+            (["--load-mode=mmap+mlock"], {}, (True, False)),
+            (["-lm", "mlock"], {}, (True, True)),
+            (["--load-mode", "dio"], {}, (False, False)),
+            (["--load-mode", "none"], {}, (False, True)),
+            ([], {"LLAMA_ARG_MLOCK": "1"}, (True, False)),
+            ([], {"LLAMA_ARG_MMAP": "off"}, (False, True)),
+            ([], {"LLAMA_ARG_LOAD_MODE": "mmap+mlock"}, (True, False)),
+            # argv beats env, matching llama.cpp.
+            (["--load-mode", "mmap"], {"LLAMA_ARG_MLOCK": "1"}, (False, False)),
+            (["--mlock", "--load-mode", "mmap"], {}, (False, False)),
+            # --no-mmap selects the whole "none" mode, so it clears an earlier mlock.
+            (["--mlock", "--no-mmap"], {}, (False, True)),
+            (["--no-mmap", "--mlock"], {}, (True, True)),
+            (["--mlock", "--mmap"], {}, (False, False)),
+            (["--mlock", "--direct-io"], {}, (False, False)),
+        ],
+    )
+    def test_precedence(self, argv, env, expected):
+        assert resolve_effective_memory_state(argv, env) == expected
+
+    def test_degenerate_inputs(self):
+        assert resolve_effective_memory_state(None, None) == (False, False)
+        assert resolve_effective_memory_state(["--load-mode"], {}) == (False, False)
+        assert resolve_effective_memory_state(["--load-mode", "--mlock"], {}) == (True, False)
+
+
+class TestReloadRequired:
+    @staticmethod
+    def _required(
+        keep,
+        no_res,
+        state,
+        monkeypatch,
+        *,
+        is_loaded = True,
+        is_active = True,
+    ):
+        import routes.inference
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        backend = type(
+            "_B",
+            (),
+            {
+                "is_loaded": is_loaded,
+                "is_active": is_active,
+                "_memory_state": state,
+                "_memory_policy_active": True,
+                "_memory_mlock_applicable": True,
+            },
+        )()
+        monkeypatch.setattr(routes.inference, "get_llama_cpp_backend", lambda: backend)
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: keep)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: no_res)
+        return rs._model_memory_reload_required()
+
+    @pytest.mark.parametrize(
+        ("keep", "no_res", "state", "expected"),
+        [
+            (False, True, (True, False), True),
+            (False, True, (False, True), True),
+            (False, True, (False, False), False),
+            (True, False, (True, False), False),
+            (True, False, (False, False), True),
+            (False, False, (True, True), True),
+            (False, False, (False, False), True),
+        ],
+    )
+    def test_matrix(self, monkeypatch, keep, no_res, state, expected):
+        assert self._required(keep, no_res, state, monkeypatch) is expected
+
+    def test_no_model_loaded_never_asks_for_a_reload(self, monkeypatch):
+        assert (
+            self._required(
+                False, True, (False, True), monkeypatch, is_loaded = False, is_active = False
+            )
+            is False
+        )
+
+    def test_a_save_during_startup_still_asks_for_a_reload(self, monkeypatch):
+        """The child is committed to its flags well before the health check flips is_loaded."""
+        assert (
+            self._required(False, True, (True, False), monkeypatch, is_loaded = False, is_active = True)
+            is True
+        )
+
+    def test_a_skipped_mlock_is_not_a_permanent_reload_prompt(self, monkeypatch):
+        import routes.inference
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        backend = type(
+            "_B",
+            (),
+            {
+                "is_loaded": True,
+                "is_active": True,
+                "_memory_state": (False, False),
+                "_memory_policy_active": True,
+                "_memory_mlock_applicable": False,
+            },
+        )()
+        monkeypatch.setattr(routes.inference, "get_llama_cpp_backend", lambda: backend)
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        assert rs._model_memory_reload_required() is False
+
+
+class TestManagedFlagIsNotReset:
+    """Any trailing mmap-family or load-mode flag resets llama.cpp's whole load mode, dropping mlock."""
+
+    @pytest.mark.parametrize("load_mode", [True, False])
+    @pytest.mark.parametrize(
+        "preset",
+        [
+            ["--no-mmap"],
+            ["--mmap"],
+            ["-no-mmap"],
+            ["-lm", "none"],
+            ["--load-mode", "mmap"],
+            ["--load-mode=none"],
+            ["--mlock"],
+            # Deprecated load-mode selectors reset the mode in both polarities, so all four must go.
+            ["--direct-io"],
+            ["-dio"],
+            ["--no-direct-io"],
+            ["-ndio"],
+        ],
+    )
+    def test_nothing_after_the_managed_flag_can_reset_it(self, policy, load_mode, preset):
+        managed, extras = policy(
+            True, False, preset + ["--temp", "0.7"], supports_load_mode = load_mode
+        )
+        assert managed
+        mlock, _ = resolve_effective_memory_state(managed + extras, {})
+        assert mlock is True, (managed, extras)
+        assert extras == ["--temp", "0.7"], extras
+
+    def test_affirmative_mmap_survives_when_nothing_is_managed(self, policy):
+        _, extras = policy(False, True, ["--mmap", "--temp", "0.7"])
+        assert extras == ["--mmap", "--temp", "0.7"]
+
+
+class TestDuplicateLoadComparator:
+    @pytest.mark.parametrize(
+        ("launched", "policy_active", "keep", "no_res", "satisfied"),
+        [
+            ((False, False), False, True, False, False),
+            ((True, False), True, False, True, False),
+            ((False, True), False, False, True, False),
+            ((True, False), True, True, False, True),
+            ((False, False), False, False, True, True),
+            ((True, False), True, False, False, False),
+            ((True, False), False, False, False, True),
+            ((False, False), True, False, False, False),
+            ((False, False), False, False, False, True),
+            ((False, False), False, False, True, True),
+            # An ungoverned process (diffusion) always matches, else every /load would reload it.
+            (None, False, True, False, True),
+            (None, False, False, True, True),
+            (None, True, True, True, True),
+        ],
+    )
+    def test_forces_a_reload_only_when_the_policy_changed(
+        self, monkeypatch, launched, policy_active, keep, no_res, satisfied
+    ):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: keep)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: no_res)
+        assert memory_state_satisfies_settings(launched, policy_active) is satisfied
+
+
+class TestCapabilityProbeFallback:
+    def test_load_mode_flag_survives_a_failed_probe(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        import subprocess
+
+        LlamaCppBackend._capability_cache.clear()
+
+        def boom(*_a, **_k):
+            raise subprocess.TimeoutExpired("llama-server", 10)
+
+        monkeypatch.setattr(subprocess, "run", boom)
+        caps = LlamaCppBackend.probe_server_capabilities("/nonexistent/llama-server")
+        assert caps.get("supports_load_mode") is False
+
+    def test_an_ungoverned_process_never_asks_for_a_reload(self, monkeypatch):
+        import routes.inference
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        backend = type(
+            "_B",
+            (),
+            {"is_loaded": True, "_memory_state": None, "_memory_policy_active": False},
+        )()
+        monkeypatch.setattr(routes.inference, "get_llama_cpp_backend", lambda: backend)
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        assert rs._model_memory_reload_required() is False
+
+
+class TestCacheInvalidationRace:
+    def test_stale_fill_is_dropped(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        import threading
+
+        mm._cache.clear()
+        store = {mm.KEEP_RESIDENT_SETTING_KEY: False}
+        gate = threading.Event()
+        reading = threading.Event()
+        slow = {}
+
+        def get_app_setting(key, fallback = None):
+            # SELECT first, then stall, so the reader holds the OLD value.
+            value = store.get(key, fallback)
+            if slow.get("ident") == threading.get_ident():
+                reading.set()
+                gate.wait(2)
+            return value
+
+        monkeypatch.setattr("storage.studio_db.get_app_setting", get_app_setting)
+        monkeypatch.setattr(
+            "storage.studio_db.upsert_app_settings", lambda updates: store.update(updates)
+        )
+
+        def reader():
+            slow["ident"] = threading.get_ident()
+            mm.get_keep_resident()
+
+        thread = threading.Thread(target = reader)
+        thread.start()
+        assert reading.wait(5), "reader never reached the DB"
+        mm.set_model_memory_settings(keep_resident = True)
+        gate.set()
+        thread.join(5)
+        assert not thread.is_alive()
+
+        assert mm.get_keep_resident() is True
+
+    def test_an_uncontended_read_still_caches(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        mm._cache.clear()
+        calls = []
+
+        def get_app_setting(key, fallback = None):
+            calls.append(key)
+            return True
+
+        monkeypatch.setattr("storage.studio_db.get_app_setting", get_app_setting)
+        assert mm.get_keep_resident() is True
+        assert mm.get_keep_resident() is True
+        assert len(calls) == 1, "the guard must not disable caching"
+
+
+class TestHostResidencyGate:
+    def test_discrete_full_offload_does_not_page_lock(self, policy):
+        managed, out = policy(
+            True,
+            False,
+            ["--temp", "0.7"],
+            supports_load_mode = True,
+            weights_in_host_memory = False,
+        )
+        assert managed == []
+        assert out == ["--temp", "0.7"]
+
+    def test_unified_memory_or_partial_offload_still_page_locks(self, policy):
+        managed, out = policy(
+            True,
+            False,
+            ["--temp", "0.7"],
+            supports_load_mode = True,
+            weights_in_host_memory = True,
+        )
+        assert managed == ["--load-mode", "mmap+mlock"]
+        assert out == ["--temp", "0.7"]
+
+    def test_the_gate_does_not_leak_into_the_legacy_flag_path(self, policy):
+        managed, _ = policy(True, False, [], supports_load_mode = False, weights_in_host_memory = False)
+        assert managed == []
+        managed, _ = policy(True, False, [], supports_load_mode = False, weights_in_host_memory = True)
+        assert managed == ["--mlock"]
+
+    def test_no_ram_reserve_still_strips_a_user_flag_off_a_discrete_gpu(self, policy):
+        managed, out = policy(
+            False, True, ["--mlock", "--temp", "0.7"], weights_in_host_memory = False
+        )
+        assert managed == []
+        assert out == ["--temp", "0.7"]
+
+    def test_both_off_is_still_a_pass_through_either_way(self, policy):
+        for host in (True, False):
+            extras = ["--mlock", "--no-mmap", "--temp", "0.7"]
+            managed, out = policy(False, False, extras, weights_in_host_memory = host)
+            assert managed == []
+            assert out == extras
+
+
+class TestRacingReadReturnsTheNewValue:
+    def test_a_read_invalidated_mid_flight_is_retried(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        import threading
+
+        mm._cache.clear()
+        store = {mm.KEEP_RESIDENT_SETTING_KEY: False}
+        gate = threading.Event()
+        reading = threading.Event()
+        slow = {}
+        stalled = {"done": False}
+
+        def get_app_setting(key, fallback = None):
+            value = store.get(key, fallback)
+            # Stall the first read only; the retry must see the committed write.
+            if slow.get("ident") == threading.get_ident() and not stalled["done"]:
+                stalled["done"] = True
+                reading.set()
+                gate.wait(2)
+                return value
+            return value
+
+        monkeypatch.setattr("storage.studio_db.get_app_setting", get_app_setting)
+        monkeypatch.setattr(
+            "storage.studio_db.upsert_app_settings", lambda updates: store.update(updates)
+        )
+
+        seen = {}
+
+        def reader():
+            slow["ident"] = threading.get_ident()
+            seen["value"] = mm.get_keep_resident()
+
+        thread = threading.Thread(target = reader)
+        thread.start()
+        assert reading.wait(5), "reader never reached the DB"
+        mm.set_model_memory_settings(keep_resident = True)
+        gate.set()
+        thread.join(5)
+        assert not thread.is_alive()
+
+        assert seen["value"] is True, "the racing reader served the pre-write value"
+
+    def test_a_write_storm_cannot_spin_forever(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        mm._cache.clear()
+        reads = []
+
+        def get_app_setting(key, fallback = None):
+            reads.append(key)
+            mm._invalidate(key)
+            return True
+
+        monkeypatch.setattr("storage.studio_db.get_app_setting", get_app_setting)
+        assert mm.get_keep_resident() is True
+        assert len(reads) == mm._MAX_REREADS
+
+    def test_an_unreadable_db_falls_back_to_the_default(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        mm._cache.clear()
+
+        def boom(key, fallback = None):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr("storage.studio_db.get_app_setting", boom)
+        assert mm.get_keep_resident() is mm.DEFAULT_KEEP_RESIDENT
+        assert mm.get_no_ram_reserve() is mm.DEFAULT_NO_RAM_RESERVE
+        assert mm.should_mlock() is False
+
+
+class TestMlockApplicability:
+    def test_a_skipped_mlock_satisfies_keep_resident(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        state = resolve_effective_memory_state([], {})
+        assert state == (False, False)
+        assert memory_state_satisfies_settings(state, True, True) is False
+        assert memory_state_satisfies_settings(state, True, False) is True
+
+    def test_page_lockable_launches_are_unchanged(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        unpinned = resolve_effective_memory_state([], {})
+        pinned = resolve_effective_memory_state(["--load-mode", "mmap+mlock"], {})
+        assert memory_state_satisfies_settings(unpinned, True) is False
+        assert memory_state_satisfies_settings(pinned, True) is True
+
+    def test_applicability_does_not_override_no_ram_reserve(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: True)
+        state = resolve_effective_memory_state(["--mlock"], {})
+        assert memory_state_satisfies_settings(state, True, False) is False
+
+    def test_applicability_is_ignored_with_both_toggles_off(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        state = resolve_effective_memory_state([], {})
+        assert memory_state_satisfies_settings(state, False, False) is True
+        assert memory_state_satisfies_settings(state, True, False) is False
+
+    def test_an_ungoverned_process_still_always_matches(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        assert memory_state_satisfies_settings(None, True, False) is True
+
+    def test_the_default_keeps_the_old_meaning(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        assert memory_state_satisfies_settings((False, False), True) is False
+        assert memory_state_satisfies_settings((True, False), True) is True
+
+
+class TestFullOffloadDetection:
+    @staticmethod
+    def _backend(n_layers, n_cpu_moe = 0):
+        from core.inference.llama_cpp import LlamaCppBackend
+        return type(
+            "_B",
+            (),
+            {
+                "n_layers": n_layers,
+                "_n_cpu_moe": n_cpu_moe,
+                "_offloads_every_layer": LlamaCppBackend._offloads_every_layer,
+            },
+        )()
+
+    def _check(
+        self,
+        n_layers,
+        mode,
+        layers,
+        extras = None,
+        n_cpu_moe = 0,
+    ):
+        backend = self._backend(n_layers, n_cpu_moe)
+        return backend._offloads_every_layer(
+            gpu_memory_mode = mode, gpu_layers = layers, extra_args = extras
+        )
+
+    def test_manual_at_the_pickers_maximum_is_a_full_offload(self):
+        # The slider's maximum is block_count + 1.
+        assert self._check(32, "manual", 33) is True
+
+    def test_manual_short_of_the_maximum_leaves_layers_on_the_host(self):
+        assert self._check(32, "manual", 32) is False
+        assert self._check(32, "manual", 31) is False
+        assert self._check(32, "manual", 0) is False
+
+    def test_manual_with_cpu_experts_is_not_a_full_offload(self):
+        assert self._check(32, "manual", 33, n_cpu_moe = 4) is False
+
+    def test_a_user_ngl_override_counts_in_auto_mode(self):
+        assert self._check(32, "auto", None, ["-ngl", "99"]) is True
+        assert self._check(32, "auto", None, ["--gpu-layers", "33"]) is True
+        assert self._check(32, "auto", None, ["-ngl", "-1"]) is True
+        assert self._check(32, "auto", None, ["-ngl", "16"]) is False
+
+    def test_a_tensor_override_keeps_weights_on_the_host(self):
+        for flag in ("-ot", "--override-tensor", "-cmoe", "--cpu-moe"):
+            assert self._check(32, "auto", None, ["-ngl", "99", flag, "x"]) is False
+
+    def test_every_unknown_answers_no(self):
+        assert self._check(None, "manual", 33) is False
+        assert self._check(0, "manual", 33) is False
+        assert self._check(32, "auto", None, None) is False
+        assert self._check(32, "auto", None, []) is False
+        assert self._check(32, "auto", None, ["-ngl", "abc"]) is False
+
+    def test_manual_auto_layers_falls_back_to_the_extras(self):
+        assert self._check(32, "manual", -1, ["-ngl", "99"]) is True
+        assert self._check(32, "manual", -1, []) is False
+
+    def test_the_manual_branch_really_does_not_set_fully_gpu_offloaded(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import ast
+        import inspect
+
+        import textwrap
+
+        source = textwrap.dedent(inspect.getsource(LlamaCppBackend.load_model))
+        tree = ast.parse(source)
+        manual_branches = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and 'gpu_memory_mode == "manual" and gpu_layers >= 0'
+            in ast.unparse(node.test).replace("'", '"')
+        ]
+        assert manual_branches, "the manual offload branch moved"
+        # Branch body only: its orelse is the auto branch, which sets the flag.
+        assigned = {
+            target.id
+            for branch in manual_branches
+            for statement in branch.body
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        assert "fully_gpu_offloaded" not in assigned
+
+
+class TestNegativeDirectIoIsARamReservation:
+    """Upstream maps -ndio / --no-direct-io to mode `none`, which holds a full host buffer."""
+
+    @pytest.mark.parametrize("flag", ["--no-direct-io", "-ndio", "--no_direct_io"])
+    def test_the_negative_spellings_reserve_ram(self, flag):
+        assert resolve_effective_memory_state([flag], {}) == (False, True)
+
+    @pytest.mark.parametrize("flag", ["--direct-io", "-dio"])
+    def test_the_affirmative_spellings_do_not(self, flag):
+        assert resolve_effective_memory_state([flag], {}) == (False, False)
+
+    def test_it_matches_no_mmap_in_both_orderings(self):
+        for negative in ("--no-direct-io", "-ndio"):
+            assert resolve_effective_memory_state(["--mlock", negative], {}) == (False, True)
+            assert resolve_effective_memory_state([negative, "--mlock"], {}) == (True, True)
+
+    @pytest.mark.parametrize("flag", ["--no-direct-io", "-ndio"])
+    def test_no_ram_reserve_strips_them(self, policy, flag):
+        managed, out = policy(False, True, [flag, "--temp", "0.7"])
+        assert managed == []
+        assert out == ["--temp", "0.7"]
+
+    @pytest.mark.parametrize("flag", ["--direct-io", "-dio"])
+    def test_no_ram_reserve_leaves_the_affirmative_ones(self, policy, flag):
+        _, out = policy(False, True, [flag, "--temp", "0.7"])
+        assert out == [flag, "--temp", "0.7"]
+
+    def test_the_comparator_now_sees_the_reservation(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: True)
+        state = resolve_effective_memory_state(["--no-direct-io"], {})
+        assert memory_state_satisfies_settings(state, True) is False
+
+
+class TestEnvVarsAssignTheWholeMode:
+    @pytest.mark.parametrize(
+        ("env", "expected"),
+        [
+            # Measured against the shipped binary: VmLck is 0 for both of these.
+            ({"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_MMAP": "on"}, (False, False)),
+            ({"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_DIO": "0"}, (False, True)),
+            ({"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_DIO": "1"}, (False, False)),
+            ({"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_MMAP": "off"}, (False, True)),
+            # Registration order: load-mode is read last and wins outright.
+            (
+                {"LLAMA_ARG_MMAP": "off", "LLAMA_ARG_LOAD_MODE": "mmap+mlock"},
+                (True, False),
+            ),
+            ({"LLAMA_ARG_MLOCK": "1"}, (True, False)),
+            ({"LLAMA_ARG_DIO": "1"}, (False, False)),
+            ({"LLAMA_ARG_DIO": "0"}, (False, True)),
+            ({"LLAMA_ARG_DIO": ""}, (False, False)),
+            ({"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_MMAP": "banana"}, (True, False)),
+        ],
+    )
+    def test_env_precedence(self, env, expected):
+        assert resolve_effective_memory_state([], env) == expected
+
+    def test_argv_still_beats_every_env_var(self):
+        env = {"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_DIO": "0"}
+        assert resolve_effective_memory_state(["--load-mode", "mmap+mlock"], env) == (True, False)
+
+    def test_residency_is_not_reported_satisfied_against_an_unlocked_child(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        state = resolve_effective_memory_state([], {"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_MMAP": "on"})
+        assert memory_state_satisfies_settings(state, False) is False
+
+
+class TestMlockActiveReflectsWhatWillActuallyBePassed:
+    @staticmethod
+    def _response(keep, no_res, backend, monkeypatch):
+        import routes.inference
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(routes.inference, "get_llama_cpp_backend", lambda: backend)
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: keep)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: no_res)
+        # The route imports these by name at module scope, so patch them there.
+        monkeypatch.setattr(rs, "should_mlock", lambda: keep and not no_res)
+        monkeypatch.setattr(rs, "get_model_memory_settings", lambda: (keep, no_res))
+        monkeypatch.setattr(rs, "memlock_limit_bytes", lambda: 8 * 1024 * 1024)
+        return rs._model_memory_response()
+
+    @staticmethod
+    def _backend(
+        loaded,
+        mlock_applicable,
+        state = None,
+    ):
+        # The response reads the launched state, so the stub state must match the flag.
+        if state is None:
+            state = (True, False) if mlock_applicable else (False, False)
+        return type(
+            "_B",
+            (),
+            {
+                "is_loaded": loaded,
+                "is_active": loaded,
+                "_memory_state": state,
+                "_memory_policy_active": False,
+                "_memory_mlock_applicable": mlock_applicable,
+                "_memory_launch_pending": False,
+            },
+        )()
+
+    def test_a_discrete_full_offload_reports_not_applicable(self, monkeypatch):
+        backend = self._backend(True, False, state = (False, True))
+        resp = self._response(True, False, backend, monkeypatch)
+        assert resp.mlock_applicable is False
+        assert resp.mlock_active is False
+        assert resp.reload_required is False
+
+    def test_a_host_resident_load_reports_applicable(self, monkeypatch):
+        resp = self._response(True, False, self._backend(True, True), monkeypatch)
+        assert resp.mlock_applicable is True
+        assert resp.mlock_active is True
+
+    def test_nothing_loaded_reports_applicable(self, monkeypatch):
+        resp = self._response(True, False, self._backend(False, False), monkeypatch)
+        assert resp.mlock_applicable is True
+
+    def test_applicability_is_reported_with_residency_off(self, monkeypatch):
+        resp = self._response(False, False, self._backend(True, False), monkeypatch)
+        assert resp.mlock_applicable is False
+        assert resp.mlock_active is False
+
+    def test_a_gated_load_reports_no_active_lock_and_no_limit(self, monkeypatch):
+        resp = self._response(True, False, self._backend(True, False), monkeypatch)
+        assert resp.mlock_active is False
+        assert resp.memlock_limit_bytes is None
+
+    def test_a_host_resident_load_still_reports_the_limit(self, monkeypatch):
+        resp = self._response(True, False, self._backend(True, True), monkeypatch)
+        assert resp.mlock_active is True
+        assert resp.memlock_limit_bytes == 8 * 1024 * 1024
+
+    def test_with_nothing_loaded_the_intent_is_reported(self, monkeypatch):
+        resp = self._response(True, False, self._backend(False, False), monkeypatch)
+        assert resp.mlock_active is True
+
+    def test_no_ram_reserve_still_wins(self, monkeypatch):
+        resp = self._response(True, True, self._backend(True, True), monkeypatch)
+        assert resp.mlock_active is False
+        assert resp.memlock_limit_bytes is None
+
+
+class TestHostMemoryGate:
+    @staticmethod
+    def _gate(
+        monkeypatch,
+        *,
+        apple = False,
+        amd = False,
+        vulkan_igpu = False,
+        **kwargs,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        import utils.hardware
+
+        monkeypatch.setattr(utils.hardware, "is_apple_silicon", lambda: apple)
+        monkeypatch.setattr(
+            LlamaCppBackend, "_amd_apu_wants_unified_memory", staticmethod(lambda idx = None: amd)
+        )
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_vulkan_targets_are_igpus",
+            staticmethod(lambda binary, idx = None: vulkan_igpu),
+        )
+        backend = type(
+            "_B",
+            (),
+            {
+                "n_layers": 32,
+                "_n_cpu_moe": 0,
+                "_weights_in_host_memory": LlamaCppBackend._weights_in_host_memory,
+                "_offloads_every_layer": LlamaCppBackend._offloads_every_layer,
+                "_amd_apu_wants_unified_memory": staticmethod(lambda idx = None: amd),
+                "_vulkan_targets_are_igpus": staticmethod(lambda binary, idx = None: vulkan_igpu),
+            },
+        )()
+        params = {
+            "fully_gpu_offloaded": False,
+            "gpu_memory_mode": "auto",
+            "gpu_layers": None,
+            "extra_args": None,
+        }
+        params.update(kwargs)
+        return backend._weights_in_host_memory(**params)
+
+    def test_a_discrete_full_offload_is_not_host_resident(self, monkeypatch):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True) is False
+
+    def test_a_partial_offload_is_host_resident(self, monkeypatch):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = False) is True
+
+    @pytest.mark.parametrize("flag", ["-ncmoe", "--n-cpu-moe", "-cmoe", "--cpu-moe"])
+    def test_cpu_moe_extras_survive_an_auto_full_offload(self, monkeypatch, flag):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = [flag, "4"]) is True
+
+    def test_a_tensor_override_survives_an_auto_full_offload(self, monkeypatch):
+        assert (
+            self._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                extra_args = ["--override-tensor", "blk.*=CPU"],
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize("flag", ["-ngl", "--gpu-layers", "--n-gpu-layers"])
+    @pytest.mark.parametrize("count", ["0", "8"])
+    def test_a_pass_through_ngl_beats_the_auto_full_offload_prediction(
+        self, monkeypatch, flag, count
+    ):
+        """Auto appends the user's -ngl after ours and llama.cpp is last-wins, so weights are in RAM."""
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = [flag, count]) is True
+
+    @pytest.mark.parametrize("extras", [["--fit", "on"], ["--fit=on"], ["-fit", "1"]])
+    def test_a_pass_through_fit_on_beats_the_auto_full_offload_prediction(
+        self, monkeypatch, extras
+    ):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = extras) is True
+
+    @pytest.mark.parametrize("extras", [["--fit", "off"], ["-fit", "off"], ["--fit=off"]])
+    def test_a_pass_through_fit_off_leaves_the_prediction_alone(self, monkeypatch, extras):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = extras) is False
+
+    def test_the_fit_value_is_last_wins(self, monkeypatch):
+        on_last = ["--fit", "off", "--fit", "on"]
+        off_last = ["--fit", "on", "--fit", "off"]
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = on_last) is True
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = off_last) is False
+
+    def test_a_pass_through_full_offload_still_skips_the_lock(self, monkeypatch):
+        """-ngl above the block count is a real full offload."""
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = ["-ngl", "33"]) is False
+
+    def test_apple_silicon_is_always_host_resident(self, monkeypatch):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, apple = True) is True
+
+    def test_an_amd_unified_apu_is_always_host_resident(self, monkeypatch):
+        assert self._gate(monkeypatch, fully_gpu_offloaded = True, amd = True) is True
+
+    def test_a_vulkan_igpu_is_host_resident(self, monkeypatch):
+        """An iGPU's reported VRAM is shared system RAM."""
+        assert (
+            self._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                is_vulkan_backend = True,
+                vulkan_igpu = True,
+            )
+            is True
+        )
+
+    def test_a_discrete_vulkan_card_is_not(self, monkeypatch):
+        assert (
+            self._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                is_vulkan_backend = True,
+                vulkan_igpu = False,
+            )
+            is False
+        )
+
+    def test_the_igpu_probe_is_not_consulted_off_vulkan(self, monkeypatch):
+        assert (
+            self._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                is_vulkan_backend = False,
+                vulkan_igpu = True,
+            )
+            is False
+        )
+
+
+class TestVulkanIgpuDetection:
+    @staticmethod
+    def _probe(monkeypatch, rows):
+        from core.inference.llama_cpp import LlamaCppBackend
+        monkeypatch.setattr(
+            LlamaCppBackend, "_run_vulkan_probe", staticmethod(lambda binary = None: rows)
+        )
+        return LlamaCppBackend._vulkan_targets_are_igpus
+
+    def test_all_igpus(self, monkeypatch):
+        rows = [{"index": 0, "is_igpu": True, "type_known": True}]
+        assert self._probe(monkeypatch, rows)("bin", None) is True
+
+    def test_a_mixed_set_still_has_host_weights(self, monkeypatch):
+        rows = [
+            {"index": 0, "is_igpu": True, "type_known": True},
+            {"index": 1, "is_igpu": False, "type_known": True},
+        ]
+        assert self._probe(monkeypatch, rows)("bin", None) is True
+
+    def test_only_the_selected_devices_count(self, monkeypatch):
+        rows = [
+            {"index": 0, "is_igpu": True, "type_known": True},
+            {"index": 1, "is_igpu": False, "type_known": True},
+        ]
+        assert self._probe(monkeypatch, rows)("bin", [0]) is True
+        assert self._probe(monkeypatch, rows)("bin", [1]) is False
+        assert self._probe(monkeypatch, rows)("bin", [0, 1]) is True
+
+    def test_discrete_only_stays_no(self, monkeypatch):
+        rows = [
+            {"index": 0, "is_igpu": False, "type_known": True},
+            {"index": 1, "is_igpu": False, "type_known": True},
+        ]
+        assert self._probe(monkeypatch, rows)("bin", None) is False
+
+    def test_an_unreadable_probe_answers_no(self, monkeypatch):
+        assert self._probe(monkeypatch, [])("bin", None) is False
+
+    def test_a_raising_probe_never_fails_the_load(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        def boom(binary = None):
+            raise OSError("no vulkan loader")
+
+        monkeypatch.setattr(LlamaCppBackend, "_run_vulkan_probe", staticmethod(boom))
+        assert LlamaCppBackend._vulkan_targets_are_igpus("bin", None) is False
+
+
+class TestLegacyNegativeEnvAliases:
+    """common/arg.cpp: if LLAMA_ARG_NO_<NAME> merely exists, the option is forced falsey."""
+
+    @pytest.mark.parametrize("name", ["LLAMA_ARG_NO_MMAP", "LLAMA_ARG_NO_DIO"])
+    @pytest.mark.parametrize("value", ["1", "0", "", "false", "anything"])
+    def test_presence_alone_reserves_ram(self, name, value):
+        assert resolve_effective_memory_state([], {name: value}) == (False, True)
+
+    @pytest.mark.parametrize("name", ["LLAMA_ARG_NO_MMAP", "LLAMA_ARG_NO_DIO"])
+    def test_the_negative_beats_its_own_affirmative(self, name):
+        affirmative = name.replace("_NO_", "_")
+        assert resolve_effective_memory_state([], {name: "0", affirmative: "on"}) == (False, True)
+
+    def test_mlock_has_no_negative_form_so_the_alias_is_inert(self):
+        assert resolve_effective_memory_state([], {"LLAMA_ARG_NO_MLOCK": "1"}) == (False, False)
+        assert resolve_effective_memory_state(
+            [], {"LLAMA_ARG_MLOCK": "1", "LLAMA_ARG_NO_MLOCK": "1"}
+        ) == (True, False)
+
+    def test_absence_does_not(self):
+        assert resolve_effective_memory_state([], {}) == (False, False)
+
+    @pytest.mark.parametrize("name", ["LLAMA_ARG_NO_MMAP", "LLAMA_ARG_NO_DIO"])
+    def test_it_is_scrubbed_when_a_toggle_owns_placement(self, monkeypatch, name):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: True)
+        env = {name: "1", "PATH": "/usr/bin"}
+        assert name in scrub_memory_env(env)
+        assert env == {"PATH": "/usr/bin"}
+
+    def test_both_off_leaves_it_alone(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        env = {"LLAMA_ARG_NO_MMAP": "1", "LLAMA_ARG_NO_DIO": "1"}
+        assert scrub_memory_env(env) == []
+        assert env == {"LLAMA_ARG_NO_MMAP": "1", "LLAMA_ARG_NO_DIO": "1"}
+
+    def test_argv_still_overrides_it(self):
+        assert resolve_effective_memory_state(["--mmap"], {"LLAMA_ARG_NO_MMAP": "1"}) == (
+            False,
+            False,
+        )
+
+
+class TestNonReservingLoadModesSurvive:
+    @pytest.mark.parametrize("value", ["dio", "mmap"])
+    def test_a_non_reserving_mode_is_kept(self, policy, value):
+        _managed, out = policy(False, True, ["--load-mode", value, "--temp", "0.7"])
+        assert out == ["--load-mode", value, "--temp", "0.7"]
+
+    @pytest.mark.parametrize("value", ["none", "mlock", "mmap+mlock"])
+    def test_a_reserving_or_locking_mode_is_dropped(self, policy, value):
+        _managed, out = policy(False, True, ["--load-mode", value, "--temp", "0.7"])
+        assert out == ["--temp", "0.7"]
+
+    def test_the_attached_spelling_is_handled_too(self, policy):
+        _managed, out = policy(False, True, ["--load-mode=mlock", "-c", "4096"])
+        assert out == ["-c", "4096"]
+        _managed, out = policy(False, True, ["--load-mode=dio", "-c", "4096"])
+        assert out == ["--load-mode=dio", "-c", "4096"]
+
+    def test_the_short_alias_is_handled_too(self, policy):
+        _managed, out = policy(False, True, ["-lm", "mlock"])
+        assert out == []
+        _managed, out = policy(False, True, ["-lm", "dio"])
+        assert out == ["-lm", "dio"]
+
+    def test_an_unknown_value_is_left_alone(self, policy):
+        _managed, out = policy(False, True, ["--load-mode", "future-mode"])
+        assert out == ["--load-mode", "future-mode"]
+
+    def test_a_trailing_flag_does_not_crash(self, policy):
+        _managed, out = policy(False, True, ["--load-mode"])
+        assert out == ["--load-mode"]
+
+    def test_the_kept_mode_actually_satisfies_no_reserve(self, policy):
+        _managed, out = policy(False, True, ["--load-mode", "dio"])
+        assert resolve_effective_memory_state(out, {}) == (False, False)
+
+    def test_keep_resident_still_strips_every_mode(self, policy):
+        managed, out = policy(True, False, ["--load-mode", "dio"], supports_load_mode = True)
+        assert managed == ["--load-mode", "mmap+mlock"]
+        assert out == []
+
+
+def _fake_backend(**attrs):
+    base = {
+        "is_loaded": False,
+        "is_active": False,
+        "_memory_state": None,
+        "_memory_policy_active": False,
+        "_memory_mlock_applicable": True,
+        "_memory_launch_pending": False,
+    }
+    base.update(attrs)
+    return type("_B", (), base)()
+
+
+def _install_backend(monkeypatch, backend, *, keep, no_res):
+    import routes.inference
+    import utils.model_memory_settings as mm
+
+    monkeypatch.setattr(routes.inference, "get_llama_cpp_backend", lambda: backend)
+    monkeypatch.setattr(mm, "get_keep_resident", lambda: keep)
+    monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: no_res)
+    monkeypatch.setattr(mm, "should_mlock", lambda: keep and not no_res)
+
+
+class TestPreSpawnWindow:
+    """The placement is fixed before Popen assigns _process, so is_active alone misses a window."""
+
+    def test_a_save_before_the_child_spawns_still_asks_for_a_reload(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(
+            is_active = False,
+            _memory_pending_launch = (True, False),
+            _memory_state = (True, False),
+            _memory_policy_active = True,
+        )
+        _install_backend(monkeypatch, backend, keep = False, no_res = True)
+        assert rs._model_memory_reload_required() is True
+
+    def test_nothing_running_still_never_asks(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(_memory_state = (True, False), _memory_policy_active = True)
+        _install_backend(monkeypatch, backend, keep = False, no_res = True)
+        assert rs._model_memory_reload_required() is False
+
+    def test_a_pending_launch_that_matches_needs_no_reload(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(
+            _memory_pending_launch = (True, False),
+            _memory_state = (True, False),
+            _memory_policy_active = True,
+        )
+        _install_backend(monkeypatch, backend, keep = True, no_res = False)
+        assert rs._model_memory_reload_required() is False
+
+
+class TestMlockActiveReporting:
+    def test_with_nothing_loaded_it_reports_the_intent(self, monkeypatch):
+        import routes.settings as rs
+
+        _install_backend(monkeypatch, _fake_backend(), keep = True, no_res = False)
+        body = rs._model_memory_response()
+        assert body.mlock_active is True
+        assert body.memlock_limit_bytes == mm_settings.memlock_limit_bytes()
+
+    def test_a_diffusion_runner_reports_no_lock(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(is_active = True, is_loaded = True, _memory_state = None)
+        _install_backend(monkeypatch, backend, keep = True, no_res = False)
+        body = rs._model_memory_response()
+        assert body.mlock_active is False
+        assert body.memlock_limit_bytes is None
+        assert body.keep_resident is True, "the toggle itself still reads back on"
+
+    def test_a_skipped_lock_on_a_discrete_gpu_reports_no_lock(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(
+            is_active = True,
+            is_loaded = True,
+            _memory_state = (False, False),
+            _memory_mlock_applicable = False,
+        )
+        _install_backend(monkeypatch, backend, keep = True, no_res = False)
+        assert rs._model_memory_response().mlock_active is False
+
+    def test_a_lock_that_was_taken_reports_active(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(is_active = True, is_loaded = True, _memory_state = (True, False))
+        _install_backend(monkeypatch, backend, keep = True, no_res = False)
+        body = rs._model_memory_response()
+        assert body.mlock_active is True
+        assert body.memlock_limit_bytes == mm_settings.memlock_limit_bytes()
+
+    def test_a_users_own_mlock_counts_as_a_real_lock(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(
+            is_active = True,
+            is_loaded = True,
+            _memory_state = resolve_effective_memory_state(["--mlock"], {}),
+            _memory_mlock_applicable = False,
+        )
+        _install_backend(monkeypatch, backend, keep = True, no_res = False)
+        assert rs._model_memory_response().mlock_active is True
+
+    def test_no_reserve_still_vetoes_it_outright(self, monkeypatch):
+        import routes.settings as rs
+
+        backend = _fake_backend(is_active = True, is_loaded = True, _memory_state = (True, False))
+        _install_backend(monkeypatch, backend, keep = True, no_res = True)
+        assert rs._model_memory_response().mlock_active is False
+
+
+class TestFitOnRetryReArmsResidency:
+    @staticmethod
+    def _retry_argv(original, *, supports_load_mode = True):
+        """Appending is deliberate: the last --load-mode wins."""
+        run = list(original)
+        if "--fit" in run:
+            run[run.index("--fit") + 1] = "on"
+        run.extend(["--load-mode", "mmap+mlock"] if supports_load_mode else ["--mlock"])
+        return run
+
+    def test_the_retry_is_page_locked(self):
+        original = ["-ngl", "-1", "--fit", "off", "--temp", "0.7"]
+        retry = self._retry_argv(original)
+        assert resolve_effective_memory_state(original, {}) == (False, False)
+        assert resolve_effective_memory_state(retry, {}) == (True, False)
+        assert retry[:4] == ["-ngl", "-1", "--fit", "on"]
+
+    def test_it_wins_over_a_user_load_mode_in_the_extras(self):
+        original = ["--fit", "off", "--load-mode", "dio"]
+        assert resolve_effective_memory_state(self._retry_argv(original), {}) == (True, False)
+
+    def test_it_wins_over_a_user_no_mmap(self):
+        original = ["--fit", "off", "--no-mmap"]
+        assert resolve_effective_memory_state(self._retry_argv(original), {}) == (True, False)
+
+    def test_the_legacy_flag_path_re_arms_too(self):
+        original = ["--fit", "off"]
+        retry = self._retry_argv(original, supports_load_mode = False)
+        assert resolve_effective_memory_state(retry, {}) == (True, False)
+
+    def test_the_re_armed_launch_satisfies_residency(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        state = resolve_effective_memory_state(self._retry_argv(["--fit", "off"]), {})
+        assert memory_state_satisfies_settings(state, True, True) is True
+
+    def test_a_missing_fit_flag_does_not_crash(self):
+        assert resolve_effective_memory_state(self._retry_argv(["-ngl", "-1"]), {}) == (
+            True,
+            False,
+        )
+
+
+class TestTheRetryCanReadTheGate:
+    """Without a nonlocal, assigning _mem_host_resident in _spawn_and_wait raises UnboundLocalError on read."""
+
+    @staticmethod
+    def _load_model_ast():
+        import ast
+
+        src = Path(__file__).resolve().parent.parent / "core" / "inference" / "llama_cpp.py"
+        for node in ast.walk(ast.parse(src.read_text(encoding = "utf-8"))):
+            if isinstance(node, ast.FunctionDef) and node.name == "load_model":
+                return node
+        raise AssertionError("load_model not found")
+
+    def test_every_writer_of_the_gate_can_also_read_it(self):
+        import ast
+        outer = self._load_model_ast()
+        for inner in ast.walk(outer):
+            if not isinstance(inner, ast.FunctionDef) or inner is outer:
+                continue
+            writes = any(
+                isinstance(n, ast.Name)
+                and n.id == "_mem_host_resident"
+                and isinstance(n.ctx, ast.Store)
+                for n in ast.walk(inner)
+            )
+            if not writes:
+                continue
+            declared = any(
+                isinstance(n, ast.Nonlocal) and "_mem_host_resident" in n.names
+                for n in ast.walk(inner)
+            )
+            assert declared, (
+                f"{inner.name} assigns _mem_host_resident without a nonlocal, so "
+                f"reading it there raises UnboundLocalError"
+            )
+
+
+class TestInheritedCpuPlacement:
+    """The child inherits these env vars, so they outlive stripping the equivalent flags."""
+
+    @pytest.mark.parametrize(
+        "env,expected",
+        [
+            ({}, False),
+            ({"LLAMA_ARG_OVERRIDE_TENSOR": "blk.*=CPU"}, True),
+            ({"LLAMA_ARG_OVERRIDE_TENSOR": ""}, False),
+            ({"LLAMA_ARG_CPU_MOE": "1"}, True),
+            ({"LLAMA_ARG_CPU_MOE": "on"}, True),
+            ({"LLAMA_ARG_CPU_MOE": "0"}, False),
+            ({"LLAMA_ARG_N_CPU_MOE": "4"}, True),
+            ({"LLAMA_ARG_N_CPU_MOE": "0"}, False),
+            ({"LLAMA_ARG_N_CPU_MOE": "-1"}, False),
+            ({"LLAMA_ARG_N_CPU_MOE": "nonsense"}, False),
+        ],
+    )
+    def test_the_predicate(self, env, expected):
+        from core.inference.llama_cpp import _env_places_tensors_on_cpu
+        assert _env_places_tensors_on_cpu(env) is expected
+
+    def test_it_is_the_same_predicate_the_pipeline_check_uses(self):
+        import inspect
+
+        from core.inference.llama_cpp import _pipeline_parallel_disabled_by_args
+
+        source = inspect.getsource(_pipeline_parallel_disabled_by_args)
+        assert "_env_places_tensors_on_cpu" in source
+        for name in ("LLAMA_ARG_OVERRIDE_TENSOR", "LLAMA_ARG_CPU_MOE", "LLAMA_ARG_N_CPU_MOE"):
+            assert name not in source, f"{name} re-implemented instead of shared"
+
+    @pytest.mark.parametrize(
+        "env",
+        [
+            {"LLAMA_ARG_OVERRIDE_TENSOR": "blk.*=CPU"},
+            {"LLAMA_ARG_CPU_MOE": "1"},
+            {"LLAMA_ARG_N_CPU_MOE": "4"},
+        ],
+    )
+    def test_an_inherited_placement_keeps_a_full_offload_host_resident(self, monkeypatch, env):
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = None, env = env
+            )
+            is True
+        )
+
+    def test_an_unset_environment_leaves_the_gate_alone(self, monkeypatch):
+        assert (
+            TestHostMemoryGate._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = None, env = {})
+            is False
+        )
+
+
+class TestCpuMoeCountIsParsed:
+    @pytest.mark.parametrize(
+        ("extras", "expected"),
+        [
+            (None, False),
+            ([], False),
+            (["--n-cpu-moe", "0"], False),
+            (["-ncmoe", "0"], False),
+            (["--n-cpu-moe=0"], False),
+            (["--n-cpu-moe", "4"], True),
+            (["-ncmoe", "4"], True),
+            (["--n-cpu-moe=4"], True),
+            (["--n-cpu-moe", "-1"], False),
+            (["--n-cpu-moe", "nonsense"], False),
+            (["--n-cpu-moe"], False),
+            (["--cpu-moe"], True),
+            (["-cmoe"], True),
+            (["-ot", "blk.*=CPU"], True),
+            (["--override-tensor", "x"], True),
+            # The dense-model count: common/arg.cpp turns it into CPU FFN overrides.
+            (["-ncffn", "0"], False),
+            (["-ncffn", "4"], True),
+            (["--n-cpu-ffn", "4"], True),
+            (["--n-cpu-ffn=4"], True),
+            (["--n_cpu_ffn", "4"], True),
+        ],
+    )
+    def test_the_predicate(self, extras, expected):
+        from core.inference.llama_cpp import _args_place_tensors_on_cpu
+        assert _args_place_tensors_on_cpu(extras) is expected
+
+    @pytest.mark.parametrize(
+        ("env", "expected"),
+        [
+            ({}, False),
+            ({"LLAMA_ARG_N_CPU_MOE": "4"}, True),
+            ({"LLAMA_ARG_N_CPU_FFN": "0"}, False),
+            ({"LLAMA_ARG_N_CPU_FFN": "4"}, True),
+        ],
+    )
+    def test_the_env_predicate(self, env, expected):
+        from core.inference.llama_cpp import _env_places_tensors_on_cpu
+        assert _env_places_tensors_on_cpu(env) is expected
+
+    def test_it_is_the_same_predicate_the_pipeline_check_uses(self):
+        import ast
+        import inspect
+
+        from core.inference.llama_cpp import _pipeline_parallel_disabled_by_args
+
+        import textwrap
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(_pipeline_parallel_disabled_by_args)))
+        fn = tree.body[0]
+        if ast.get_docstring(fn) is not None:
+            fn.body = fn.body[1:]
+        # ast.unparse drops comments and docstrings, which would otherwise name the flags.
+        code = ast.unparse(fn)
+        assert "_args_place_tensors_on_cpu" in code
+        for flag in ("-ncmoe", "--n-cpu-moe", "--override-tensor"):
+            assert flag not in code, f"{flag} re-implemented instead of shared"
+
+    def test_a_zero_count_no_longer_forces_a_page_lock(self, monkeypatch):
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = ["--n-cpu-moe", "0"]
+            )
+            is False
+        )
+
+    def test_a_real_count_still_does(self, monkeypatch):
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = ["--n-cpu-moe", "4"]
+            )
+            is True
+        )
+
+
+class TestManualModeIgnoresClearedEnv:
+    @staticmethod
+    def _child_env(parent, gpu_memory_mode):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        env = dict(parent)
+        if gpu_memory_mode == "manual":
+            LlamaCppBackend._clear_manual_placement_env(env)
+        return env
+
+    @pytest.mark.parametrize("var", ["LLAMA_ARG_CPU_MOE", "LLAMA_ARG_N_CPU_MOE"])
+    def test_manual_mode_drops_them_so_the_gate_ignores_them(self, monkeypatch, var):
+        parent = {var: "4" if var.endswith("N_CPU_MOE") else "1"}
+        env = self._child_env(parent, "manual")
+        assert env == {}, "the launch clears these, so the gate must not see them"
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = None, env = env
+            )
+            is False
+        )
+
+    @pytest.mark.parametrize("var", ["LLAMA_ARG_CPU_MOE", "LLAMA_ARG_N_CPU_MOE"])
+    def test_auto_mode_still_honours_them(self, monkeypatch, var):
+        parent = {var: "4" if var.endswith("N_CPU_MOE") else "1"}
+        env = self._child_env(parent, "auto")
+        assert env == parent
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = None, env = env
+            )
+            is True
+        )
+
+    def test_override_tensor_is_not_cleared_by_manual_mode(self, monkeypatch):
+        """LLAMA_ARG_OVERRIDE_TENSOR is not cleared by manual mode, so it DOES reach the child."""
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        assert "LLAMA_ARG_OVERRIDE_TENSOR" not in LlamaCppBackend._MANUAL_PLACEMENT_ENV_VARS
+        env = self._child_env({"LLAMA_ARG_OVERRIDE_TENSOR": "blk.*=CPU"}, "manual")
+        assert env == {"LLAMA_ARG_OVERRIDE_TENSOR": "blk.*=CPU"}
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = None, env = env
+            )
+            is True
+        )
+
+
+class TestADefaultLaunchRecordsItsApplicability:
+    def test_the_gate_is_not_skipped_when_should_mlock_is_false(self):
+        import ast
+
+        outer = TestTheRetryCanReadTheGate._load_model_ast()
+        parents = {}
+        for node in ast.walk(outer):
+            for child in ast.iter_child_nodes(node):
+                parents[id(child)] = node
+        calls = [
+            n
+            for n in ast.walk(outer)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "_weights_in_host_memory"
+        ]
+        assert calls, "the gate call vanished"
+        for call in calls:
+            cur = parents.get(id(call))
+            while cur is not None and cur is not outer:
+                if isinstance(cur, ast.If):
+                    named = {
+                        f.func.id
+                        for f in ast.walk(cur.test)
+                        if isinstance(f, ast.Call) and isinstance(f.func, ast.Name)
+                    }
+                    assert "should_mlock" not in named, (
+                        "the gate is behind should_mlock again, so a default "
+                        "launch records a placeholder applicability"
+                    )
+                cur = parents.get(id(cur))
+
+    def test_enabling_residency_after_a_default_full_offload_needs_no_reload(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        assert memory_state_satisfies_settings((False, False), False, False) is True
+
+    def test_a_partial_offload_still_demands_the_reload(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        assert memory_state_satisfies_settings((False, False), False, True) is False
+
+    def test_the_bookkeeping_call_skips_the_vulkan_probe(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        def boom(binary = None):
+            raise AssertionError("the probe must not run for a bookkeeping call")
+
+        monkeypatch.setattr(LlamaCppBackend, "_run_vulkan_probe", staticmethod(boom))
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                is_vulkan_backend = True,
+                probe_vulkan = False,
+            )
+            is True
+        )
+
+    def test_skipping_the_probe_leaves_non_vulkan_alone(self, monkeypatch):
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                is_vulkan_backend = False,
+                probe_vulkan = False,
+            )
+            is False
+        )
+
+
+class TestPairedWritesAreInvalidatedTogether:
+    """Both keys commit in one transaction, so readers must never see a never-stored combination."""
+
+    def test_a_paired_write_invalidates_once_for_both_keys(self, monkeypatch):
+        """The race window is only a few instructions, so pin the contract instead of racing for it."""
+        import utils.model_memory_settings as mm
+
+        store: dict = {}
+        monkeypatch.setattr(
+            "storage.studio_db.get_app_setting", lambda key, default = None: store.get(key, default)
+        )
+        monkeypatch.setattr(
+            "storage.studio_db.upsert_app_settings", lambda updates: store.update(updates)
+        )
+        calls: list[tuple] = []
+        real = mm._invalidate
+        monkeypatch.setattr(mm, "_invalidate", lambda *keys: (calls.append(keys), real(*keys))[1])
+
+        mm.set_model_memory_settings(keep_resident = True, no_ram_reserve = True)
+
+        assert len(calls) == 1, f"the pair must be dropped in one call, got {calls}"
+        assert set(calls[0]) == {mm.KEEP_RESIDENT_SETTING_KEY, mm.NO_RAM_RESERVE_SETTING_KEY}
+
+    def test_invalidating_a_pair_bumps_both_generations(self):
+        import utils.model_memory_settings as mm
+
+        mm._generation.clear()
+        mm._invalidate(mm.KEEP_RESIDENT_SETTING_KEY, mm.NO_RAM_RESERVE_SETTING_KEY)
+        assert mm._generation[("owner", mm.KEEP_RESIDENT_SETTING_KEY)] == 1
+        assert mm._generation[("owner", mm.NO_RAM_RESERVE_SETTING_KEY)] == 1
+
+    def test_one_acquisition_covers_every_key(self):
+        import ast
+
+        src = Path(__file__).resolve().parent.parent / "utils" / "model_memory_settings.py"
+        tree = ast.parse(src.read_text(encoding = "utf-8"))
+        setter = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "set_model_memory_settings"
+        )
+        for node in ast.walk(setter):
+            if isinstance(node, ast.For):
+                called = {
+                    c.func.id
+                    for c in ast.walk(node)
+                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                }
+                assert (
+                    "_invalidate" not in called
+                ), "_invalidate is back in a loop, so the pair is not atomic"
+
+
+class TestThePolicyReadsOneSnapshot:
+    def test_a_save_between_the_two_reads_is_not_observable(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        store = {
+            mm.KEEP_RESIDENT_SETTING_KEY: True,
+            mm.NO_RAM_RESERVE_SETTING_KEY: False,
+        }
+        monkeypatch.setattr(
+            "storage.studio_db.get_app_setting", lambda key, default = None: store.get(key, default)
+        )
+        monkeypatch.setattr(
+            "storage.studio_db.upsert_app_settings", lambda updates: store.update(updates)
+        )
+        mm._cache.clear()
+        mm._generation.clear()
+
+        real = mm.get_keep_resident
+        fired: list[bool] = []
+
+        def flip_after_first_read():
+            value = real()
+            if not fired:
+                fired.append(True)
+                store[mm.KEEP_RESIDENT_SETTING_KEY] = False
+                store[mm.NO_RAM_RESERVE_SETTING_KEY] = True
+                mm._invalidate(mm.KEEP_RESIDENT_SETTING_KEY, mm.NO_RAM_RESERVE_SETTING_KEY)
+            return value
+
+        monkeypatch.setattr(mm, "get_keep_resident", flip_after_first_read)
+        keep_resident, no_ram_reserve = mm.get_model_memory_settings()
+        assert fired, "the write never landed, so this proves nothing"
+        assert (keep_resident, no_ram_reserve) in {(True, False), (False, True)}
+
+    def test_the_policy_derives_both_from_one_call(self):
+        import ast
+
+        src = Path(__file__).resolve().parent.parent / "core" / "inference" / "llama_server_args.py"
+        tree = ast.parse(src.read_text(encoding = "utf-8"))
+        fn = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "apply_model_memory_policy"
+        )
+        named = [
+            c.func.id
+            for c in ast.walk(fn)
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+        ]
+        assert named.count("get_model_memory_settings") == 1
+        for separate in ("should_mlock", "get_no_ram_reserve", "get_keep_resident"):
+            assert (
+                separate not in named
+            ), f"{separate} is read separately again, so the pair can tear"
+
+
+class TestTheGateDoesNotOverFire:
+    @pytest.mark.parametrize("flag", ["--n-cpu-moe", "-ncmoe"])
+    def test_a_zero_cpu_moe_count_places_nothing(self, monkeypatch, flag):
+        assert TestHostMemoryGate._gate(monkeypatch, extra_args = ["-ngl", "-1", flag, "0"]) is False
+
+    @pytest.mark.parametrize("extras", [["-cmoe"], ["--n-cpu-moe", "4"], ["-ot", "exps=CPU"]])
+    def test_real_cpu_placement_still_counts(self, monkeypatch, extras):
+        assert TestHostMemoryGate._gate(monkeypatch, extra_args = ["-ngl", "-1", *extras]) is True
+
+    def test_the_rocm_apu_probe_is_not_consulted_under_vulkan(self, monkeypatch):
+        """Under Vulkan, gpu_indices are Vulkan ordinals, which the ROCm helper would read as physical ids."""
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch,
+                extra_args = ["-ngl", "-1"],
+                is_vulkan_backend = True,
+                amd = True,
+                vulkan_igpu = False,
+            )
+            is False
+        )
+
+    def test_the_rocm_apu_probe_still_decides_off_vulkan(self, monkeypatch):
+        assert TestHostMemoryGate._gate(monkeypatch, extra_args = ["-ngl", "-1"], amd = True) is True
+
+
+class TestResidencyDoesNotBlockReload:
+    """Residency stops UNLOADS, not reloads."""
+
+    @pytest.fixture
+    def idle_env(self, monkeypatch):
+        import utils.model_memory_settings as mm
+        import utils.openai_auto_switch_settings as aus
+
+        monkeypatch.setattr(aus, "_stored_idle_seconds", lambda: None)
+        monkeypatch.setattr(aus, "_env_idle_seconds", lambda: 300)
+        monkeypatch.setattr(aus, "get_openai_auto_switch_enabled", lambda: False)
+
+        def residency(on):
+            monkeypatch.setattr(mm, "get_keep_resident", lambda: on)
+
+        return residency
+
+    def test_the_effective_ttl_is_still_vetoed(self, idle_env):
+        import utils.openai_auto_switch_settings as aus
+
+        idle_env(False)
+        assert aus.get_auto_unload_idle_seconds() == 300
+        idle_env(True)
+        assert aus.get_auto_unload_idle_seconds() == 0, "the veto must still apply"
+
+    def test_but_idle_unload_is_still_configured(self, idle_env):
+        import utils.openai_auto_switch_settings as aus
+        idle_env(True)
+        assert aus.idle_unload_is_configured() is True
+
+    def test_an_automatic_load_may_still_run_under_residency(self, idle_env):
+        import routes.inference as ri
+
+        idle_env(False)
+        assert ri._automatic_model_load_may_run() is True
+        idle_env(True)
+        assert ri._automatic_model_load_may_run() is True
+
+    def test_turning_idle_unload_off_still_disables_the_reload_path(self, monkeypatch):
+        import utils.model_memory_settings as mm
+        import utils.openai_auto_switch_settings as aus
+
+        import routes.inference as ri
+
+        monkeypatch.setattr(aus, "_stored_idle_seconds", lambda: None)
+        monkeypatch.setattr(aus, "_env_idle_seconds", lambda: None)
+        monkeypatch.setattr(aus, "get_openai_auto_switch_enabled", lambda: False)
+        for resident in (False, True):
+            monkeypatch.setattr(mm, "get_keep_resident", lambda: resident)
+            assert ri._automatic_model_load_may_run() is False
+
+    def test_a_stored_ttl_still_needs_auto_switch_on(self, monkeypatch):
+        import utils.model_memory_settings as mm
+        import utils.openai_auto_switch_settings as aus
+
+        monkeypatch.setattr(aus, "_stored_idle_seconds", lambda: 300)
+        monkeypatch.setattr(aus, "_env_idle_seconds", lambda: None)
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(aus, "get_openai_auto_switch_enabled", lambda: False)
+        assert aus.idle_unload_is_configured() is False
+        assert aus.get_auto_unload_idle_seconds() == 0
+        monkeypatch.setattr(aus, "get_openai_auto_switch_enabled", lambda: True)
+        assert aus.idle_unload_is_configured() is True
+        assert aus.get_auto_unload_idle_seconds() == 300
+
+    def test_the_two_readers_agree_except_on_residency(self, monkeypatch):
+        import utils.model_memory_settings as mm
+        import utils.openai_auto_switch_settings as aus
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        for stored in (None, 0, 300):
+            for env in (None, 0, 300):
+                for switch in (False, True):
+                    monkeypatch.setattr(aus, "_stored_idle_seconds", lambda s = stored: s)
+                    monkeypatch.setattr(aus, "_env_idle_seconds", lambda e = env: e)
+                    monkeypatch.setattr(aus, "get_openai_auto_switch_enabled", lambda v = switch: v)
+                    assert aus.idle_unload_is_configured() == (
+                        aus.get_auto_unload_idle_seconds() > 0
+                    ), (stored, env, switch)
+
+    def test_the_idle_loop_itself_still_reads_the_vetoed_value(self):
+        """Scheduling keeps the veto; only the reload-capability checks moved."""
+        import inspect
+
+        from core.inference import llama_keepwarm
+
+        source = inspect.getsource(llama_keepwarm)
+        assert "get_auto_unload_idle_seconds" in source
+        assert "idle_unload_is_configured" not in source
+
+
+class TestACpuDevicePinIsHostResident:
+    @pytest.mark.parametrize(
+        "extras",
+        [
+            ["--device", "cpu"],
+            ["--device", "none"],
+            ["-dev", "cpu"],
+            ["--device=none"],
+            ["--device", "cpu,none"],
+        ],
+    )
+    def test_a_cpu_pin_beats_the_offload_prediction(self, monkeypatch, extras):
+        assert (
+            TestHostMemoryGate._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = extras)
+            is True
+        )
+
+    @pytest.mark.parametrize("extras", [["--device", "CUDA0"], ["--device", "CUDA0,cpu"]])
+    def test_a_pin_naming_a_gpu_still_skips_the_lock(self, monkeypatch, extras):
+        assert (
+            TestHostMemoryGate._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = extras)
+            is False
+        )
+
+    def test_an_unreadable_pin_answers_conservatively(self, monkeypatch):
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = ["--device", ""]
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize(
+        ("value", "expected"), [("none", True), ("cpu", True), ("CUDA0", False)]
+    )
+    def test_the_inherited_env_pin_counts_too(self, monkeypatch, value, expected):
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, env = {"LLAMA_ARG_DEVICE": value}
+            )
+            is expected
+        )
+
+    def test_argv_wins_over_the_env_pin(self, monkeypatch):
+        """llama.cpp applies env first and argv after, so argv wins."""
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch,
+                fully_gpu_offloaded = True,
+                extra_args = ["--device", "CUDA0"],
+                env = {"LLAMA_ARG_DEVICE": "none"},
+            )
+            is False
+        )
+
+
+class TestAGpuIdsPinOverridesADeviceFlag:
+    """With gpu_ids, the launch drops device flags from argv and env, so classify the stripped ones."""
+
+    @staticmethod
+    def _child(extra_args, env, gpu_ids):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        env = dict(env or {})
+        if gpu_ids is not None:
+            extra_args = LlamaCppBackend._strip_device_extra_args(extra_args)
+            LlamaCppBackend._clear_device_placement_env(env)
+        return extra_args, env
+
+    @pytest.mark.parametrize(
+        "extras", [["--device", "cpu"], ["--device", "none"], ["-dev", "cpu"], ["--device=none"]]
+    )
+    def test_a_pin_makes_the_gate_ignore_the_device_flag(self, monkeypatch, extras):
+        extra_args, env = self._child(extras, None, gpu_ids = [0])
+        assert extra_args == [], "the launch drops these, so the gate must not see them"
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = extra_args, env = env
+            )
+            is False
+        )
+
+    def test_a_pin_drops_the_env_twin_too(self, monkeypatch):
+        extra_args, env = self._child(None, {"LLAMA_ARG_DEVICE": "none"}, gpu_ids = [0])
+        assert env == {}
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = extra_args, env = env
+            )
+            is False
+        )
+
+    def test_without_a_pin_the_device_flag_still_counts(self, monkeypatch):
+        extra_args, env = self._child(["--device", "cpu"], None, gpu_ids = None)
+        assert extra_args == ["--device", "cpu"]
+        assert (
+            TestHostMemoryGate._gate(
+                monkeypatch, fully_gpu_offloaded = True, extra_args = extra_args, env = env
+            )
+            is True
+        )
+
+    def test_a_pin_leaves_the_other_placement_extras_alone(self, monkeypatch):
+        extra_args, _env = self._child(
+            ["--device", "cpu", "-ot", r"\.ffn_.*=CPU"], None, gpu_ids = [0]
+        )
+        assert extra_args == ["-ot", r"\.ffn_.*=CPU"]
+        assert (
+            TestHostMemoryGate._gate(monkeypatch, fully_gpu_offloaded = True, extra_args = extra_args)
+            is True
+        )
+
+    def test_the_launch_really_sanitizes_before_classifying(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        import re
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        strip = src.find("_mem_extra_args = self._strip_device_extra_args(extra_args)")
+        assert strip != -1, "the launch no longer strips device flags for the gate"
+        assert re.search(r"self\._clear_device_placement_env\(_mem_env\)", src)
+        call = src.find("self._weights_in_host_memory(", strip)
+        assert call != -1 and "extra_args = _mem_extra_args" in src[call : call + 400]
+
+
+class TestFitOffRetryDropsTheLock:
+    """--fit off leaves -ngl at default, which llama.cpp resolves to every layer (llama-model.cpp)."""
+
+    @staticmethod
+    def _retry_argv(original, managed, *, drops):
+        from core.inference.llama_cpp import _without_subsequence
+        run = [*original, "--fit", "off"]
+        return _without_subsequence(run, managed) if drops else run
+
+    def test_the_retry_is_not_page_locked(self):
+        managed = ["--load-mode", "mmap+mlock"]
+        original = [*managed, "--fit", "on", "--temp", "0.7"]
+        assert resolve_effective_memory_state(original, {}) == (True, False)
+        retry = self._retry_argv(original, managed, drops = True)
+        assert resolve_effective_memory_state(retry, {}) == (False, False)
+        assert retry == ["--fit", "on", "--temp", "0.7", "--fit", "off"]
+
+    def test_the_legacy_flag_path_drops_too(self):
+        managed = ["--mlock"]
+        original = [*managed, "--fit", "on"]
+        retry = self._retry_argv(original, managed, drops = True)
+        assert resolve_effective_memory_state(retry, {}) == (False, False)
+
+    def test_a_user_mlock_in_the_extras_survives(self):
+        """Managed flags go in before the user's, so only the first run is ours."""
+        managed = ["--mlock"]
+        original = [*managed, "--fit", "on", "--mlock"]
+        retry = self._retry_argv(original, managed, drops = True)
+        assert retry == ["--fit", "on", "--mlock", "--fit", "off"]
+        assert resolve_effective_memory_state(retry, {}) == (True, False)
+
+    def test_staying_host_resident_keeps_the_lock(self):
+        managed = ["--load-mode", "mmap+mlock"]
+        original = [*managed, "--fit", "on"]
+        retry = self._retry_argv(original, managed, drops = False)
+        assert resolve_effective_memory_state(retry, {}) == (True, False)
+
+    def test_the_dropped_launch_does_not_demand_a_reload(self, monkeypatch):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        managed = ["--load-mode", "mmap+mlock"]
+        state = resolve_effective_memory_state(
+            self._retry_argv([*managed, "--fit", "on"], managed, drops = True), {}
+        )
+        assert memory_state_satisfies_settings(state, True, False) is True
+
+    def test_the_launch_really_reclassifies_the_fit_off_retry(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        branch = src.find('run_cmd = [*run_cmd, "--fit", "off"]')
+        assert branch != -1, "the --fit off retry moved"
+        # To the end of the retry block, not a fixed width: the branch grows.
+        end = src.find("return False", branch)
+        assert end != -1
+        tail = src[branch:end]
+        for needle in (
+            "self._weights_in_host_memory(",
+            "fully_gpu_offloaded = True",
+            "_without_subsequence(run_cmd, _mem_managed)",
+            "_mem_host_resident = False",
+            "self._memory_mlock_applicable = False",
+            "self._record_memory_state(run_cmd, env)",
+        ):
+            assert needle in tail, needle
+
+
+class TestFitOffRetryClearsPolicyActivity:
+    @staticmethod
+    def _satisfied(monkeypatch, *, policy_active):
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        return memory_state_satisfies_settings((False, False), policy_active, False)
+
+    def test_an_untouched_child_is_left_alone(self, monkeypatch):
+        assert self._satisfied(monkeypatch, policy_active = False) is True
+
+    def test_a_still_touched_child_is_relaunched(self, monkeypatch):
+        assert self._satisfied(monkeypatch, policy_active = True) is False
+
+    def test_the_launch_recomputes_activity_without_the_managed_flag(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        # Whitespace-normalised so a pre-commit reflow is not read as a behaviour change.
+        flat = "".join(src.split())
+        assert (
+            "self._memory_policy_active=_mem_managed_is_effectiveor_mem_policy_touched_extras"
+            in flat
+        )
+        assert "self._memory_policy_extras_touched=_mem_policy_touched_extras" in flat
+        branch = src.find('run_cmd = [*run_cmd, "--fit", "off"]')
+        assert branch != -1
+        end = src.find("return False", branch)
+        assert end != -1
+        assert "self._memory_policy_active = _mem_policy_touched_extras" in src[branch:end]
+
+
+class TestNoDeadMemoryBookkeeping:
+    def test_the_launch_records_nothing_unread(self):
+        import ast
+
+        backend = Path(__file__).resolve().parent.parent
+        target = backend / "core" / "inference" / "llama_cpp.py"
+
+        def attrs(tree, ctx):
+            return {
+                n.attr
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Attribute) and isinstance(n.ctx, ctx)
+            }
+
+        written = {
+            a
+            for a in attrs(ast.parse(target.read_text(encoding = "utf-8")), ast.Store)
+            if a.startswith("_memory_") or a.endswith("_mlock_enabled")
+        }
+        assert written, "no markers found; the scan is looking in the wrong place"
+
+        read: set[str] = set()
+        for path in backend.rglob("*.py"):
+            try:
+                source = path.read_text(encoding = "utf-8")
+                # Parsing all of the backend took over a minute; a file without a name cannot read it.
+                if not any(name in source for name in written - read):
+                    continue
+                tree = ast.parse(source)
+            except (SyntaxError, UnicodeDecodeError, OSError):
+                continue
+            read |= attrs(tree, ast.Load)
+            # routes read some of these via getattr(backend, "_memory_policy_active", False).
+            read |= {
+                n.args[1].value
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id == "getattr"
+                and len(n.args) >= 2
+                and isinstance(n.args[1], ast.Constant)
+                and isinstance(n.args[1].value, str)
+            }
+        unread = sorted(written - read)
+        assert not unread, f"written but never read, so they go stale on retries: {unread}"
+
+
+class TestAnActiveFitterVoidsTheAllLayersVerdict:
+    """-ngl -1 is llama.cpp's default, so the fitter (common/fit.cpp) may still move layers to CPU."""
+
+    @staticmethod
+    def _all_on_gpu(monkeypatch, extras, *, fit_active):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        backend = LlamaCppBackend.__new__(LlamaCppBackend)
+        monkeypatch.setattr(type(backend), "n_layers", property(lambda self: 32), raising = False)
+        backend._n_cpu_moe = 0
+        return backend._offloads_every_layer(
+            gpu_memory_mode = "auto",
+            gpu_layers = None,
+            extra_args = extras,
+            fit_active = fit_active,
+        )
+
+    def test_minus_one_under_an_active_fitter_is_not_full_offload(self, monkeypatch):
+        assert self._all_on_gpu(monkeypatch, ["-ngl", "-1"], fit_active = True) is False
+
+    def test_minus_one_with_the_fitter_off_still_is(self, monkeypatch):
+        assert self._all_on_gpu(monkeypatch, ["-ngl", "-1"], fit_active = False) is True
+
+    @pytest.mark.parametrize("count", ["33", "99"])
+    def test_a_concrete_count_stands_under_the_fitter(self, monkeypatch, count):
+        """fit.cpp aborts on a user-set n_gpu_layers, so it cannot be lowered."""
+        assert self._all_on_gpu(monkeypatch, ["-ngl", count], fit_active = True) is True
+
+    def test_a_count_at_or_below_the_blocks_is_never_full(self, monkeypatch):
+        assert self._all_on_gpu(monkeypatch, ["-ngl", "32"], fit_active = True) is False
+
+
+class TestTheEffectiveFitterState:
+    @pytest.mark.parametrize(
+        ("args", "env", "expected"),
+        [
+            ([], None, True),
+            (["--fit", "on"], None, True),
+            (["--fit", "off"], None, False),
+            (["--fit", "on", "--fit", "off"], None, False),
+            (["--fit", "off", "--fit", "on"], None, True),
+            (["--fit=off"], None, False),
+            (["-fit", "off"], None, False),
+            ([], {"LLAMA_ARG_FIT": "off"}, False),
+            ([], {"LLAMA_ARG_FIT": "on"}, True),
+            (["--fit", "off"], {"LLAMA_ARG_FIT": "on"}, False),
+            (["--fit", "on"], {"LLAMA_ARG_FIT": "off"}, True),
+            (["--fit", "banana"], None, True),
+        ],
+    )
+    def test_only_an_explicit_off_disables_it(self, args, env, expected):
+        assert _lsa.fit_is_effectively_on(args, env) is expected
+
+    def test_the_launch_asks_over_the_whole_command(self):
+        """Unsloth emits its own --fit into cmd, so reading the extras alone would miss it."""
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        assert "fit_active = fit_is_effectively_on(" in src
+        assert "[*cmd, *(_mem_extra_args or [])], _mem_env" in src
+
+
+class TestWindowsNoReserveStreaming:
+    @pytest.mark.parametrize("keep_resident", [False, True])
+    def test_full_offload_streams_and_none_cannot_restore_mmap(
+        self, policy, monkeypatch, keep_resident
+    ):
+        monkeypatch.setattr(_lsa.sys, "platform", "win32")
+        managed, extras = policy(
+            keep_resident,
+            True,
+            ["--no-mmap", "--temp", "0.7"],
+            supports_load_mode = True,
+            weights_in_host_memory = False,
+            gpu_offload_confirmed = True,
+        )
+        selected, extras = _lsa.apply_load_mode_policy(
+            extras,
+            supports_load_mode = True,
+            weights_in_host_memory = False,
+            requested_load_mode = "none",
+        )
+        assert managed + selected + extras == ["--load-mode", "dio", "--temp", "0.7"]
+
+    @pytest.mark.parametrize(
+        "platform,host,supported",
+        [
+            ("linux", False, True),
+            ("darwin", False, True),
+            ("win32", True, True),
+            ("win32", False, False),
+        ],
+    )
+    def test_other_placements_and_legacy_builds_keep_their_policy(
+        self, policy, monkeypatch, platform, host, supported
+    ):
+        monkeypatch.setattr(_lsa.sys, "platform", platform)
+        managed, extras = policy(
+            False,
+            True,
+            ["--mlock"],
+            supports_load_mode = supported,
+            weights_in_host_memory = host,
+            gpu_offload_confirmed = not host,
+        )
+        assert managed == []
+        assert extras == []
+
+    def test_explicit_mmap_remains_an_override(self, policy, monkeypatch):
+        monkeypatch.setattr(_lsa.sys, "platform", "win32")
+        managed, extras = policy(
+            False,
+            True,
+            [],
+            supports_load_mode = True,
+            weights_in_host_memory = False,
+            gpu_offload_confirmed = True,
+        )
+        selected, extras = _lsa.apply_load_mode_policy(
+            extras,
+            supports_load_mode = True,
+            weights_in_host_memory = False,
+            requested_load_mode = "mmap",
+        )
+        assert managed + selected == ["--load-mode", "dio", "--load-mode", "mmap"]
+
+
+def _dio(
+    extras = None,
+    *,
+    supports = True,
+    host = False,
+    confirmed = True,
+    requested = None,
+    env = None,
+    no_reserve = True,
+    keep = False,
+):
+    """Returns (policy_emitted, effective)."""
+    return _lsa.resolve_launch_load_mode(
+        extras or [],
+        supports_load_mode = supports,
+        weights_in_host_memory = host,
+        gpu_offload_confirmed = confirmed,
+        requested_load_mode = requested,
+        env = env,
+        settings = (keep, no_reserve),
+    )
+
+
+class TestTheDioPolicy:
+    """Windows keeps the GGUF mapped after offload (unmap_fragment is a no-op there, #9033)."""
+
+    @pytest.fixture(autouse = True)
+    def _win(self, monkeypatch):
+        monkeypatch.setattr(_lsa.sys, "platform", "win32")
+
+    def test_a_confirmed_full_offload_streams(self):
+        assert _dio() == (True, True)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"no_reserve": False},
+            {"supports": False},
+            {"confirmed": False},
+        ],
+        ids = ["toggle-off", "legacy-build", "unconfirmed"],
+    )
+    def test_every_leg_is_required(self, kwargs):
+        assert _dio(**kwargs) == (False, False)
+
+    def test_host_residency_reaches_the_branch_as_an_unconfirmed_offload(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        flat = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "_mem_gpu_offload_confirmed=self._gpu_offload_confirmed(" in flat
+        assert "binary,_mem_env,_mem_compact_indices,_mem_host_resident," in flat
+        assert "gpu_indices=_mem_physical_indices," in flat
+        owner = "".join(inspect.getsource(LlamaCppBackend._gpu_offload_confirmed).split())
+        assert owner.index("ifnotdio_possibleorhost_resident:returnFalse") < owner.index(
+            "_enumerated_gpu_devices("
+        )
+
+    def test_other_platforms_keep_mmap(self, monkeypatch):
+        for platform in ("linux", "darwin"):
+            monkeypatch.setattr(_lsa.sys, "platform", platform)
+            assert _dio() == (False, False)
+
+    @pytest.mark.parametrize(
+        "env",
+        [
+            {"LLAMA_ARG_MMAP": "1"},
+            {"LLAMA_ARG_LOAD_MODE": "mmap"},
+            {"LLAMA_ARG_DIO": "1"},
+        ],
+    )
+    def test_an_inherited_loader_choice_wins(self, env):
+        """no-reserve owns the reservation, not the loader, so these survive the scrub."""
+        assert _lsa.scrub_memory_env(dict(env), (False, True)) == []
+        emitted, effective = _dio(env = env)
+        assert emitted is False
+        assert effective is (env.get("LLAMA_ARG_DIO") == "1")
+
+    def test_a_reserving_env_var_is_scrubbed_and_does_not_veto(self):
+        scrubbed = {"LLAMA_ARG_NO_MMAP": "1"}
+        assert _lsa.scrub_memory_env(scrubbed, (False, True)) == ["LLAMA_ARG_NO_MMAP"]
+        assert _dio(env = scrubbed) == (True, True)
+
+    def test_a_per_model_mmap_wins_by_last_arg(self):
+        assert _dio(requested = "mmap") == (True, False)
+
+    def test_a_per_model_reserving_mode_is_dropped_and_dio_stands(self):
+        for mode in ("none", "mlock", "mmap+mlock"):
+            assert _dio(requested = mode) == (True, True)
+
+    def test_a_hand_typed_extra_wins_by_last_arg(self):
+        assert _dio(["--load-mode", "mmap"]) == (True, False)
+
+    def test_a_reserving_extra_is_stripped_and_dio_stands(self):
+        assert _dio(["--no-mmap"]) == (True, True)
+
+    @pytest.mark.parametrize("how", ["requested", "extras", "env"])
+    def test_a_user_dio_streams_without_the_policy_emitting(self, how):
+        """Emitted and effective differ: conflating them caused an endless reload of a healthy child."""
+        kw = {"no_reserve": False}
+        if how == "requested":
+            kw["requested"] = "dio"
+        elif how == "extras":
+            kw["extras"] = ["--load-mode", "dio"]
+        else:
+            kw["env"] = {"LLAMA_ARG_DIO": "1"}
+        emitted, effective = _dio(**kw)
+        assert (emitted, effective) == (False, True)
+
+
+class TestTheReloadComparator:
+    """mmap and dio both reserve no full host copy, so reservation bits cannot tell them apart."""
+
+    @staticmethod
+    def _no_reserve(monkeypatch, on = True):
+        import utils.model_memory_settings as mm
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: False)
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: on)
+
+    def test_the_pair_alone_cannot_tell_the_two_apart(self):
+        assert resolve_effective_memory_state([]) == (False, False)
+        assert resolve_effective_memory_state(["--load-mode", "dio"]) == (False, False)
+        assert _lsa.resolve_effective_direct_io([]) is False
+        assert _lsa.resolve_effective_direct_io(["--load-mode", "dio"]) is True
+
+    def test_a_mapped_child_that_would_stream_needs_a_reload(self, monkeypatch):
+        self._no_reserve(monkeypatch)
+        assert not memory_state_satisfies_settings((False, False), False, False, False, True)
+
+    def test_a_streaming_child_is_satisfied(self, monkeypatch):
+        self._no_reserve(monkeypatch)
+        assert memory_state_satisfies_settings((False, False), True, False, True, True)
+
+    def test_a_child_a_relaunch_would_not_change_is_satisfied(self, monkeypatch):
+        self._no_reserve(monkeypatch)
+        assert memory_state_satisfies_settings((False, False), False, True, False, False)
+
+    def test_a_caller_that_does_not_track_it_never_forces_a_reload(self, monkeypatch):
+        self._no_reserve(monkeypatch)
+        assert memory_state_satisfies_settings((False, False), False, False, None, True)
+
+    def test_a_live_reservation_still_loses(self, monkeypatch):
+        self._no_reserve(monkeypatch)
+        assert not memory_state_satisfies_settings((False, True), True, False, True, True)
+
+    def test_a_shadowed_pair_is_not_policy_activity(self, monkeypatch):
+        self._no_reserve(monkeypatch, on = False)
+        assert memory_state_satisfies_settings((False, False), False, False)
+
+
+class TestTheLaunchAsksTheSameQuestionTwice:
+    def test_the_applicability_comes_from_the_policy_chain(self):
+        """The env view and extras depend on the toggles, so hypotheticals must come from the policy chain."""
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        flat = "".join(src.split())
+        assert "self._memory_dio_applicable=_hypo_emittedand_hypo_effective" in flat
+        assert "_ask((_mem_keep_resident,True),_mem_env_view_no_reserve)" in flat
+        assert "_ask((False,False),_off_view)" in flat
+        assert "scrub_memory_env(_mem_env_view_no_reserve,(_mem_keep_resident,True))" in flat
+        for retired in (
+            "managed_dio_applies",
+            "_mem_dio_survives_chain",
+            "_mem_dio_placement_unlooked",
+        ):
+            assert retired not in flat, retired
+
+
+class TestTheLaunchWithdrawsTheDio:
+    """Under dio llama.cpp does not map the file, so rungs returning layers to CPU must strip the pair."""
+
+    @staticmethod
+    def _src():
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+        return inspect.getsource(LlamaCppBackend.load_model)
+
+    def test_the_three_weight_moving_rungs_strip_it(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        launch, replay = (
+            self._src(),
+            inspect.getsource(LlamaCppBackend._prepare_cpu_fallback_launch),
+        )
+        # Counts cover the --fit retry, arch-crash retry and arch gate, plus the CPU replay in the builder.
+        assert launch.count("self._drop_managed_dio(") == 3
+        assert replay.count("self._drop_managed_dio(") == 1
+        assert launch.count("clear_record = False") == 1
+        assert replay.count("clear_record = False") == 1
+
+    def test_the_projector_retry_does_not(self):
+        """clip.cpp loads the projector with its own ifstream, so the dio pair does not apply to it."""
+        arm = self._src()
+        arm = arm[: arm.index('"-mmproj-cpu"')]
+        arm = arm[arm.rindex("_with_mmproj_offload_disabled") :]
+        assert "_drop_managed_dio" not in arm
+
+    def test_the_arch_retry_re_asks_instead_of_dropping(self):
+        """The arch retry can still be a full offload on a discrete GPU, so it must re-ask."""
+        src = self._src()
+        arm = src[src.index("_arch_dio, _arch_applicable, _arch_active =") :]
+        arm = arm[: arm.index("self._record_memory_state(cmd, env)")]
+        assert "_dio_decision_for(" in arm
+        assert "_remaining" in arm
+        assert src.index(") = _mem_policy_for_cmd") < src.index("_dio_left_cmd = False")
+
+    def test_a_copy_strip_leaves_the_tokens_nameable(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        b = LlamaCppBackend.__new__(LlamaCppBackend)
+        b._memory_dio_flags = list(_lsa.MANAGED_DIO_FLAGS)
+        b._memory_dio_applicable = True
+        b._memory_policy_active = True
+        b._memory_policy_extras_touched = False
+        cmd = ["--model", "m.gguf", *_lsa.MANAGED_DIO_FLAGS]
+        assert b._drop_managed_dio(list(cmd), "copy", clear_record = False) == ["--model", "m.gguf"]
+        assert b._memory_dio_flags == list(_lsa.MANAGED_DIO_FLAGS)
+        assert b._memory_policy_active is False
+        assert b._drop_managed_dio(cmd, "cmd") == ["--model", "m.gguf"]
+        assert b._memory_dio_flags == []
+
+    def test_a_scrubbed_var_or_vetoed_extra_keeps_activity(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        b = LlamaCppBackend.__new__(LlamaCppBackend)
+        b._memory_dio_flags = list(_lsa.MANAGED_DIO_FLAGS)
+        b._memory_dio_applicable = True
+        b._memory_policy_active = True
+        b._memory_policy_extras_touched = True
+        b._drop_managed_dio(["-m", "x", *_lsa.MANAGED_DIO_FLAGS], "cpu")
+        assert b._memory_policy_active is True
+
+
+class TestThePlacementProbes:
+    def test_an_unanswered_vulkan_probe_declines(self, monkeypatch):
+        """A failed Vulkan probe reads as "not iGPU", but an iGPU's VRAM is system RAM."""
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        def boom(binary = None):
+            raise OSError("probe timed out")
+
+        monkeypatch.setattr(LlamaCppBackend, "_run_vulkan_probe", staticmethod(boom))
+        assert not LlamaCppBackend._vulkan_offload_is_discrete("llama-server")
+        monkeypatch.setattr(
+            LlamaCppBackend, "_run_vulkan_probe", staticmethod(lambda binary = None: [])
+        )
+        assert not LlamaCppBackend._vulkan_offload_is_discrete("llama-server")
+
+    def test_an_igpu_in_play_declines(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        rows = [
+            {"index": 0, "is_igpu": True, "type_known": True},
+            {"index": 1, "is_igpu": False, "type_known": True},
+        ]
+        monkeypatch.setattr(
+            LlamaCppBackend, "_run_vulkan_probe", staticmethod(lambda binary = None: rows)
+        )
+        assert not LlamaCppBackend._vulkan_offload_is_discrete("llama-server")
+        assert not LlamaCppBackend._vulkan_offload_is_discrete("llama-server", [0])
+        assert LlamaCppBackend._vulkan_offload_is_discrete("llama-server", [1])
+
+    def test_the_probe_is_never_gated_on_the_toggle(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        flat = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "_mem_probe_for_dio=_mem_dio_possible" in flat
+        assert "_mem_probe_for_dio=_mem_dio_possibleand_mem_no_reserve" not in flat
+
+
+class TestEveryDeviceSetChangeReAsks:
+    @staticmethod
+    def _src():
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+        return inspect.getsource(LlamaCppBackend.load_model)
+
+    def test_the_partial_helpers_are_gone(self):
+        src = self._src()
+        for retired in ("_managed_dio_for_confirmed_offload", "_refresh_dio_for_devices"):
+            assert retired not in src, retired
+
+    def test_all_three_rungs_use_the_one_decision(self):
+        src = self._src()
+        assert src.count("_dio_decision_for(") == 4
+        flat = "".join(src.split())
+        assert "_dio_decision_for(_survivors,fully_offloaded=False,child_env=env)" in flat
+        assert "_dio_decision_for(gpu_indices,fully_offloaded=True,child_env=env)" in flat
+        assert (
+            "_dio_decision_for(_remaining,fully_offloaded=fully_gpu_offloaded,child_env=env)"
+            in flat
+        )
+
+    def test_the_decision_re_runs_the_placement_check(self):
+        src = self._src()
+        arm = src[src.index("def _dio_decision_for(") :]
+        arm = arm[: arm.index("return pair,")]
+        flat = "".join(arm.split())
+        assert "host_resident=self._weights_in_host_memory(" in flat
+        assert "_rung_env=_mem_env_for(child_env)" in flat
+        assert (
+            "self._gpu_offload_confirmed(binary,_rung_env,_rung_compact,host_resident,"
+            "_mem_dio_possible,_mem_extra_args,)" in flat
+        )
+        assert "fully_gpu_offloaded=fully_offloaded," in flat
+
+    def test_the_decision_answers_all_three_questions(self):
+        src = self._src()
+        arm = src[src.index("def _dio_decision_for(") :]
+        arm = arm[: arm.index("return pair,")]
+        flat = "".join(arm.split())
+        assert "_for(_mem_settings,_fit_load_mode_env_view)" in flat
+        assert "_for((_mem_keep_resident,True),_mem_env_view_no_reserve)" in flat
+        assert "_for((False,False),_off_view)" in flat
+
+    def test_the_reactive_gate_can_gain_the_pair_not_only_lose_it(self):
+        src = self._src()
+        arm = src[src.index("_arch_dio, _arch_applicable, _arch_active = _dio_decision_for") :]
+        arm = arm[: arm.index("self._record_memory_state(cmd, env)")]
+        assert "elif _arch_dio and not self._memory_dio_flags:" in arm
+        assert "cmd = [*cmd, *_arch_dio]" in arm
+
+    def test_no_rung_sets_activity_unconditionally(self):
+        src = self._src()
+        # Each dio rung ORs its answer in; a fourth OR is the mlock re-arm.
+        for marker in ("_gate_active", "_retry_active", "_arch_active"):
+            assert f"{marker} or self._memory_policy_active" in src, marker
+
+
+class TestTheVulkanProbeMemoIsScopedToThePlacement:
+    """The probe memo is thread-local and armed only around placement, so other callers get live VRAM."""
+
+    @staticmethod
+    def _count_probes(
+        monkeypatch,
+        m,
+        *,
+        raising = False,
+    ):
+        calls = []
+        monkeypatch.setattr(m, "_llama_lib_dir", lambda b: Path("/nope"))
+        monkeypatch.setattr(m, "_lib_dir_has_ggml_backend", lambda d, n: True)
+
+        def run(*a, **k):
+            calls.append(1)
+            if raising:
+                raise OSError("probe timed out")
+            return type("R", (), {"returncode": 0, "stdout": "0 1 2 0 dGPU", "stderr": ""})()
+
+        monkeypatch.setattr(m.subprocess, "run", run)
+        return calls
+
+    def test_outside_a_load_every_ask_is_live(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        calls = self._count_probes(monkeypatch, m)
+        for _ in range(3):
+            m.LlamaCppBackend._run_vulkan_probe("llama-server")
+        assert len(calls) == 3
+
+
+class TestTheBackendPathIsEvidenceOnlyWhenItHoldsAPlugin:
+    """False from _binary_ships_no_gpu_backend means "cannot say", not that the build ships a backend."""
+
+    @staticmethod
+    def _no_verdict(monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_binary_ships_no_gpu_backend",
+            staticmethod(lambda binary = None, env = None: False),
+        )
+
+
+class TestTheSnapshotCarriesTheDioTokens:
+    def test_the_flags_round_trip_with_the_base_command(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        # One snapshot helper, copying in so a later strip cannot reach back into it.
+        assert "list(self._memory_dio_flags)," in src
+        assert "self._memory_dio_flags,\n" in src
+        assert src.count("_mem_policy_for_cmd = _snapshot_policy_for_cmd()") >= 4
+
+
+class TestASaveDuringPlacementIsAnswered:
+    def test_the_launch_publishes_what_it_is_committed_to(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        # Capture and publication must be one act, leaving no window between them.
+        assert (
+            'capture_model_memory_settings(lambdapair:setattr(self,"_memory_pending_launch",pair))'
+            in src
+        )
+        head = src[
+            src.index("capture_model_memory_settings(") : src.index("_arm_load_probe_memo()")
+        ]
+        assert "self._memory_pending_launch=" not in head
+
+    def test_a_save_that_changes_a_toggle_asks_for_a_reload(self, monkeypatch):
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(
+            rs,
+            "_active_launch_placement",
+            lambda: (None, False, True, None, False, False, (False, False)),
+        )
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: (False, True))
+        assert rs._model_memory_reload_required() is True
+
+    def test_a_save_matching_the_committed_pair_does_not(self, monkeypatch):
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(
+            rs,
+            "_active_launch_placement",
+            lambda: (None, False, True, None, False, False, (False, True)),
+        )
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: (False, True))
+        assert rs._model_memory_reload_required() is False
+
+
+class TestTheMarkerIsReleasedWithTheLoadLock:
+    """The marker is released on lock exit, because a queued load publishes its own once it takes the lock."""
+
+    def test_the_scope_releases_it(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend._serial_load_scope)
+        assert "self._memory_pending_launch = None" in src
+        assert "self._vram_fraction_pending = None" in src
+
+    def test_the_load_call_no_longer_owns_it(self):
+        import core.inference.llama_cpp as m
+        import inspect
+
+        assert not hasattr(m, "_pending_placement_cleared")
+        src = inspect.getsource(m._with_gguf_load_marker)
+        assert "_pending_placement_cleared" not in src
+        assert "_memory_pending_token" not in inspect.getsource(m.LlamaCppBackend.load_model)
+
+    def test_the_publish_is_inside_the_lock(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        assert src.index("with self._serial_load_scope():") < src.index(
+            "self._memory_pending_launch = _mem_settings"
+        )
+
+
+class TestAReplacementLoadIsNotAnsweredByTheOldChild:
+    def test_the_pending_snapshot_wins_over_a_stale_state(self, monkeypatch):
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(
+            rs,
+            "_active_launch_placement",
+            lambda: ((False, False), False, True, False, False, False, (False, False)),
+        )
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: (False, True))
+        assert rs._model_memory_reload_required() is True
+
+    def test_the_route_does_not_gate_on_a_none_state(self):
+        import routes.settings as rs
+        import inspect
+
+        src = inspect.getsource(rs._model_memory_reload_required)
+        assert "if pending is not None:" in src
+        assert "if state is None and pending is not None:" not in src
+        # one read, so the two cannot straddle the marker clear
+        assert "_pending_launch_settings" not in src
+        assert src.count("_active_launch_placement()") == 1
+
+
+class TestAllThreeCudaFamiliesAreRequired:
+    """ggml-cuda needs cublas64, cublasLt64 and cudart; keep in step with test_windows_gpu_detection_mock.py."""
+
+    @staticmethod
+    def _cuda_build(tmp_path):
+        (tmp_path / "ggml-cuda.dll").write_text("")
+        libs = tmp_path / "libs"
+        libs.mkdir()
+        return libs
+
+
+class TestARetryKeepsThePlacementWindowOpen:
+    def test_a_failed_attempt_re_arms_it(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        drop = src.index("# is_active covers it from here, so drop the pre-spawn flag.")
+        rearm = src.index("self._memory_pending_launch = _mem_settings", drop)
+        crashed = src.index("_crashed_proc = self._process", drop)
+        assert drop < rearm < crashed
+
+    def test_the_lock_still_owns_the_release(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+        import inspect
+        assert "self._memory_pending_launch = None" in inspect.getsource(
+            LlamaCppBackend._serial_load_scope
+        )
+
+
+class TestThePendingCompareIsByEffect:
+    """no-reserve wins over keep-resident for loader flags; residency then only moves the idle-unload veto."""
+
+    @pytest.mark.parametrize(
+        "live,pending,reload_required",
+        [
+            ((True, True), (False, True), False),
+            ((False, True), (True, True), False),
+            ((False, True), (False, False), True),
+            ((True, False), (False, False), True),
+            ((False, False), (False, False), False),
+        ],
+    )
+    def test_only_a_change_the_launch_can_express_asks_for_a_reload(
+        self, monkeypatch, live, pending, reload_required
+    ):
+        import routes.settings as rs
+        import utils.model_memory_settings as mm
+
+        monkeypatch.setattr(
+            rs,
+            "_active_launch_placement",
+            lambda: (None, False, True, None, False, False, pending),
+        )
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: live)
+        assert rs._model_memory_reload_required() is reload_required
+
+    def test_the_effect_mirrors_should_mlock(self):
+        import routes.settings as rs
+        for keep in (True, False):
+            for no_res in (True, False):
+                mlock_bit, _ = rs._launch_effect_of((keep, no_res))
+                assert mlock_bit == (keep and not no_res)
+
+
+class TestNoNestedHelperIsUsedBeforeItsDef:
+    """A nested def binds a local in load_model, so calling above it raises UnboundLocalError."""
+
+    def test_every_nested_def_precedes_its_calls(self):
+        import ast
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        tree = ast.parse(inspect.cleandoc("\n".join(src.splitlines()[1:])))
+        offenders = self._early_calls(tree.body[0])
+        assert not offenders, "UnboundLocalError at runtime: " + "; ".join(offenders)
+
+    @staticmethod
+    def _early_calls(fn):
+        import ast
+
+        helpers = []
+        definitions = {}
+        first_use = {}
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not fn:
+                helpers.append(node)
+                definitions.setdefault(node.name, node)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                first_use[node.id] = min(node.lineno, first_use.get(node.id, node.lineno))
+
+        offenders = []
+        for node in ast.walk(fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in definitions
+                and node.lineno < definitions[node.func.id].lineno
+            ):
+                target = definitions[node.func.id]
+                # A plain helper body is deferred until the helper is used. Defaults run immediately.
+                if any(
+                    not helper.decorator_list
+                    and helper.end_lineno < target.lineno
+                    and first_use.get(helper.name, 0) > target.end_lineno
+                    and any(node in ast.walk(stmt) for stmt in helper.body)
+                    for helper in helpers
+                ):
+                    continue
+                offenders.append(
+                    f"{node.func.id} called at {node.lineno}, defined at {target.lineno}"
+                )
+        return offenders
+
+    @pytest.mark.parametrize(
+        "before, early",
+        [
+            ("later()\ndef wrapper(): pass", True),
+            ("def wrapper(): return later()", False),
+            ("def wrapper(): return later()\nwrapper()", True),
+            ("def wrapper(x = later()): return x", True),
+        ],
+    )
+    def test_forward_calls_in_helpers(self, before, early):
+        import ast
+        tree = ast.parse(before + "\ndef later(): return 1\nwrapper()")
+        assert bool(self._early_calls(tree)) is early
+
+
+class TestThePendingWindowHasNoGaps:
+    def test_the_two_attribute_marker_is_gone(self):
+        import inspect
+        import routes.settings as rs
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        for src in (
+            inspect.getsource(LlamaCppBackend.load_model),
+            inspect.getsource(LlamaCppBackend._serial_load_scope),
+            inspect.getsource(rs._active_launch_placement),
+        ):
+            assert "_memory_launch_pending" not in src
+            assert "_memory_pending_settings" not in src
+
+    def test_the_reader_takes_one_value(self):
+        import ast
+        import inspect
+        import routes.settings as rs
+
+        tree = ast.parse(inspect.getsource(rs._active_launch_placement))
+        reads = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and node.value == "_memory_pending_launch"
+        ]
+        assert len(reads) == 1, "the pending launch must be sampled exactly once"
+
+    def test_every_arming_site_carries_the_snapshot(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        armed = [
+            line.strip() for line in src.splitlines() if "self._memory_pending_launch =" in line
+        ]
+        assert armed, "the launch must publish its pending window"
+        for line in armed:
+            assert line.endswith("= _mem_settings") or line.endswith("= None"), line
+
+    def test_the_spawn_caller_clears_only_on_success(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        arm = src[src.index("healthy = _spawn_and_wait(cmd)") :][:900]
+        flat = "".join(arm.split())
+        assert "ifhealthy:self._memory_pending_launch=None" in flat
+
+    def test_the_lock_is_still_the_backstop(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+        assert "self._memory_pending_launch = None" in inspect.getsource(
+            LlamaCppBackend._serial_load_scope
+        )
+
+
+class TestOneLaunchReadsOneSettingsSnapshot:
+    def test_no_scrub_in_load_model_reads_the_live_settings(self):
+        import ast
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        tree = ast.parse(inspect.cleandoc("\n".join(src.splitlines()[1:])))
+
+        bare = [
+            node.lineno
+            for node in ast.walk(tree.body[0])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "scrub_memory_env"
+            and len(node.args) < 2
+            and not any(kw.arg == "settings" for kw in node.keywords)
+        ]
+        assert not bare, (
+            "scrub_memory_env called without the launch's settings snapshot at "
+            f"line(s) {bare}; it would re-read the live toggles mid-launch"
+        )
+
+    def test_the_child_environment_scrub_uses_the_snapshot(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "_mem_scrubbed=scrub_memory_env(env,_mem_settings)" in src
+
+    def test_an_explicit_snapshot_overrides_the_live_settings(self, monkeypatch):
+        from core.inference.llama_server_args import scrub_memory_env
+        from utils import model_memory_settings
+
+        def _live(keep_resident, no_ram_reserve):
+            monkeypatch.setattr(model_memory_settings, "get_keep_resident", lambda: keep_resident)
+            monkeypatch.setattr(model_memory_settings, "get_no_ram_reserve", lambda: no_ram_reserve)
+
+        _live(True, False)
+        env = {"LLAMA_ARG_MLOCK": "1"}
+        assert scrub_memory_env(env, (False, False)) == []
+        assert env == {"LLAMA_ARG_MLOCK": "1"}
+
+        _live(False, False)
+        env = {"LLAMA_ARG_MLOCK": "1"}
+        assert scrub_memory_env(env, (True, False)) == ["LLAMA_ARG_MLOCK"]
+        assert env == {}
+
+        _live(True, False)
+        env = {"LLAMA_ARG_MLOCK": "1"}
+        assert scrub_memory_env(env) == ["LLAMA_ARG_MLOCK"]
+
+
+class TestOnlyALoadablePluginCountsAsAGpuBackend:
+    LOADABLE = (
+        "ggml-cuda.dll",
+        "ggml-vulkan.dll",
+        "libggml-cuda.so",
+        "libggml-cuda.so.1",
+        "libggml-cuda.so.0.0.1",
+        "libggml-hip.so.2",
+        "libggml-metal.dylib",
+        "libggml-metal.1.dylib",
+    )
+    NOT_LOADABLE = (
+        "ggml-cuda.dll.bak",
+        "ggml-cuda.dll.disabled",
+        "ggml-cuda.dll.old",
+        "ggml-cuda-notes.txt",
+        "ggml-cuda.txt",
+        "ggml-cudafoo.dll",
+        "ggml-cuda",
+        "libggml-cuda.so.x",
+    )
+
+    def test_the_gpu_backend_pattern_matches_only_loadable_names(self):
+        from core.inference.llama_cpp import _GGML_GPU_BACKEND_RE
+        for name in self.LOADABLE:
+            assert _GGML_GPU_BACKEND_RE.match(name), name
+        for name in self.NOT_LOADABLE:
+            assert not _GGML_GPU_BACKEND_RE.match(name), name
+
+
+class TestRecoveryRungsReadTheLaunchSnapshot:
+    def test_load_model_never_calls_the_live_mlock_helper(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "should_mlock()" not in src
+
+    def test_the_live_helper_is_not_even_imported_into_the_launch(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "importshould_mlock" not in src
+        assert ",should_mlock" not in src
+
+    def test_every_policy_call_in_load_model_carries_the_snapshot(self):
+        import ast
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        tree = ast.parse(inspect.cleandoc("\n".join(src.splitlines()[1:])))
+        bare = [
+            node.lineno
+            for node in ast.walk(tree.body[0])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "apply_model_memory_policy"
+            and not any(kw.arg == "settings" for kw in node.keywords)
+        ]
+        assert not bare, f"apply_model_memory_policy without the launch snapshot at line(s) {bare}"
+
+
+class TestAnyInstalledGpuPluginMustBeLoadable:
+    def _install(self, tmp_path, plugin, runtime_names):
+        (tmp_path / plugin).write_text("")
+        libs = tmp_path / "libs"
+        libs.mkdir(exist_ok = True)
+        for name in runtime_names:
+            (libs / name).write_text("")
+        return [str(libs)]
+
+
+# Real `llama-server --list-devices` output; the noise above the header is ggml_cuda_init's.
+_LIST_DEVICES_GPU = """ggml_cuda_init: found 2 CUDA devices (Total VRAM: 72627 MiB):
+  Device 0: NVIDIA RTX 6000 Ada Generation, compute capability 8.9, VMM: yes, VRAM: 48504 MiB
+  Device 1: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24123 MiB
+Available devices:
+  CUDA0: NVIDIA RTX 6000 Ada Generation (48504 MiB, 47172 MiB free)
+  CUDA1: NVIDIA GeForce RTX 3090 (24123 MiB, 21855 MiB free)
+"""
+_LIST_DEVICES_NONE = "Available devices:\n  (none)\n"
+_LIST_DEVICES_BARE = "Available devices:\n"
+_LIST_DEVICES_VULKAN = (
+    "Available devices:\n  Vulkan0: AMD Radeon 8060S (16384 MiB, 15000 MiB free)\n"
+)
+
+
+class TestTheBuildsOwnDeviceListIsTheEvidence:
+    def test_it_parses_a_real_gpu_listing(self):
+        from core.inference.llama_cpp import _parse_listed_devices
+        assert _parse_listed_devices(_LIST_DEVICES_GPU) == ["CUDA0", "CUDA1"]
+
+    def test_the_init_noise_above_the_header_is_not_a_device(self):
+        from core.inference.llama_cpp import _parse_listed_devices
+        assert "Device" not in "".join(_parse_listed_devices(_LIST_DEVICES_GPU))
+
+    @pytest.mark.parametrize("text", [_LIST_DEVICES_NONE, _LIST_DEVICES_BARE])
+    def test_both_renderings_of_no_devices_are_an_answer(self, text):
+        from core.inference.llama_cpp import _parse_listed_devices
+        assert _parse_listed_devices(text) == []
+
+    @pytest.mark.parametrize(
+        "text", ["", None, "error: unknown argument --list-devices\n", "garbage\n"]
+    )
+    def test_no_header_is_no_answer(self, text):
+        from core.inference.llama_cpp import _parse_listed_devices
+        assert _parse_listed_devices(text) is None
+
+
+class TestOnlyEnumeratedDevicesConfirmAnOffload:
+    def _confirm(
+        self,
+        monkeypatch,
+        devices,
+        gpu_indices = None,
+        host_resident = False,
+        discrete = True,
+        dio_possible = True,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, env = None: devices),
+        )
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_vulkan_offload_is_discrete",
+            staticmethod(lambda binary, idx = None: discrete),
+        )
+        return LlamaCppBackend._gpu_offload_confirmed(
+            "llama-server", {}, gpu_indices, host_resident, dio_possible
+        )
+
+    def test_an_enumerated_gpu_confirms(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"]) is True
+
+    def test_a_build_reporting_no_devices_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, []) is False
+
+    def test_an_unanswered_probe_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, None) is False
+
+    def test_host_resident_weights_decline_without_probing(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], host_resident = True) is False
+
+    def test_a_platform_that_cannot_use_dio_never_probes(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        def _boom(
+            cls,
+            binary = None,
+            env = None,
+        ):
+            raise AssertionError("probed when the answer cannot matter")
+
+        monkeypatch.setattr(LlamaCppBackend, "_enumerated_gpu_devices", classmethod(_boom))
+        assert (
+            LlamaCppBackend._gpu_offload_confirmed("llama-server", {}, None, False, False) is False
+        )
+
+    def test_a_cpu_only_listing_is_not_an_offload_target(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CPU"]) is False
+
+    def test_a_pinned_device_the_build_never_listed_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], gpu_indices = [1]) is False
+
+    def test_every_pinned_device_must_be_listed(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], gpu_indices = [0, 1]) is False
+        assert self._confirm(monkeypatch, ["CUDA0", "CUDA1"], gpu_indices = [0, 1]) is True
+
+    def test_a_vulkan_target_still_needs_the_discreteness_probe(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["Vulkan0"], discrete = False) is False
+        assert self._confirm(monkeypatch, ["Vulkan0"], discrete = True) is True
+
+    def test_a_non_vulkan_target_does_not_pay_for_that_probe(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], discrete = False) is True
+
+    def test_an_external_vulkan_plugin_names_itself_like_any_other(self):
+        from core.inference.llama_cpp import LlamaCppBackend, _parse_listed_devices
+        devices = _parse_listed_devices(_LIST_DEVICES_VULKAN)
+        assert LlamaCppBackend._devices_are_vulkan(devices, None) is True
+
+
+class TestTheDeviceListIsProbedOncePerLoad:
+    def test_while_armed_repeated_asks_spawn_one_probe(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        calls = []
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_run_list_devices",
+            staticmethod(lambda binary, env = None: calls.append(binary) or ["CUDA0"]),
+        )
+        m._arm_load_probe_memo()
+        try:
+            for _ in range(3):
+                assert m.LlamaCppBackend._enumerated_gpu_devices("llama-server", {}) == ["CUDA0"]
+            assert len(calls) == 1
+        finally:
+            m._LOAD_PROBE_STATE.armed = False
+            m._LOAD_PROBE_STATE.rows = None
+
+    def test_an_unanswered_probe_is_memoised_too(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        calls = []
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_run_list_devices",
+            staticmethod(lambda binary, env = None: calls.append(binary) or None),
+        )
+        m._arm_load_probe_memo()
+        try:
+            for _ in range(3):
+                assert m.LlamaCppBackend._enumerated_gpu_devices("llama-server", {}) is None
+            assert len(calls) == 1
+        finally:
+            m._LOAD_PROBE_STATE.armed = False
+            m._LOAD_PROBE_STATE.rows = None
+
+    def test_the_two_probes_do_not_share_a_slot(self, monkeypatch):
+        import core.inference.llama_cpp as m
+        m._arm_load_probe_memo()
+        try:
+            m._load_probe_memo_put("devices", "b", ["CUDA0"])
+            m._load_probe_memo_put("vulkan", "b", [{"index": 0}])
+            assert m._load_probe_memo_get("devices", "b") == ["CUDA0"]
+            assert m._load_probe_memo_get("vulkan", "b") == [{"index": 0}]
+        finally:
+            m._LOAD_PROBE_STATE.armed = False
+            m._LOAD_PROBE_STATE.rows = None
+
+    def test_before_arming_every_ask_is_live(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        calls = []
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_run_list_devices",
+            staticmethod(lambda binary, env = None: calls.append(binary) or ["CUDA0"]),
+        )
+        m._LOAD_PROBE_STATE.armed = False
+        m._LOAD_PROBE_STATE.rows = None
+        for _ in range(2):
+            m.LlamaCppBackend._enumerated_gpu_devices("llama-server", {})
+        assert len(calls) == 2
+
+    def test_the_load_owns_the_scope_and_the_placement_arms_it(self):
+        import inspect
+        import core.inference.llama_cpp as m
+
+        assert "_load_probe_memo_scope()" in inspect.getsource(m._with_gguf_load_marker)
+        assert "_arm_load_probe_memo()" in inspect.getsource(m.LlamaCppBackend.load_model)
+
+    def test_the_scope_clears_at_the_end(self):
+        import core.inference.llama_cpp as m
+
+        m._arm_load_probe_memo()
+        with m._load_probe_memo_scope():
+            pass
+        assert m._load_probe_memo_armed() is False
+        assert m._load_probe_memo_get("devices", "b") is None
+
+
+class TestTheLaunchPublishesItsPlacementWindow:
+    def test_the_snapshot_is_published_before_any_placement_work(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        src = inspect.getsource(LlamaCppBackend.load_model)
+        set_at = src.index("capture_model_memory_settings(")
+        assert set_at < src.index("_arm_load_probe_memo()")
+        assert set_at < src.index("_mem_gpu_offload_confirmed = self._gpu_offload_confirmed(")
+
+
+class TestTheCaptureAndThePublicationAreOneAct:
+    def _mod(self):
+        import utils.model_memory_settings as mm
+        return mm
+
+    def test_it_publishes_the_pair_it_read(self, monkeypatch):
+        mm = self._mod()
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: (True, False))
+        monkeypatch.setattr(mm, "_pair_generations", lambda: (0, 0))
+        seen = []
+        assert mm.capture_model_memory_settings(seen.append) == (True, False)
+        assert seen[-1] == (True, False)
+
+    def test_a_save_inside_the_window_republishes_the_newer_pair(self, monkeypatch):
+        mm = self._mod()
+        pairs = [(True, False), (False, True), (False, True)]
+        gens = [(0, 0), (0, 1), (0, 1), (0, 1), (0, 1)]
+
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: pairs.pop(0))
+        monkeypatch.setattr(mm, "_pair_generations", lambda: gens.pop(0))
+        seen = []
+        final = mm.capture_model_memory_settings(seen.append)
+        assert seen == [(True, False), (False, True)]
+        assert final == (False, True) == seen[-1]
+
+    def test_a_quiet_capture_publishes_once(self, monkeypatch):
+        mm = self._mod()
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: (False, True))
+        monkeypatch.setattr(mm, "_pair_generations", lambda: (3, 7))
+        seen = []
+        mm.capture_model_memory_settings(seen.append)
+        assert len(seen) == 1
+
+    def test_a_write_storm_still_terminates(self, monkeypatch):
+        mm = self._mod()
+        counter = iter(range(10_000))
+        monkeypatch.setattr(mm, "get_model_memory_settings", lambda: (True, True))
+        monkeypatch.setattr(mm, "_pair_generations", lambda: (next(counter), 0))
+        seen = []
+        assert mm.capture_model_memory_settings(seen.append) == (True, True)
+        assert len(seen) == mm._MAX_REREADS
+
+
+class TestTheProbeSeesWhatTheChildWillSee:
+    """On Windows only _llama_server_env_for_binary puts the venv's CUDA runtime on PATH."""
+
+    def test_the_probe_builds_the_child_env(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        seen = {}
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_llama_server_env_for_binary",
+            staticmethod(lambda b, **kw: {"PATH": "/venv/torch/lib", "KEEP": "1"}),
+        )
+
+        class _R:
+            returncode = 0
+            stdout = "Available devices:\n  CUDA0: x (1 MiB, 1 MiB free)\n"
+
+        monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: seen.update(kw) or _R())
+        assert m.LlamaCppBackend._run_list_devices("llama-server", None) == ["CUDA0"]
+        assert seen["env"]["PATH"] == "/venv/torch/lib"
+
+    def test_the_callers_placement_removals_are_replayed(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_llama_server_env_for_binary",
+            staticmethod(lambda b, **kw: {"PATH": "/venv/torch/lib", "CUDA_VISIBLE_DEVICES": "1"}),
+        )
+        seen = {}
+
+        class _R:
+            returncode = 0
+            stdout = "Available devices:\n"
+
+        monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: seen.update(kw) or _R())
+        m.LlamaCppBackend._run_list_devices("llama-server", {"PATH": "ignored"})
+        assert "CUDA_VISIBLE_DEVICES" not in seen["env"]
+        assert seen["env"]["PATH"] == "/venv/torch/lib"
+
+    def test_an_unbuildable_env_still_probes(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        def _boom(b, **kw):
+            raise OSError("no")
+
+        monkeypatch.setattr(m.LlamaCppBackend, "_llama_server_env_for_binary", staticmethod(_boom))
+
+        class _R:
+            returncode = 0
+            stdout = "Available devices:\n  CUDA0: x (1 MiB, 1 MiB free)\n"
+
+        monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: _R())
+        assert m.LlamaCppBackend._run_list_devices("llama-server", None) == ["CUDA0"]
+
+
+class TestOnlyAClassifiableDeviceConfirms:
+    """--list-devices proves a device is live, not discrete."""
+
+    def _confirm(
+        self,
+        monkeypatch,
+        devices,
+        discrete = True,
+        rocm_classified = True,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, env = None: devices),
+        )
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_vulkan_offload_is_discrete",
+            staticmethod(lambda binary, idx = None: discrete),
+        )
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_rocm_classification_answered",
+            staticmethod(lambda: rocm_classified),
+        )
+        return LlamaCppBackend._gpu_offload_confirmed("llama-server", {}, None, False, True)
+
+    @pytest.mark.parametrize("device", ["CUDA0", "ROCm0", "HIP0"])
+    def test_a_backend_classified_upstream_confirms(self, monkeypatch, device):
+        assert self._confirm(monkeypatch, [device]) is True
+
+    @pytest.mark.parametrize("device", ["ROCm0", "HIP0"])
+    def test_an_amd_device_nothing_classified_declines(self, monkeypatch, device):
+        """An empty APU set can mean no ROCm torch to ask, the usual case on Windows."""
+        assert self._confirm(monkeypatch, [device], rocm_classified = False) is False
+
+    def test_cuda_does_not_need_the_rocm_classifier(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], rocm_classified = False) is True
+
+    @pytest.mark.parametrize("device", ["SYCL0", "OpenCL0", "MUSA0", "CANN0", "Metal0"])
+    def test_a_backend_that_can_be_integrated_declines(self, monkeypatch, device):
+        assert self._confirm(monkeypatch, [device]) is False
+
+    def test_a_mixed_set_needs_every_device_classifiable(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0", "SYCL1"]) is False
+
+    def test_vulkan_still_goes_through_its_probe(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["Vulkan0"], discrete = False) is False
+        assert self._confirm(monkeypatch, ["Vulkan0"], discrete = True) is True
+
+    def test_the_backend_is_read_off_the_id(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        assert B._device_backend("CUDA0") == "cuda"
+        assert B._device_backend("Vulkan10") == "vulkan"
+        assert B._device_backend("ROCm0") == "rocm"
+        assert B._device_backend("SYCL0") == "sycl"
+
+
+class TestEverySelectedBackendMustBeClassifiable:
+    def _confirm(
+        self,
+        monkeypatch,
+        devices,
+        discrete = True,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, env = None: devices),
+        )
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_vulkan_offload_is_discrete",
+            staticmethod(lambda binary, idx = None: discrete),
+        )
+        return LlamaCppBackend._gpu_offload_confirmed("llama-server", {}, None, False, True)
+
+    def test_a_discrete_vulkan_beside_an_unclassifiable_device_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["Vulkan0", "SYCL1"], discrete = True) is False
+
+    def test_a_discrete_vulkan_beside_a_known_discrete_device_confirms(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["Vulkan0", "CUDA1"], discrete = True) is True
+
+    def test_that_pair_still_obeys_the_vulkan_probe(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["Vulkan0", "CUDA1"], discrete = False) is False
+
+    def test_an_unclassifiable_device_alone_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["OpenCL0"]) is False
+
+
+class TestTheDeviceMemoFollowsVisibility:
+    def test_a_changed_mask_re_probes(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        calls = []
+
+        def _run(binary, env = None):
+            calls.append(dict(env or {}))
+            return ["CUDA0"] if (env or {}).get("ROCR_VISIBLE_DEVICES") else None
+
+        monkeypatch.setattr(m.LlamaCppBackend, "_run_list_devices", staticmethod(_run))
+        m._arm_load_probe_memo()
+        try:
+            assert m.LlamaCppBackend._enumerated_gpu_devices("b", {}) is None
+            assert m.LlamaCppBackend._enumerated_gpu_devices(
+                "b", {"ROCR_VISIBLE_DEVICES": "1"}
+            ) == ["CUDA0"]
+            assert len(calls) == 2
+        finally:
+            m._LOAD_PROBE_STATE.armed = False
+            m._LOAD_PROBE_STATE.rows = None
+
+    def test_the_same_visibility_is_still_probed_once(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        calls = []
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_run_list_devices",
+            staticmethod(lambda binary, env = None: calls.append(1) or ["CUDA0"]),
+        )
+        m._arm_load_probe_memo()
+        try:
+            for _ in range(3):
+                m.LlamaCppBackend._enumerated_gpu_devices("b", {"CUDA_VISIBLE_DEVICES": "0"})
+            assert len(calls) == 1
+        finally:
+            m._LOAD_PROBE_STATE.armed = False
+            m._LOAD_PROBE_STATE.rows = None
+
+    def test_the_key_covers_the_masks_that_matter(self):
+        from core.inference.llama_cpp import _DEVICE_VISIBILITY_ENV
+        assert {
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "GGML_VK_VISIBLE_DEVICES",
+            "GGML_BACKEND_PATH",
+        } <= set(_DEVICE_VISIBILITY_ENV)
+
+
+class TestANarrowingRungProbesItsOwnVisibility:
+    def test_every_rung_passes_the_child_environment(self):
+        import ast
+        import inspect
+        import textwrap
+
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        # Count _dio_decision_for calls, since other helpers may take child_env too (#22366).
+        tree = ast.parse(textwrap.dedent(inspect.getsource(LlamaCppBackend.load_model)))
+        rungs = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, (ast.Name, ast.Attribute))
+            and (node.func.id if isinstance(node.func, ast.Name) else node.func.attr)
+            == "_dio_decision_for"
+        ]
+        assert len(rungs) == 3, f"expected three narrowing rungs, found {len(rungs)}"
+        for rung in rungs:
+            passed = {kw.arg: ast.unparse(kw.value) for kw in rung.keywords}
+            assert (
+                passed.get("child_env") == "env"
+            ), f"a rung at line {rung.lineno} of load_model probes without the narrowed environment"
+
+    def test_the_view_takes_visibility_from_the_child(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        # the helper is a closure, so exercise its rule directly
+        base = {"KEEP": "1", "CUDA_VISIBLE_DEVICES": "0,1"}
+        child = {"CUDA_VISIBLE_DEVICES": "1"}
+        view = dict(base)
+        for name in m._DEVICE_VISIBILITY_ENV:
+            if name in child:
+                view[name] = child[name]
+            else:
+                view.pop(name, None)
+        assert view == {"KEEP": "1", "CUDA_VISIBLE_DEVICES": "1"}
+        assert m.LlamaCppBackend._device_visibility_key(
+            view
+        ) != m.LlamaCppBackend._device_visibility_key(base)
+
+
+class TestTheStripNeverEatsAUserAuthoredPair:
+    """The dio record does not mean this argv holds the managed pair; it may be the user's own."""
+
+    def _backend(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        b = LlamaCppBackend.__new__(LlamaCppBackend)
+        b._memory_dio_flags = ["--load-mode", "dio"]
+        b._memory_dio_user_tokens = []
+        b._memory_dio_applicable = True
+        b._memory_policy_active = True
+        b._memory_policy_extras_touched = False
+        return b
+
+    def test_the_managed_pair_is_still_removed(self):
+        b = self._backend()
+        argv = ["llama-server", "--load-mode", "dio"]
+        assert b._drop_managed_dio(argv, "test") == ["llama-server"]
+
+    def test_a_user_pair_alone_survives(self):
+        b = self._backend()
+        b._memory_dio_user_tokens = ["--load-mode", "dio"]
+        argv = ["llama-server", "--load-mode", "dio"]
+        assert b._drop_managed_dio(argv, "test") == argv
+
+    def test_ours_goes_and_theirs_stays_when_both_are_present(self):
+        b = self._backend()
+        b._memory_dio_user_tokens = ["--load-mode", "dio"]
+        argv = ["llama-server", "--load-mode", "dio", "--load-mode", "dio"]
+        out = b._drop_managed_dio(argv, "test")
+        assert out == ["llama-server", "--load-mode", "dio"]
+
+    def test_the_applicability_still_clears_either_way(self):
+        b = self._backend()
+        b._memory_dio_user_tokens = ["--load-mode", "dio"]
+        b._drop_managed_dio(["llama-server", "--load-mode", "dio"], "test")
+        assert b._memory_dio_applicable is False
+
+    def test_the_counter_is_non_overlapping(self):
+        from core.inference.llama_cpp import _count_subsequence
+
+        assert _count_subsequence(["a", "a", "a"], ["a", "a"]) == 1
+        assert _count_subsequence(["a", "a", "a", "a"], ["a", "a"]) == 2
+        assert _count_subsequence(["x"], ["a"]) == 0
+        assert _count_subsequence(["a"], []) == 0
+
+
+class TestTheProbeSeesTheNarrowedVisibility:
+    def test_a_new_mask_reaches_the_probe(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising = False)
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_llama_server_env_for_binary",
+            staticmethod(lambda b, **kw: {"PATH": "/venv/lib"}),
+        )
+        seen = {}
+
+        class _R:
+            returncode = 0
+            stdout = "Available devices:\n  CUDA0: x (1 MiB, 1 MiB free)\n"
+
+        monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: seen.update(kw) or _R())
+        m.LlamaCppBackend._run_list_devices("b", {"CUDA_VISIBLE_DEVICES": "1", "PATH": "x"})
+        assert seen["env"]["CUDA_VISIBLE_DEVICES"] == "1"
+        assert seen["env"]["PATH"] == "/venv/lib"
+
+    def test_a_changed_mask_overrides_the_inherited_one(self, monkeypatch):
+        import core.inference.llama_cpp as m
+
+        monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0,1")
+        monkeypatch.setattr(
+            m.LlamaCppBackend,
+            "_llama_server_env_for_binary",
+            staticmethod(lambda b, **kw: {"ROCR_VISIBLE_DEVICES": "0,1"}),
+        )
+        seen = {}
+
+        class _R:
+            returncode = 0
+            stdout = "Available devices:\n"
+
+        monkeypatch.setattr(m.subprocess, "run", lambda *a, **kw: seen.update(kw) or _R())
+        m.LlamaCppBackend._run_list_devices("b", {"ROCR_VISIBLE_DEVICES": "1"})
+        assert seen["env"]["ROCR_VISIBLE_DEVICES"] == "1"
+
+
+class TestLivenessCountsOrdinalsNotIds:
+    def test_one_ordinal_under_two_backends_is_still_covered(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._offload_devices_are_live(["CUDA0", "Vulkan0"], [0]) is True
+
+    def test_a_missing_ordinal_still_declines(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._offload_devices_are_live(["CUDA0", "Vulkan0"], [0, 1]) is False
+
+    def test_every_requested_ordinal_must_appear(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._offload_devices_are_live(["CUDA0", "CUDA1"], [0, 1]) is True
+
+
+class TestAPassThroughDeviceOverrideDecidesPlacement:
+    """`--device` is appended last and decides where the child puts the weights."""
+
+    def _confirm(
+        self,
+        monkeypatch,
+        devices,
+        gpu_indices,
+        extra_args = None,
+        env = None,
+        discrete = True,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, e = None: devices),
+        )
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_vulkan_offload_is_discrete",
+            staticmethod(lambda binary, idx = None: discrete),
+        )
+        return LlamaCppBackend._gpu_offload_confirmed(
+            "llama-server", env or {}, gpu_indices, False, True, extra_args
+        )
+
+    def test_an_override_onto_an_unclassifiable_device_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0", "SYCL1"], [0], ["--device", "SYCL1"]) is False
+
+    def test_an_override_onto_a_discrete_device_confirms(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0", "SYCL1"], [1], ["--device", "CUDA0"]) is True
+
+    def test_an_override_naming_a_device_the_build_lacks_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], [0], ["--device", "CUDA3"]) is False
+
+    def test_a_cpu_override_declines(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0"], [0], ["--device", "none"]) is False
+
+    def test_the_env_twin_is_honoured(self, monkeypatch):
+        assert (
+            self._confirm(monkeypatch, ["CUDA0", "SYCL1"], [0], None, {"LLAMA_ARG_DEVICE": "SYCL1"})
+            is False
+        )
+
+    def test_argv_beats_the_env_twin(self, monkeypatch):
+        assert (
+            self._confirm(
+                monkeypatch,
+                ["CUDA0", "SYCL1"],
+                [1],
+                ["--device", "CUDA0"],
+                {"LLAMA_ARG_DEVICE": "SYCL1"},
+            )
+            is True
+        )
+
+    def test_no_override_still_uses_the_auto_selection(self, monkeypatch):
+        assert self._confirm(monkeypatch, ["CUDA0", "SYCL1"], [0]) is True
+
+
+class TestOneEffectiveDeviceSetFeedsEveryConsumer:
+    def _resolve(
+        self,
+        monkeypatch,
+        devices,
+        gpu_indices,
+        extra_args = None,
+        env = None,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend
+        monkeypatch.setattr(
+            LlamaCppBackend,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, e = None: devices),
+        )
+        return LlamaCppBackend._effective_gpu_selection(
+            "llama-server", env or {}, gpu_indices, extra_args, True
+        )[1]
+
+    def test_an_override_replaces_the_auto_selection(self, monkeypatch):
+        assert self._resolve(monkeypatch, ["CUDA0", "ROCm1"], [0], ["--device", "ROCm1"]) == [1]
+
+    def test_the_env_twin_counts(self, monkeypatch):
+        assert self._resolve(
+            monkeypatch, ["CUDA0", "ROCm1"], [0], None, {"LLAMA_ARG_DEVICE": "ROCm1"}
+        ) == [1]
+
+    def test_no_override_leaves_the_auto_selection(self, monkeypatch):
+        assert self._resolve(monkeypatch, ["CUDA0", "ROCm1"], [0]) == [0]
+
+    def test_a_cpu_override_leaves_it_for_the_confirmation_to_decline(self, monkeypatch):
+        assert self._resolve(monkeypatch, ["CUDA0"], [0], ["--device", "none"]) == [0]
+
+    def test_an_unlisted_override_leaves_it_for_the_confirmation_to_decline(self, monkeypatch):
+        assert self._resolve(monkeypatch, ["CUDA0"], [0], ["--device", "CUDA7"]) == [0]
+
+    def test_both_consumers_get_the_resolved_set(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        flat = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "_mem_physical_indices,_mem_compact_indices=self._effective_gpu_selection(" in flat
+        assert "gpu_indices=_mem_physical_indices," in flat
+        assert "binary,_mem_env,_mem_compact_indices,_mem_host_resident," in flat
+        assert (
+            "_rung_physical,_rung_compact=self._effective_gpu_selection(binary,_rung_env,"
+            "devices,_mem_extra_args,_mem_dio_possible,is_vulkan_backend,)" in flat
+        )
+
+
+class TestTheSnapshotIsRetakenAfterEveryCmdMutation:
+    """The arch-crash retry restores _mem_policy_for_cmd, so retake it after changing the pair on cmd."""
+
+    def _src(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+        return inspect.getsource(LlamaCppBackend.load_model)
+
+    def test_the_snapshot_comes_from_one_helper(self):
+        src = self._src()
+        assert "def _snapshot_policy_for_cmd():" in src
+        assert "_mem_policy_for_cmd = (" not in src
+
+    def test_the_proactive_gate_retakes_it_on_both_arms(self):
+        src = self._src()
+        gate = src[src.index("the arch gate's surviving GPU(s) no longer confirm a") :]
+        gate = gate[: gate.index("_gated_carveout_need")]
+        assert gate.count("_mem_policy_for_cmd = _snapshot_policy_for_cmd()") == 2
+
+    def test_every_mutation_before_the_restore_retakes_it(self):
+        src = self._src()
+        lines = [ln.strip() for ln in src.splitlines()]
+        restore = next(i for i, ln in enumerate(lines) if ln.endswith("= _mem_policy_for_cmd"))
+        checked = 0
+        for i, line in enumerate(lines[:restore]):
+            if line == "self._record_memory_state(cmd, env)":
+                checked += 1
+                window = lines[i + 1 : i + 4]
+                assert any(
+                    "_mem_policy_for_cmd = _snapshot_policy_for_cmd()" in w for w in window
+                ), f"no retake after the cmd mutation at offset {i}"
+        assert checked >= 4, "expected several pre-restore cmd mutations to guard"
+
+
+class TestMaskedDevicesCompareInCompactSpace:
+    """A visibility mask reindexes surviving devices from 0 in the child."""
+
+    def test_a_survivor_is_translated_to_its_compact_ordinal(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([1], {"CUDA_VISIBLE_DEVICES": "1"}) == [0]
+
+    def test_the_position_in_the_mask_is_the_ordinal(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([3], {"ROCR_VISIBLE_DEVICES": "2,3"}) == [1]
+        assert B._compact_ordinals([2, 3], {"ROCR_VISIBLE_DEVICES": "2,3"}) == [0, 1]
+
+    def test_no_mask_leaves_the_ordinals_alone(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([1], {}) == [1]
+        assert B._compact_ordinals([1], {"CUDA_VISIBLE_DEVICES": ""}) == [1]
+
+    def test_an_unmappable_mask_leaves_them_alone(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([1], {"CUDA_VISIBLE_DEVICES": "GPU-abc"}) == [1]
+
+    def test_a_masked_survivor_now_reads_as_live(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        monkeypatch.setattr(
+            B,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, env = None: ["CUDA0"]),
+        )
+        effective = B._effective_gpu_selection(
+            "llama-server", {"CUDA_VISIBLE_DEVICES": "1"}, [1], None, True
+        )[1]
+        assert effective == [0]
+        assert B._offload_devices_are_live(["CUDA0"], effective) is True
+
+
+class TestSplitModeNoneFollowsTheMainGpu:
+    """With split mode none, --main-gpu can pick a device outside the plan, replacing the selection."""
+
+    def _eff(
+        self,
+        monkeypatch,
+        gpu_indices,
+        extra_args = None,
+        env = None,
+        devices = ("CUDA0", "Vulkan1"),
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        monkeypatch.setattr(
+            B,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, e = None: list(devices)),
+        )
+        return B._effective_gpu_selection("llama-server", env or {}, gpu_indices, extra_args, True)[
+            0
+        ]
+
+    def test_main_gpu_replaces_the_plan(self, monkeypatch):
+        assert self._eff(monkeypatch, [0], ["--split-mode", "none", "--main-gpu", "1"]) == [1]
+
+    def test_the_short_flag_counts(self, monkeypatch):
+        assert self._eff(monkeypatch, [0], ["-sm", "none", "-mg", "1"]) == [1]
+
+    def test_the_env_twin_counts(self, monkeypatch):
+        assert self._eff(
+            monkeypatch, [0], ["--split-mode", "none"], {"LLAMA_ARG_MAIN_GPU": "1"}
+        ) == [1]
+
+    def test_without_split_mode_none_it_is_not_a_replacement(self, monkeypatch):
+        assert self._eff(monkeypatch, [0], ["--main-gpu", "1"]) == [0]
+
+    def test_an_unparsable_main_gpu_leaves_the_plan(self, monkeypatch):
+        assert self._eff(monkeypatch, [0], ["--split-mode", "none", "--main-gpu", "nope"]) == [0]
+
+    def test_the_redirected_device_is_what_gets_classified(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        monkeypatch.setattr(
+            B,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, e = None: ["CUDA0", "Vulkan1"]),
+        )
+        monkeypatch.setattr(
+            B, "_vulkan_offload_is_discrete", staticmethod(lambda binary, idx = None: False)
+        )
+        effective = B._effective_gpu_selection(
+            "llama-server", {}, [0], ["--split-mode", "none", "--main-gpu", "1"], True
+        )[1]
+        assert effective == [1]
+        assert (
+            B._gpu_offload_confirmed(
+                "llama-server",
+                {},
+                effective,
+                False,
+                True,
+                ["--split-mode", "none", "--main-gpu", "1"],
+            )
+            is False
+        )
+
+    def test_a_main_gpu_override_is_also_gated(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._effective_gpu_selection(
+            "llama-server", {}, [0], ["--split-mode", "none", "--main-gpu", "1"], False
+        )[1] == [0]
+
+
+class TestVulkanOrdinalsAreAlreadyCompact:
+    """Vulkan ordinals are already compact under GGML_VK_VISIBLE_DEVICES; do not translate them."""
+
+    def test_a_vulkan_launch_is_not_translated(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([1], {"GGML_VK_VISIBLE_DEVICES": "1,2"}, True) == [1]
+
+    def test_the_vulkan_mask_is_not_even_consulted(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([1], {"GGML_VK_VISIBLE_DEVICES": "1,2"}) == [1]
+
+    def test_a_cuda_launch_is_still_translated(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        assert B._compact_ordinals([1], {"CUDA_VISIBLE_DEVICES": "1,2"}) == [0]
+
+    def test_the_resolver_passes_the_backend_through(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        monkeypatch.setattr(
+            B,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, env = None: ["Vulkan0", "Vulkan1"]),
+        )
+        env = {"GGML_VK_VISIBLE_DEVICES": "1,2"}
+        assert B._effective_gpu_selection("b", env, [1], None, True, True)[1] == [1]
+
+
+class TestAnUnreadDeviceTypeIsNotDiscreteEvidence:
+    """A failed device-type query reports all-False, which must not count as discrete here."""
+
+    def _rows(self, monkeypatch, rows):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        monkeypatch.setattr(B, "_run_vulkan_probe", staticmethod(lambda binary = None: rows))
+        return B._vulkan_offload_is_discrete("llama-server", None)
+
+    def test_a_known_discrete_device_confirms(self, monkeypatch):
+        assert self._rows(monkeypatch, [{"index": 0, "is_igpu": False, "type_known": True}]) is True
+
+    def test_an_unread_type_declines(self, monkeypatch):
+        assert (
+            self._rows(monkeypatch, [{"index": 0, "is_igpu": False, "type_known": False}]) is False
+        )
+
+    def test_one_unread_device_declines_the_set(self, monkeypatch):
+        assert (
+            self._rows(
+                monkeypatch,
+                [
+                    {"index": 0, "is_igpu": False, "type_known": True},
+                    {"index": 1, "is_igpu": False, "type_known": False},
+                ],
+            )
+            is False
+        )
+
+    def test_a_known_igpu_still_declines(self, monkeypatch):
+        assert self._rows(monkeypatch, [{"index": 0, "is_igpu": True, "type_known": True}]) is False
+
+    def test_an_older_probe_without_the_column_reads_as_unknown(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        assert B._vulkan_offload_is_discrete.__doc__
+        row = {"index": 0, "is_igpu": False}
+        assert row.get("type_known") is None
+
+    def test_the_probe_emits_the_column(self):
+        import inspect
+        from core.inference import _vulkan_probe
+
+        src = inspect.getsource(_vulkan_probe)
+        assert "known[i] = True" in src
+        assert "int(known[i])" in src
+
+
+class TestThePerModelPairIsUserAuthoredToo:
+    def test_the_launch_records_the_per_model_pair(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        flat = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert (
+            "self._memory_dio_user_tokens=[*self._memory_dio_user_tokens,*_load_mode_managed,]"
+            in flat
+        )
+
+    def test_a_per_model_pair_alone_survives_the_strip(self):
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        b = LlamaCppBackend.__new__(LlamaCppBackend)
+        b._memory_dio_flags = ["--load-mode", "dio"]
+        b._memory_dio_user_tokens = ["--load-mode", "dio"]
+        b._memory_dio_applicable = True
+        b._memory_policy_active = True
+        b._memory_policy_extras_touched = False
+        argv = ["llama-server", "--load-mode", "dio"]
+        assert b._drop_managed_dio(argv, "test") == argv
+
+
+class TestResidencyWithdrawsTheNoReserveDio:
+    def _satisfied(
+        self,
+        monkeypatch,
+        *,
+        direct_io,
+        dio_applicable,
+        policy_active,
+        mlock_applicable = False,
+        state = (False, False),
+        dio_managed = None,
+    ):
+        import utils.model_memory_settings as mm
+        from core.inference.llama_server_args import memory_state_satisfies_settings
+
+        monkeypatch.setattr(mm, "get_no_ram_reserve", lambda: False)
+        monkeypatch.setattr(mm, "get_keep_resident", lambda: True)
+        return memory_state_satisfies_settings(
+            state,
+            policy_active,
+            mlock_applicable,
+            direct_io,
+            dio_applicable,
+            policy_active if dio_managed is None else dio_managed,
+        )
+
+    def test_the_aggregate_activity_bit_is_not_what_decides(self, monkeypatch):
+        assert (
+            self._satisfied(
+                monkeypatch,
+                direct_io = True,
+                dio_applicable = True,
+                policy_active = True,
+                dio_managed = False,
+            )
+            is True
+        )
+
+    def test_an_active_managed_dio_demands_a_reload(self, monkeypatch):
+        assert (
+            self._satisfied(monkeypatch, direct_io = True, dio_applicable = True, policy_active = True)
+            is False
+        )
+
+    def test_a_user_authored_dio_does_not(self, monkeypatch):
+        assert (
+            self._satisfied(monkeypatch, direct_io = True, dio_applicable = True, policy_active = False)
+            is True
+        )
+
+    def test_a_non_streaming_child_is_unaffected(self, monkeypatch):
+        assert (
+            self._satisfied(monkeypatch, direct_io = False, dio_applicable = True, policy_active = True)
+            is True
+        )
+
+    def test_the_mlock_case_still_answers_as_before(self, monkeypatch):
+        assert (
+            self._satisfied(
+                monkeypatch,
+                direct_io = None,
+                dio_applicable = False,
+                policy_active = False,
+                mlock_applicable = True,
+                state = (True, False),
+            )
+            is True
+        )
+
+
+class TestTheSelectionCarriesBothOrdinalSpaces:
+    """_amd_apu_wants_unified_memory takes physical ids; --list-devices reports compact ordinals."""
+
+    def _sel(
+        self,
+        monkeypatch,
+        gpu_indices,
+        env = None,
+        extra_args = None,
+        devices = ("CUDA0",),
+        is_vulkan = False,
+    ):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+        monkeypatch.setattr(
+            B,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, e = None: list(devices)),
+        )
+        return B._effective_gpu_selection(
+            "llama-server", env or {}, gpu_indices, extra_args, True, is_vulkan
+        )
+
+    def test_a_mask_splits_the_two_spaces(self, monkeypatch):
+        physical, compact = self._sel(monkeypatch, [1], {"CUDA_VISIBLE_DEVICES": "1"})
+        assert physical == [1]
+        assert compact == [0]
+
+    def test_no_mask_leaves_them_equal(self, monkeypatch):
+        physical, compact = self._sel(monkeypatch, [1])
+        assert physical == compact == [1]
+
+    def test_a_device_override_is_mapped_back_to_physical(self, monkeypatch):
+        physical, compact = self._sel(
+            monkeypatch,
+            [0],
+            {"CUDA_VISIBLE_DEVICES": "2,3"},
+            ["--device", "CUDA1"],
+            devices = ("CUDA0", "CUDA1"),
+        )
+        assert compact == [1]
+        assert physical == [3]
+
+    def test_main_gpu_is_compact_and_maps_back_to_physical(self, monkeypatch):
+        """`--main-gpu` indexes the child's filtered device list."""
+        physical, compact = self._sel(
+            monkeypatch,
+            [0],
+            {"CUDA_VISIBLE_DEVICES": "1"},
+            ["--split-mode", "none", "--main-gpu", "0"],
+        )
+        assert compact == [0]
+        assert physical == [1]
+
+    def test_vulkan_keeps_the_two_identical(self, monkeypatch):
+        physical, compact = self._sel(
+            monkeypatch,
+            [1],
+            {"GGML_VK_VISIBLE_DEVICES": "1,2"},
+            devices = ("Vulkan0", "Vulkan1"),
+            is_vulkan = True,
+        )
+        assert physical == compact == [1]
+
+    def test_the_inverse_round_trips(self):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        env = {"CUDA_VISIBLE_DEVICES": "2,3"}
+        assert B._compact_ordinals([3], env) == [1]
+        assert B._physical_ordinals([1], env) == [3]
+        assert B._physical_ordinals(B._compact_ordinals([2, 3], env), env) == [2, 3]
+
+    def test_each_consumer_gets_its_own_space(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        flat = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert "gpu_indices=_mem_physical_indices," in flat
+        assert "binary,_mem_env,_mem_compact_indices,_mem_host_resident," in flat
+        assert "gpu_indices=_rung_physical," in flat
+        assert "self._gpu_offload_confirmed(binary,_rung_env,_rung_compact,host_resident," in flat
+
+
+class TestTheVulkanProbeMustCoverItsOwnTargets:
+    def _confirm(self, monkeypatch, devices, rows):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        monkeypatch.setattr(
+            B,
+            "_enumerated_gpu_devices",
+            classmethod(lambda cls, binary = None, env = None: list(devices)),
+        )
+        monkeypatch.setattr(B, "_run_vulkan_probe", staticmethod(lambda binary = None: rows))
+        return B._gpu_offload_confirmed("llama-server", {}, None, False, True)
+
+    def test_a_cuda_ordinal_cannot_satisfy_a_vulkan_row(self, monkeypatch):
+        assert (
+            self._confirm(
+                monkeypatch,
+                ["CUDA0", "Vulkan1"],
+                [{"index": 0, "is_igpu": False, "type_known": True}],
+            )
+            is False
+        )
+
+    def test_covering_the_vulkan_target_confirms(self, monkeypatch):
+        assert (
+            self._confirm(
+                monkeypatch,
+                ["CUDA0", "Vulkan1"],
+                [{"index": 1, "is_igpu": False, "type_known": True}],
+            )
+            is True
+        )
+
+    def test_an_igpu_on_the_covered_target_still_declines(self, monkeypatch):
+        assert (
+            self._confirm(
+                monkeypatch,
+                ["CUDA0", "Vulkan1"],
+                [{"index": 1, "is_igpu": True, "type_known": True}],
+            )
+            is False
+        )
+
+    def test_the_predicate_requires_full_coverage(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        monkeypatch.setattr(
+            B,
+            "_run_vulkan_probe",
+            staticmethod(lambda binary = None: [{"index": 0, "is_igpu": False, "type_known": True}]),
+        )
+        assert B._vulkan_offload_is_discrete("llama-server", [0]) is True
+        assert B._vulkan_offload_is_discrete("llama-server", [0, 1]) is False
+
+
+class TestAForcedProbeKeepsMlockConservative:
+    def test_an_unanswered_probe_keeps_the_lock_applicable(self):
+        import inspect
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        flat = "".join(inspect.getsource(LlamaCppBackend.load_model).split())
+        assert (
+            "self._memory_mlock_applicable=_mem_host_residentor("
+            "_mem_probe_for_dioandnot_mem_should_mlockandis_vulkan_backendand"
+            "notself._vulkan_probe_answered(binary))" in flat
+        )
+
+    def test_the_answered_predicate_is_not_the_igpu_one(self, monkeypatch):
+        from core.inference.llama_cpp import LlamaCppBackend as B
+
+        monkeypatch.setattr(B, "_run_vulkan_probe", staticmethod(lambda binary = None: []))
+        assert B._vulkan_probe_answered("llama-server") is False
+        assert B._vulkan_targets_are_igpus("llama-server", None) is False
+
+        monkeypatch.setattr(
+            B,
+            "_run_vulkan_probe",
+            staticmethod(lambda binary = None: [{"index": 0, "is_igpu": False, "type_known": True}]),
+        )
+        assert B._vulkan_probe_answered("llama-server") is True

@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Optional
+
+import pytest
+
+from ._sparse_file import extend_sparse
+
+_BACKEND_DIR = str(Path(__file__).resolve().parent.parent)
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
+
+from hub.services.models.gguf_variants import (
+    variant_remaining_bytes,
+    variant_remaining_bytes_from_state,
+)
+from hub.utils import download_manifest, download_registry, hf_cache_state, state_dir
+from hub.utils.download_manifest import ExpectedFile
+from hub.utils.gguf_plan import plan_from_expected_files
+
+
+SHARD_A = "a" * 64
+SHARD_B = "b" * 64
+GB = 1024**3
+
+
+@pytest.fixture
+def blobs(monkeypatch, tmp_path):
+    blobs_root = tmp_path / "hub"
+    blobs_dir = blobs_root / "models--Org--Model" / "blobs"
+    blobs_dir.mkdir(parents = True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(blobs_root))
+
+    # A stub ignoring root would hide the pinned-cache bug.
+    def _root(*, root: Optional[Path] = None, **_kw):
+        return Path(root) if root is not None else blobs_root
+
+    monkeypatch.setattr(download_registry, "hf_cache_root", _root)
+    monkeypatch.setattr(hf_cache_state, "hf_cache_root", _root)
+    monkeypatch.setattr(hf_cache_state, "hf_cache_roots", lambda *_a, **_k: [blobs_root])
+    return blobs_dir
+
+
+def _write(path: Path, size: int) -> Path:
+    path.write_bytes(b"")
+    with path.open("wb") as handle:
+        extend_sparse(handle, size)
+    return path
+
+
+def _split_plan():
+    return plan_from_expected_files(
+        "Q4_K_M",
+        [
+            ExpectedFile(path = "model-Q4_K_M-00001-of-00002.gguf", size = 2 * GB, sha256 = SHARD_A),
+            ExpectedFile(path = "model-Q4_K_M-00002-of-00002.gguf", size = 2 * GB, sha256 = SHARD_B),
+        ],
+    )
+
+
+def test_a_finished_shard_is_subtracted(blobs):
+    _write(blobs / SHARD_A, 2 * GB)
+    assert variant_remaining_bytes("Org/Model", _split_plan()) == 2 * GB
+
+
+def test_nothing_on_disk_still_prices_the_whole_variant(blobs):
+    assert variant_remaining_bytes("Org/Model", _split_plan()) == 4 * GB
+
+
+def test_an_unresumable_partial_is_priced_as_a_full_refetch(blobs):
+    # huggingface_hub 1.18+ never reopens <etag>.<nonce>.incomplete files.
+    _write(blobs / f"{SHARD_A}.deadbeef{hf_cache_state.INCOMPLETE_SUFFIX}", 2 * GB)
+    assert variant_remaining_bytes("Org/Model", _split_plan()) == 4 * GB
+
+
+def test_a_one_file_quant_reads_back_its_full_size(blobs):
+    plan = plan_from_expected_files(
+        "Q4_K_M",
+        [ExpectedFile(path = "model-Q4_K_M.gguf", size = 4 * GB, sha256 = SHARD_A)],
+    )
+    _write(blobs / f"{SHARD_A}.deadbeef{hf_cache_state.INCOMPLETE_SUFFIX}", 3 * GB)
+    assert variant_remaining_bytes("Org/Model", plan) == 4 * GB
+
+
+def test_an_unresolvable_plan_reports_nothing_rather_than_guessing(blobs):
+    assert variant_remaining_bytes("Org/Model", None) is None
+    empty = plan_from_expected_files(
+        "Q4_K_M",
+        [ExpectedFile(path = "model-Q4_K_M.gguf", size = 4 * GB, sha256 = None)],
+    )
+    assert variant_remaining_bytes("Org/Model", empty) is None
+
+
+def test_a_complete_variant_has_nothing_left_to_fetch(blobs):
+    _write(blobs / SHARD_A, 2 * GB)
+    _write(blobs / SHARD_B, 2 * GB)
+    assert variant_remaining_bytes("Org/Model", _split_plan()) == 0
+
+
+@pytest.fixture
+def state(monkeypatch, tmp_path):
+    monkeypatch.setattr(state_dir, "cache_root", lambda: tmp_path / "state")
+    return tmp_path
+
+
+def _write_manifest(files):
+    assert download_manifest.write_manifest("model", "Org/Model", "Q4_K_M", files, "http")
+
+
+def test_the_worker_manifest_prices_a_local_partial(blobs, state):
+    _write_manifest(
+        [
+            ExpectedFile(path = "model-Q4_K_M-00001-of-00002.gguf", size = 2 * GB, sha256 = SHARD_A),
+            ExpectedFile(path = "model-Q4_K_M-00002-of-00002.gguf", size = 2 * GB, sha256 = SHARD_B),
+        ]
+    )
+    _write(blobs / SHARD_A, 2 * GB)
+
+    assert variant_remaining_bytes_from_state("Org/Model", "Q4_K_M", None) == 2 * GB
+
+
+def test_a_row_with_no_manifest_stays_unpriced(blobs, state):
+    assert variant_remaining_bytes_from_state("Org/Model", "Q4_K_M", None) is None
+
+
+def test_a_companion_the_row_does_not_count_is_still_priced(blobs, state):
+    _write_manifest(
+        [
+            ExpectedFile(path = "model-Q4_K_M.gguf", size = 4 * GB, sha256 = SHARD_A),
+            ExpectedFile(path = "mmproj-F16.gguf", size = 1 * GB, sha256 = SHARD_B),
+        ]
+    )
+
+    assert variant_remaining_bytes_from_state("Org/Model", "Q4_K_M", None) == 5 * GB
+
+
+def test_an_unnamed_variant_is_not_priced(blobs, state):
+    assert variant_remaining_bytes_from_state("Org/Model", "", None) is None
+
+
+def test_a_local_row_is_not_capped_by_the_shards_it_already_has(blobs, state):
+    """Shards on disk undercount a partial download, so they must not cap a local row."""
+    shard_c = "c" * 64
+    _write_manifest(
+        [
+            ExpectedFile(path = "m-Q4_K_M-00001-of-00003.gguf", size = 2 * GB, sha256 = SHARD_A),
+            ExpectedFile(path = "m-Q4_K_M-00002-of-00003.gguf", size = 2 * GB, sha256 = SHARD_B),
+            ExpectedFile(path = "m-Q4_K_M-00003-of-00003.gguf", size = 2 * GB, sha256 = shard_c),
+        ]
+    )
+    _write(blobs / SHARD_A, 2 * GB)
+
+    assert variant_remaining_bytes_from_state("Org/Model", "Q4_K_M", None) == 4 * GB
+
+
+MB = 1024**2
+
+
+def _sparse(path: Path, written: int, logical: int) -> Path:
+    with path.open("wb") as handle:
+        handle.write(b"\xa5" * written)
+        extend_sparse(handle, logical)
+    return path
+
+
+def test_a_sparse_partial_is_priced_by_the_bytes_it_actually_holds(blobs):
+    """hf_transfer's parallel writes leave st_size ahead of the bytes written."""
+    from filelock import FileLock
+
+    plan = plan_from_expected_files(
+        "Q4_K_M",
+        [ExpectedFile(path = "model-Q4_K_M.gguf", size = 64 * MB, sha256 = SHARD_A)],
+    )
+    partial = _sparse(
+        blobs / f"{SHARD_A}.deadbeef{hf_cache_state.INCOMPLETE_SUFFIX}", 4 * MB, 64 * MB
+    )
+    assert partial.stat().st_size == 64 * MB
+    assert partial.stat().st_blocks * 512 < 8 * MB
+
+    # Held lock: a live writer is finishing it, so it still counts.
+    lock_path = blobs.parent.parent / ".locks" / blobs.parent.name / f"{SHARD_A}.lock"
+    lock_path.parent.mkdir(parents = True, exist_ok = True)
+    with FileLock(str(lock_path), timeout = 5):
+        remaining = variant_remaining_bytes("Org/Model", plan)
+
+    assert remaining is not None
+    assert remaining >= 64 * MB - 8 * MB, "credited the sparse file's logical size, not its bytes"
+
+
+def test_one_shard_in_two_case_variant_repo_dirs_is_credited_once(blobs, monkeypatch):
+    root = blobs.parent.parent
+    twin = root / "models--org--model" / "blobs"
+    twin.mkdir(parents = True)
+    _write(blobs / SHARD_A, 2 * GB)
+    _write(twin / SHARD_A, 2 * GB)
+
+    assert variant_remaining_bytes("Org/Model", _split_plan()) == 2 * GB
+
+
+def test_a_pinned_root_gets_credit_for_the_shards_it_holds(blobs, tmp_path):
+    other_root = tmp_path / "previous-hub"
+    other_blobs = other_root / "models--Org--Model" / "blobs"
+    other_blobs.mkdir(parents = True)
+    _write(other_blobs / SHARD_A, 2 * GB)
+
+    pinned = other_root / "models--Org--Model"
+    assert variant_remaining_bytes("Org/Model", _split_plan(), pinned) == 2 * GB
+
+
+def test_the_active_roots_copy_does_not_pay_for_a_pinned_row(blobs, tmp_path):
+    _write(blobs / SHARD_A, 2 * GB)
+    _write(blobs / SHARD_B, 2 * GB)
+    other_root = tmp_path / "previous-hub"
+    (other_root / "models--Org--Model" / "blobs").mkdir(parents = True)
+
+    pinned = other_root / "models--Org--Model"
+    assert variant_remaining_bytes("Org/Model", _split_plan(), pinned) == 4 * GB
+
+
+def test_an_unpinned_row_still_reads_the_active_root(blobs):
+    _write(blobs / SHARD_A, 2 * GB)
+    assert variant_remaining_bytes("Org/Model", _split_plan(), None) == 2 * GB
