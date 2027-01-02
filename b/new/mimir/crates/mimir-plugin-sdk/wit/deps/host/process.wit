@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+/// Dropping a process kills and reaps its work.
+interface process {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    record environment-variable {
+        name: string,
+        value: string,
+    }
+
+    record start-options {
+        program: string,
+        arguments: list<string>,
+        working-directory: option<string>,
+        /// Overrides applied to the inherited host launch environment.
+        environment: list<environment-variable>,
+    }
+
+    variant process-error {
+        cancelled,
+        deadline,
+        limit-exhausted,
+        failed(string),
+    }
+
+    record exit-status {
+        success: bool,
+        code: option<s32>,
+    }
+
+    resource child {
+        status: func() -> option<result<exit-status, process-error>>;
+        cancel: async func() -> result<_, process-error>;
+    }
+
+    record output {
+        data: stream<u8>,
+        completion: future<result<_, process-error>>,
+    }
+
+    record running {
+        child: child,
+        stdout: output,
+        stderr: output,
+        stdin-completion: future<result<_, process-error>>,
+        completion: future<result<exit-status, process-error>>,
+    }
+
+    /// The child has no controlling terminal; without `stdin` it reads end-of-file.
+    start: func(context: borrow<call-context>, options: start-options, stdin: option<stream<u8>>) -> result<running, process-error>;
+
+}

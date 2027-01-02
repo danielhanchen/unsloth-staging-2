@@ -1,0 +1,32 @@
+name: b
+on:
+  push:
+    branches: [ws49-comp1]
+permissions:
+  contents: read
+concurrency: {group: ws49-comp1, cancel-in-progress: true}
+env: {CARGO_TERM_PROGRESS_WHEN: never, CARGO_INCREMENTAL: "0"}
+defaults:
+  run: {shell: bash}
+jobs:
+  test:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-22.04, macos-15, windows-latest], side: [new, old]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: taiki-e/install-action@v2
+        with: {tool: wasm-tools}
+      - run: cargo guests
+        working-directory: b/${{ matrix.side }}/mimir
+      - run: |
+          set +e; cargo test --locked --workspace --no-fail-fast > "$RUNNER_TEMP/test.txt" 2>&1; grep -E 'FAILED|failed|panicked|test result|^error' "$RUNNER_TEMP/test.txt" | tail -80
+          grep -q 'test result' "$RUNNER_TEMP/test.txt"
+        working-directory: b/${{ matrix.side }}/mimir
+      - if: always() && startsWith(matrix.os, 'ubuntu') && matrix.side == 'new'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings -A clippy::doc_markdown 2>&1 | tail -60 && cargo fmt --all --check
+        working-directory: b/new/mimir
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "test-${{ matrix.os }}-${{ matrix.side }}", path: "${{ runner.temp }}/test.txt", retention-days: 3}

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+# Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+[package]
+name = "mimir-hooks"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Configured command-process transport for Mimir interception"
+
+[dependencies]
+mimir-types = { workspace = true }
+async-trait = { workspace = true }
+
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+tokio = { workspace = true }

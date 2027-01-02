@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+# Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+[package]
+name = "mimir-test-support"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Shared provider test doubles for Mimir crate tests"
+publish = false
+
+[dependencies]
+mimir-types = { workspace = true }
+mimir-provider = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+bytes = "1"
+futures = { workspace = true }
+http = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+reqwest = { workspace = true }
+tokio-tungstenite = { workspace = true }
+
+rustls = { workspace = true }
+base64 = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+zstd = { workspace = true }
+flate2 = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+socket2 = "0.6"
