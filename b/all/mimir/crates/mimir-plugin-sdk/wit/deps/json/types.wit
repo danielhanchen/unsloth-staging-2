@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:json@1.0.0;
+
+interface types {
+    /// Child indexes refer to `json-value.nodes`; adapters reject cycles.
+    record json-field { key: string, value: u32 }
+    variant json-node {
+        null,
+        boolean(bool),
+        signed(s64),
+        unsigned(u64),
+        float(f64),
+        string-value(string),
+        array(list<u32>),
+        object(list<json-field>),
+    }
+    record json-value { root: u32, nodes: list<json-node> }
+}

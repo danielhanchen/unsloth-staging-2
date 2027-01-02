@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:services@2.0.0;
+
+interface plugin-services {
+    use mimir:json/types@1.0.0.{json-value};
+
+    /// Dropping it stops the service; those created during activation start after publication.
+    resource service {
+        wait: async func() -> result<_, string>;
+        stop: async func() -> result<_, string>;
+    }
+    start-service: func(name: string, input: json-value) -> result<service, string>;
+}
+
+interface service-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:json/types@1.0.0.{json-value};
+    run: async func(context: borrow<call-context>, name: string, input: json-value) -> result<_, string>;
+}
