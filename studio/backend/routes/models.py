@@ -3479,8 +3479,10 @@ def _resolve_quant_gguf(repo_id: str, quant: str, is_local: bool) -> tuple[Optio
     """Read one snapshot only, so a quant is not summed across revisions."""
     try:
         if is_local:
-            # A direct .gguf path has no quant label; size the whole split family.
-            direct = Path(repo_id)
+            from utils.models.model_config import sibling_gguf_for_variant
+
+            # Size the file a load opens, with its whole split family.
+            direct = Path(sibling_gguf_for_variant(repo_id, quant) or repo_id)
             if direct.is_file() and direct.suffix.lower() == ".gguf":
                 from core.inference.llama_cpp import LlamaCppBackend
                 return str(direct), LlamaCppBackend._get_gguf_size_bytes(str(direct))

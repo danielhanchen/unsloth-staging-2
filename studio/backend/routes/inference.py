@@ -10924,7 +10924,11 @@ def _gguf_load_response(
     return LoadResponse(
         status = status,
         model = model,
-        display_name = display_name or display_model_name(model) or model,
+        display_name = display_name
+        or display_model_name(
+            _llama_named_file(llama_backend) if model == llama_backend.model_identifier else model
+        )
+        or model,
         is_lora = False,
         is_gguf = True,
         gguf_variant = getattr(llama_backend, "hf_variant", None),
@@ -11153,17 +11157,20 @@ def _active_gguf_intent(
     )
     # Use the roots the launch recorded, not what one snapshot holds.
     _loaded_roots = tuple(getattr(llama_backend, "_openai_gguf_companion_roots", ()) or ())
+    # Unresolved variant: do not inherit the resident file or a quant switch is ignored.
+    gguf_path = source.gguf_path if is_ollama_manifest_ref(model_identifier) else None
+    if model_identifier.lower().endswith(".gguf"):
+        gguf_path = source.gguf_path
+        if (request.gguf_variant or "").lower() != (source.hf_variant or "").lower():
+            from utils.models.model_config import sibling_gguf_for_variant
+            gguf_path = (
+                sibling_gguf_for_variant(model_identifier, request.gguf_variant) or model_identifier
+            )
     return _gguf_request_intent(
         source,
         request,
         model_identifier = model_identifier,
-        # Unresolved variant: do not inherit the resident file or a quant switch is ignored.
-        gguf_path = (
-            source.gguf_path
-            if is_ollama_manifest_ref(model_identifier)
-            or model_identifier.lower().endswith(".gguf")
-            else None
-        ),
+        gguf_path = gguf_path,
         hf_variant = request.gguf_variant or source.hf_variant,
         chat_template_override = chat_template_override,
         extra_args = effective_extra,
@@ -11635,12 +11642,31 @@ async def _wait_for_model_switch_idle(
         await asyncio.sleep(0.02)
 
 
+def _llama_named_file(llama_backend) -> Optional[str]:
+    """The model identifier, or the picked build when an export's row holds the file beside it."""
+    identifier = getattr(llama_backend, "model_identifier", None)
+    served = getattr(llama_backend, "gguf_path", None)
+    if (
+        isinstance(identifier, str)
+        and isinstance(served, str)
+        and identifier.lower().endswith(".gguf")
+        and not getattr(llama_backend, "_gguf_lora_path", None)
+        and os.path.normcase(os.path.dirname(served))
+        == os.path.normcase(os.path.dirname(identifier))
+    ):
+        return served
+    return identifier
+
+
 def _llama_public_model_id(llama_backend, fallback: Optional[str] = None) -> Optional[str]:
     identifier = getattr(llama_backend, "model_identifier", None)
     return (
         getattr(llama_backend, "_openai_advertised_id", None)
         or hf_cache_repo_id(identifier)
-        or public_model_id(getattr(llama_backend, "_native_display_label", None) or identifier)
+        or public_model_id(
+            getattr(llama_backend, "_native_display_label", None)
+            or _llama_named_file(llama_backend)
+        )
         or public_model_id(fallback)
         or fallback
     )
@@ -11888,7 +11914,11 @@ def _target_accepts_request_input(
 
 
 def _resolve_target_gguf_file(load_path: str, gguf_variant: Optional[str]) -> Optional[str]:
-    from utils.models.model_config import _find_local_gguf_by_variant, detect_gguf_model
+    from utils.models.model_config import (
+        _find_local_gguf_by_variant,
+        detect_gguf_model,
+        sibling_gguf_for_variant,
+    )
 
     if is_ollama_manifest_ref(load_path):
         from hub.services.models.ollama import ollama_model_ref_files
@@ -11896,7 +11926,7 @@ def _resolve_target_gguf_file(load_path: str, gguf_variant: Optional[str]) -> Op
     local_path = os.path.expanduser(load_path)
     if gguf_variant and Path(local_path).is_dir():
         return _find_local_gguf_by_variant(local_path, gguf_variant)
-    return detect_gguf_model(local_path)
+    return sibling_gguf_for_variant(local_path, gguf_variant) or detect_gguf_model(local_path)
 
 
 # Keep this order aligned with NativeAudioBackend._context_length.

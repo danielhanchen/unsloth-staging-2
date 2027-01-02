@@ -1529,7 +1529,9 @@ def _is_vision_model_or_none(
         if gguf_variant and Path(local_path).is_dir():
             gguf_file = _find_local_gguf_by_variant(local_path, gguf_variant)
         else:
-            gguf_file = detect_gguf_model(local_path)
+            gguf_file = sibling_gguf_for_variant(local_path, gguf_variant) or detect_gguf_model(
+                local_path
+            )
         if gguf_file:
             mmproj_file = local_gguf_projector(gguf_file, local_path, gguf_companion_roots)
             # An audio-only projector serves audio input, never an image.
@@ -3724,6 +3726,17 @@ def _find_local_gguf_by_variant(
     return None
 
 
+def sibling_gguf_for_variant(path: str, variant: Optional[str]) -> Optional[str]:
+    """An export is listed by one of its files, so a picked quant can name the file beside it."""
+    p = Path(path)
+    if not variant or p.suffix.lower() != ".gguf" or p.is_dir():
+        return None
+    folder = _resolve_gguf_dir(p)
+    if folder is None or _variant_matches(variant, _gguf_variant_key(p.name)):
+        return None
+    return _find_local_gguf_by_variant(str(folder), variant, exact_key = True)
+
+
 def _detect_gguf_from_hf_cache(repo_id: str) -> Optional[str]:
     rel_files = _hf_cache_main_gguf_files(repo_id)
     return _pick_best_gguf(rel_files) if rel_files else None
@@ -4993,11 +5006,14 @@ class ModelConfig:
             )
             if gguf_lora_config is not None:
                 return gguf_lora_config
-            # Variant lookup is directory-only: a loose GGUF echoing its quant would fall to Transformers.
+            # A loose GGUF echoing its quant must not fall to Transformers.
             if gguf_variant and Path(path).is_dir():
                 gguf_file = held or _find_local_gguf_by_variant(path, gguf_variant)
             else:
-                gguf_file = held or detect_gguf_model(path)
+                # A native grant covers the picked file, not the one beside it.
+                native = drafter_accept is not None or mmproj_accept is not None
+                sibling = None if native else sibling_gguf_for_variant(path, gguf_variant)
+                gguf_file = held or sibling or detect_gguf_model(path)
             if gguf_file:
                 gguf_lora_config = cls._from_gguf_lora(
                     identifier,
