@@ -7755,12 +7755,16 @@ def test_flashnext_with_an_older_llama_cpp(tmp_path, linux, monkeypatch, sm, wan
     assert _flashnext_lends(tmp_path, monkeypatch, sm = sm) == want
 
 
+STAGING = "LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX"
+
+
 @pytest.mark.parametrize(
     "case, floor",
     [
         ({}, 304),
         ({"target": "737"}, 304),
         ({"cache": "auto", "ubatch": "2048"}, 304),
+        ({"cache": "auto", "ubatch": "2048", "more": MTP}, 304),
         ({"cache": "auto"}, 304),
         ({"cache": "0"}, None),
         ({"ubatch": "2048"}, 304),
@@ -7792,9 +7796,13 @@ def test_flashnext_keeps_room_on_24_gb_where_ram_cannot_hold_the_file(
     if floor:
         raised = lc._flashnext_mapped_argv(cmd, env, arch)
         at = cmd.index("--fit-target") + 1
-        assert raised == [*cmd[:at], str(int(cmd[at]) + 160), *cmd[at + 1 :]]
+        more = 224 if case.get("ubatch") == "2048" and "more" not in case else 160
+        assert raised == [*cmd[:at], str(int(cmd[at]) + more), *cmd[at + 1 :]]
+        assert lc._flashnext_mapped_env(cmd, env, arch) == {STAGING: "0"}
+        assert lc._flashnext_mapped_env(cmd, {**env, STAGING: "0.10"}, arch) == {}
     elif "env" not in case and "wsl" not in case:
         assert lc._flashnext_mapped_argv(cmd, env, arch) == cmd
+        assert lc._flashnext_mapped_env(cmd, env, arch) == {}
 
 
 def test_a_fit_target_set_by_hand_keeps_the_flashnext_launch(tmp_path, linux, monkeypatch):

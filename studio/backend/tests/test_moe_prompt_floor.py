@@ -96,3 +96,18 @@ def test_prompt_groups_leave_memory_free(plans, name):
     old.pop(SWITCH, None)
     env = {k: v for k, v in env.items() if k != SWITCH}
     assert env == old
+
+
+@pytest.mark.parametrize("pieces, target", [(1024, "896"), (2048, "960")])
+def test_flashnext_spawns_without_staging_copies(tmp_path, pieces, target):
+    H.needs_fork()
+    # The fixtures hold this larger file only; the launch is the one of UD-IQ1_S.
+    name = {"_FLASHNEXT_QUANT": "qwen3.8-flash-next-ud-q4_k_xl"}
+    rtx4090 = _card("RTX 4090", "8.9", 24564, 20500, n_ubatch = pieces, constants = name)
+    cell = "cuda-linux|qwen38_flash_next_q4kxl|v24|g4|r128|flashnext"
+    runs = [([cell], {SWITCH: on}, {"LAUNCH_PLAN_RELEASE": "1"}) for on in ("1", "0")]
+    got = []
+    for plan in H.plan_variants(tmp_path, runs, {"flashnext": rtx4090}):
+        env, argv = plan[cell][0]["env_added"], plan[cell][2]
+        got.append((H.flag(argv, "--fit-target"), env.get(FLOOR), env.get(lc._LM_WHOLE_MAX_ENV)))
+    assert got == [(target, "304", "0"), ("736", None, None)]

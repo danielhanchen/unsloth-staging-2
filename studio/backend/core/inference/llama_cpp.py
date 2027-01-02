@@ -10235,8 +10235,26 @@ def _flashnext_mapped_24gb(cmd: Sequence[str], env: Mapping[str, str], arch: Opt
 def _flashnext_mapped_argv(
     cmd: Sequence[str], env: Mapping[str, str], arch: Optional[str]
 ) -> list[str]:
-    """Goes with the limit of _moe_prompt_floor: --fit-target 896 instead of 736."""
-    return _fit_target_lowered_argv(cmd, -160 if _flashnext_mapped_24gb(cmd, env, arch) else 0)
+    """Goes with the limit of _moe_prompt_floor: --fit-target 896 instead of 736, or 960 so that two pieces of 2048 fit."""
+    if not _flashnext_mapped_24gb(cmd, env, arch):
+        return list(cmd)
+    large = _last_flag_value(cmd, frozenset(_UBATCH_FLAGS)) == "2048"
+    return _fit_target_lowered_argv(
+        cmd, -224 if large and not _args_run_a_draft_context(cmd, env) else -160
+    )
+
+
+def _flashnext_mapped_env(
+    cmd: Sequence[str], env: Mapping[str, str], arch: Optional[str]
+) -> dict[str, str]:
+    """No staging copies: 512 MiB that the limit does not count, which left 41 to 175 MiB of an RTX 3090."""
+    if (
+        _LM_WHOLE_MAX_ENV in env
+        or _LM_WHOLE_MAX_ENV in os.environ
+        or not _flashnext_mapped_24gb(cmd, env, arch)
+    ):
+        return {}
+    return {_LM_WHOLE_MAX_ENV: "0"}
 
 
 def _moe_prompt_floor(
@@ -79286,12 +79304,17 @@ class LlamaCppBackend:
                                 )
                             )
                             if _moe_floor:
+                                _mapped_arch = getattr(self, "_architecture", None)
+                                _mapped_env = _flashnext_mapped_env(
+                                    _spawn_argv, _attempt_env, _mapped_arch
+                                )
                                 _spawn_argv = _flashnext_mapped_argv(
-                                    _spawn_argv, _attempt_env, getattr(self, "_architecture", None)
+                                    _spawn_argv, _attempt_env, _mapped_arch
                                 )
                                 # A floor set by hand turns llama.cpp's second try with freed memory off.
                                 _attempt_env = {
                                     **_attempt_env,
+                                    **_mapped_env,
                                     _LM_GROW_FLOOR_ENV: str(_moe_floor),
                                     _LM_LEND_RETRY_ENV: "1",
                                 }
