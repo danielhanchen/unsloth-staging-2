@@ -88658,7 +88658,6 @@ class LlamaCppBackend:
             left = cap - cut_tokens - spent if cap != window else None
             if (
                 (cuts >= _MAX_LENGTH_CONTINUATIONS and cut_tokens >= _CUT_REPLY_TOKENS)
-                # A thought needs one token for its notes and one to go on.
                 or (left is not None and left <= (0 if said else 1))
                 or is_repetition_dominated(said or thought)
                 # A grammar starts over with each request.

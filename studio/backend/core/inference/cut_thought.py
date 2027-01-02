@@ -119,14 +119,12 @@ _SAME_THOUGHT_CHARS = 256
 
 
 def _same_thought(cut: Cut, reasoning: str) -> bool:
-    """Whether a saved thought is the cut one, even if its spaces changed or only one end was kept."""
     cut_text, saved = ("".join(text.split()) for text in (cut.emitted, reasoning))
     some = min(len(cut_text), len(saved), _SAME_THOUGHT_CHARS)
     return cut_text[:some] == saved[:some] or saved[-some:] in cut_text or cut_text[-some:] in saved
 
 
 def take(thread_id: Optional[str], reasoning: Optional[str] = None) -> Optional[Cut]:
-    """reasoning is what the unfinished turn holds: another branch of the chat leaves the cut where it is."""
     if not thread_id:
         return None
     key = _key(thread_id)

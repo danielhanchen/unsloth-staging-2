@@ -369,7 +369,6 @@ def test_another_branch_leaves_the_cut_thought_for_its_own(persisted, archived, 
     assert inference_route._recover_cut_thought(other) is None
     assert other.model_dump() == before and archived == []
 
-    # The page can save it with other spaces, or only its start.
     own = request(thought.replace(" ", "  ")[:400])
     assert inference_route._recover_cut_thought(own) is not None
     assert own.messages[1].reasoning_content == thought.strip()
