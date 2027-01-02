@@ -142,3 +142,39 @@ for (const requested of ["Org/Model", "org/model"]) {
     });
   }
 }
+
+// The build's name was Q4_K_M before it got its longer one.
+for (const [deleted, kept] of [["UD-Q4_K_L", true], ["Q4_K_M", false], [undefined, true]] as const) {
+  test(`a star saved as Q4_K_M ${kept ? "stays" : "goes"} after deleting ${deleted ?? "a copy"}`, async () => {
+    let pinned = [pinKey("Org/Model", "Q4_K_M")];
+    const inventory = async () => ({ cached: [{ repo_id: "Org/Model" }] });
+    const reconcile = compile(
+      inventory,
+      inventory,
+      inventory,
+      async () => ({
+        variants: [
+          {
+            quant: "Q4_K_M-Paired/model-Q4_K_M-Paired",
+            legacy_quant: "Q4_K_M",
+            downloaded: true,
+            partial: false,
+          },
+        ],
+      }),
+      pinnedQuantEntries,
+      {
+        getState: () => ({
+          pinned,
+          togglePinned: (repo: string, quant?: string) => {
+            pinned = pinned.filter((key) => key !== pinKey(repo, quant));
+          },
+        }),
+      },
+      modelIdsMatchForPicker,
+      ggufVariantsMatchForPicker,
+    );
+    await reconcile("Org/Model", undefined, deleted);
+    assert.equal(pinned.length, kept ? 1 : 0);
+  });
+}

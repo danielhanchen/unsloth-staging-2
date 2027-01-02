@@ -162,6 +162,7 @@ export interface ValidateModelResponse {
 }
 
 export interface GgufVariantDetail {
+  legacy_quant?: string | null;
   is_strata_ple?: boolean;
   context_length?: number | null;
   cache_path?: string | null;

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
@@ -1039,6 +1040,35 @@ def test_a_tagged_build_lists_plans_and_loads_only_its_own_files():
     keys = ["BF16", PAIRED_KEY, "distilled/m-Q4_K_M"]
     assert default_gguf_scope(keys) == keys[:2]
     assert default_gguf_scope(names) == names
+
+
+@pytest.mark.parametrize("hub", [False, True])
+@pytest.mark.parametrize(
+    "plain", [None, "Q4_K_M/model-Q4_K_M.gguf", "Q4_K_M-Fast/model-Q4_K_M-Fast.gguf"]
+)
+def test_a_star_from_before_tagged_builds_still_names_its_file(tmp_path, plain, hub):
+    from hub.routes import inventory
+    from routes import models
+
+    for name in filter(None, (PAIRED_KEY + ".gguf", "UD-Q4_K_L/m-UD-Q4_K_L.gguf", plain)):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_bytes(b"GGUF" + b"x" * 60)
+    result = asyncio.run(
+        (inventory if hub else models).get_gguf_variants(
+            str(tmp_path),
+            prefer_local_cache = True,
+            offline = True,
+            local_path = None,
+            include_cache_locations = False,
+            hf_token = None,
+            current_subject = "owner",
+            via_api_key = False,
+            **({} if hub else {"hf_token_header": None}),
+        )
+    )
+    # Two builds that share the old name keep the choice open.
+    named = {v.quant: v.legacy_quant for v in result.variants if v.legacy_quant}
+    assert named == ({} if plain else {PAIRED_KEY: "Q4_K_M"})
 
 
 def test_a_saved_bare_name_still_finds_a_lone_tagged_build():

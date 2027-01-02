@@ -46,6 +46,11 @@ class GgufVariantDetail(BaseModel):
     is_strata_ple: bool = False
     filename: str = Field(..., description = "GGUF filename (e.g., 'gemma-3-4b-it-Q4_K_M.gguf')")
     quant: str = Field(..., description = "Quantization label or internal GGUF variant key")
+    legacy_quant: Optional[str] = Field(
+        None,
+        exclude_if = lambda v: v is None,
+        description = "Shorter name an older version saved for this build",
+    )
     cache_path: Optional[str] = Field(
         None, description = "Owning cache repository for this complete variant"
     )

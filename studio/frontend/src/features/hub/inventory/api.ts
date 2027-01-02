@@ -220,6 +220,7 @@ export interface GgufVariantDetail {
   cache_ref?: string | null;
   filename: string;
   quant: string;
+  legacy_quant?: string | null;
   display_label?: string | null;
   size_bytes: number;
   download_size_bytes?: number;

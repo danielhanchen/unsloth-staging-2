@@ -285,6 +285,7 @@ import {
   type ListSection,
   PICKER_EDGE,
   PICKER_GAP,
+  findSavedQuant,
   pickerDropOffset,
   pickerMinHeight,
   pickerWidth,
@@ -3816,9 +3817,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       return;
     }
     const fetched = list.filter((v) => v.downloaded === true);
-    const favorite = row.favoriteQuant?.toLowerCase();
     const quant =
-      (favorite && list.find((v) => v.quant.toLowerCase() === favorite)) ||
+      findSavedQuant(list, row.favoriteQuant) ||
       chooseQuant(target.remote && fetched.length > 0 ? fetched : list, [
         row.loadedQuant,
         defaultVariant,
@@ -4757,9 +4757,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       listing ??= await favoriteListingOnDisk(row, target);
       if (listing) {
         const { quants: list, defaultVariant, mlx, hasVision } = listing;
-        const favorite = row.favoriteQuant?.toLowerCase();
         const quant =
-          (favorite && list.find((v) => v.quant.toLowerCase() === favorite)) ||
+          findSavedQuant(list, row.favoriteQuant) ||
           chooseQuant(list, [
             row.loadedQuant,
             row.id === chosen?.id ? activeVariant : null,
@@ -4995,6 +4994,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         void reconcileGgufPinsAfterDelete(
           repo.repo_id,
           useHfTokenStore.getState().token || undefined,
+          variant.quant,
         ).finally(() => inventory.refreshInventory());
       },
     };
@@ -5139,11 +5139,14 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const renderRow = (row: Row, index: number) => {
     const rowQuant =
       row.loadedQuant ?? (row.id === chosen?.id ? activeVariant : null);
+    const onDisk = deviceQuants.get(row.inventoryKey ?? row.key) ?? NO_QUANTS;
+    const sole = soleOnDiskVariant(onDisk, row.favoriteQuant);
     const isChosen =
       row.id === chosen?.id &&
       (!row.favoriteQuant ||
         !rowQuant ||
-        rowQuant.toLowerCase() === row.favoriteQuant.toLowerCase());
+        rowQuant.toLowerCase() === row.favoriteQuant.toLowerCase() ||
+        rowQuant.toLowerCase() === sole?.quant.toLowerCase());
     const favorite = isFavorite(row);
     const npuOffer = row.kind === "npu" && !row.npu?.downloaded;
     const npuProgress =
@@ -5168,7 +5171,6 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     const sizeBytes =
       row.kind === "hub" && sizeFilter ? hubSizeOf(row.id) : undefined;
     const sizeLabel = sizeBytes ? formatBytes(sizeBytes) : null;
-    const onDisk = deviceQuants.get(row.inventoryKey ?? row.key) ?? NO_QUANTS;
     const hubCached =
       row.kind === "hub" && row.onDevice && row.hub?.isGguf
         ? cachedGgufById.get(row.id.toLowerCase())
@@ -5185,7 +5187,6 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     const manyQuants = onDisk.length + partials.length > 1;
     const wholeQuant = onDisk.length === 1 ? onDisk[0].quant : null;
     const soleQuant = row.favoriteQuant ?? (manyQuants ? null : wholeQuant);
-    const sole = soleOnDiskVariant(onDisk, row.favoriteQuant);
     const savedVariant = row.kind === "gguf" ? sole : undefined;
     const favoriteFolder = onDeviceMlx(row)
       ? updateCandidates.find(

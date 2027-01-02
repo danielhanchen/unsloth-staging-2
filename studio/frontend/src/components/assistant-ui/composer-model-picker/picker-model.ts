@@ -596,6 +596,22 @@ export interface QuantChoice {
   quant: string;
   downloaded?: boolean;
   partial?: boolean;
+  legacy_quant?: string | null;
+}
+
+/** The build a saved quant names. One on disk that had this name when it was saved comes before a download. */
+export function findSavedQuant<T extends QuantChoice>(
+  variants: readonly T[],
+  saved: string | null | undefined,
+): T | undefined {
+  const want = norm(saved);
+  if (!want) {
+    return undefined;
+  }
+  const named = variants.find((v) => norm(v.quant) === want);
+  return named && named.downloaded !== false
+    ? named
+    : (variants.find((v) => norm(v.legacy_quant) === want) ?? named);
 }
 
 export function downloadedQuants<T extends QuantChoice>(
@@ -625,7 +641,7 @@ export function soleOnDiskVariant<T extends QuantChoice>(
   favoriteQuant: string | null | undefined,
 ): T | undefined {
   if (favoriteQuant) {
-    return onDisk.find((v) => norm(v.quant) === norm(favoriteQuant));
+    return findSavedQuant(onDisk, favoriteQuant);
   }
   return onDisk.length === 1 ? onDisk[0] : undefined;
 }

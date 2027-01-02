@@ -64,6 +64,7 @@ from hub.utils.hf_cache_state import (
 from hub.utils.gguf import (
     HUB_MODEL_INFO_SINK,
     GgufVariantInfo,
+    bare_quant_alias,
     extract_quant_label,
     gguf_variant_family,
     gguf_variant_key,
@@ -71,6 +72,7 @@ from hub.utils.gguf import (
     iter_hf_cache_snapshots,
     is_big_endian_gguf_path,
     is_ideogram4_unconditional_gguf,
+    is_tagged_root_build,
     list_empty_gguf_variant_dirs,
     list_gguf_variants,
     list_local_gguf_variants,
@@ -2417,11 +2419,30 @@ async def get_gguf_variants_answer(
     )
 
 
+def _mark_saved_quant_names(rows: list[GgufVariantDetail]) -> None:
+    """A star saved as Q4_K_M before Q4_K_M-Paired/ had its own name still means that build, as in local loads."""
+    on_disk = [v for v in rows if v.downloaded or v.partial]
+    tagged = [
+        v for v in on_disk if v.downloaded and not v.partial and is_tagged_root_build(v.quant)
+    ]
+    if not tagged:
+        return
+    from core.inference.local_model_resolver import _legacy_variant_aliases
+
+    aliases = dict(_legacy_variant_aliases(on_disk))
+    for v in tagged:
+        saved = bare_quant_alias(v.quant)
+        if aliases.get(saved.lower()) == v.quant:
+            v.legacy_quant = saved
+
+
 async def _listed_variants_answer(repo_id: str, *request) -> VariantsAnswer:
     answer = await _scanned_variants_answer(repo_id, *request)
     rows = answer.response.variants
     if any(h3_partition(v.filename) for v in rows):
         await listing_thread(True, _mark_task_defaults, repo_id, rows)
+    if not answer.response.variant_format:
+        _mark_saved_quant_names(rows)
     return answer
 
 

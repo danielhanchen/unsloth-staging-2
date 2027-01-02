@@ -10,7 +10,7 @@ import { readSrc, registerBundlerResolver } from "./helpers/kit.ts";
 
 registerBundlerResolver();
 
-const { rememberedMissNote, sameVariant, withRememberedMiss } = await import(
+const { isSavedVariant, rememberedMissNote, sameVariant, withRememberedMiss } = await import(
   "../src/features/chat/utils/auto-load-remembered.ts"
 );
 const { loadFallbackNotice } = await import(
@@ -92,4 +92,14 @@ test("a stand-in load never overwrites the remembered model", () => {
   assert.match(source, DEFAULT_RECORD);
   assert.match(source, PASSES_MISS);
   assert.match(source, NOTES_ON_FAILURE);
+});
+
+test("the last used model is also found by the name an older version saved", () => {
+  const ggufVariant = "Q4_K_M-Paired/model-Q4_K_M-Paired";
+  const build = { ggufVariant, legacyQuant: "Q4_K_M" };
+  assert.ok(isSavedVariant(build, "q4_k_m"));
+  assert.ok(isSavedVariant(build, ggufVariant));
+  assert.ok(!isSavedVariant(build, "UD-Q4_K_L"));
+  assert.ok(!isSavedVariant({ ggufVariant }, "Q4_K_M"));
+  assert.ok(!isSavedVariant({ ggufVariant }, null));
 });

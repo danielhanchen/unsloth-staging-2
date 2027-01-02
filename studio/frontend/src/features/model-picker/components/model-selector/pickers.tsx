@@ -2275,7 +2275,7 @@ const SoleQuantGgufDeviceRow = memo(function SoleQuantGgufDeviceRow({
                   together,
                 );
                 if (isChatGgufTask(c.task)) {
-                  await reconcileGgufPinsAfterDelete(c.repo_id, hfToken || undefined);
+                  await reconcileGgufPinsAfterDelete(c.repo_id, hfToken || undefined, variant.quant);
                 } else if (isPinned) {
                   actions.get().togglePinned(c.repo_id, variant.quant);
                 }
@@ -3577,7 +3577,7 @@ function GgufVariantExpander({
                         onConfirm: async (together) => {
                           await onDeleteVariant(v.quant, v.cache_ref ?? v.cache_path, together);
                           if (isChatGgufTask(pipelineTag)) {
-                            await reconcileGgufPinsAfterDelete(repoId, hfToken);
+                            await reconcileGgufPinsAfterDelete(repoId, hfToken, v.quant);
                           } else if (pinnedKeys.includes(pinKey(repoId, v.quant))) {
                             togglePinnedQuant(repoId, v.quant);
                           }
@@ -7875,7 +7875,7 @@ export function HubModelPicker({
                 );
                 refreshCachedLists();
                 if (isChatGgufTask(diffusionTaskById.get(entry.repoId.toLowerCase()))) {
-                  await reconcileGgufPinsAfterDelete(entry.repoId, hfToken || undefined);
+                  await reconcileGgufPinsAfterDelete(entry.repoId, hfToken || undefined, entry.quant);
                 } else {
                   togglePinned(entry.repoId, entry.quant);
                 }

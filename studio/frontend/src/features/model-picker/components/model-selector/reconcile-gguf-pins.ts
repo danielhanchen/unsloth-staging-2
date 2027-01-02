@@ -34,6 +34,7 @@ async function hasRunnableNonGgufCopy(
 export async function reconcileGgufPinsAfterDelete(
   repoId: string,
   hfToken?: string,
+  deletedQuant?: string,
 ): Promise<void> {
   try {
     const inventory = await fetchCachedGgufInventory(hfToken);
@@ -65,11 +66,16 @@ export async function reconcileGgufPinsAfterDelete(
       }
     }
     for (const pin of pinnedQuantEntries(state.pinned)) {
+      // An older version saved the star by this shorter name. The star of the deleted quant still goes.
+      const savedName = (v: (typeof variants)[number]) =>
+        !!v.legacy_quant &&
+        ggufVariantsMatchForPicker(v.legacy_quant, pin.quant) &&
+        !(deletedQuant && ggufVariantsMatchForPicker(deletedQuant, pin.quant));
       if (
         modelIdsMatchForPicker(pin.repoId, repoId) &&
         !variants.some(
           (v) =>
-            ggufVariantsMatchForPicker(v.quant, pin.quant) &&
+            (ggufVariantsMatchForPicker(v.quant, pin.quant) || savedName(v)) &&
             v.downloaded &&
             !v.partial,
         )

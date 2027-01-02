@@ -84,7 +84,7 @@ for (const task of [null, "text-generation", "image-text-to-text", "text-to-imag
         diffusionTaskById: new Map([[repoId.toLowerCase(), task]]),
         mediaPageForTask: (value: string | null) => value && !["text-generation", "image-text-to-text"].includes(value) ? "images" : null,
         isChatGgufTask, usePinnedModelsStore, pinKey, togglePinned, togglePinnedQuant: togglePinned, unpinRepo,
-        reconcileGgufPinsAfterDelete: async (...args: unknown[]) => { reconciliations++; assert.equal(args[1], "hf_fixture_token"); await reconcile(...args); },
+        reconcileGgufPinsAfterDelete: async (...args: unknown[]) => { reconciliations++; assert.equal(args[1], "hf_fixture_token"); assert.equal(args[2], wholeRepo ? undefined : deleted); await reconcile(...args); },
         onDeleteVariant: async () => {}, deleteCachedModel: async () => {}, deleteCachedDataset: async () => {},
         refreshCachedLists: () => {}, prunePinnedQuantValidation: () => {}, setRefreshKey: () => {},
         // Memoized On Device rows reach the picker's callbacks through its actions holder.

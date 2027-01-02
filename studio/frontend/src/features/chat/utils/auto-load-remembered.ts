@@ -16,6 +16,17 @@ export function sameVariant(a: string | null, b: string | null): boolean {
   );
 }
 
+/** Also by the name an older version saved for this build. */
+export function isSavedVariant(
+  build: { ggufVariant: string | null; legacyQuant?: string },
+  saved: string | null,
+): boolean {
+  return (
+    sameVariant(build.ggufVariant, saved) ||
+    (!!build.legacyQuant && sameVariant(build.legacyQuant, saved))
+  );
+}
+
 const ENDS_SENTENCE_RE = /[.!?]$/;
 // The backend appends the llama-server log tail; the toast drops it.
 const SERVER_OUTPUT_RE = /\s*llama-server output:/i;

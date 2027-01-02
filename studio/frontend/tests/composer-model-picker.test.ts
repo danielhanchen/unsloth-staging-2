@@ -41,6 +41,7 @@ import {
   sectionsHaveRows,
   sliderLevels,
   sliderValue,
+  findSavedQuant,
   soleOnDiskVariant,
   sortConnectedRows,
 } from "../src/components/assistant-ui/composer-model-picker/picker-model.ts";
@@ -1799,7 +1800,7 @@ test("a pinned quant loads that quant, never the repo's default", () => {
   );
   assert.match(
     picker,
-    /\(favorite && list\.find\(\(v\) => v\.quant\.toLowerCase\(\) === favorite\)\) \|\|\s*chooseQuant\(/,
+    /findSavedQuant\(list, row\.favoriteQuant\) \|\|\s*chooseQuant\(/,
   );
   assert.match(
     picker,
@@ -1995,7 +1996,7 @@ test("a pinned-quant row reads its repo's disk state, opens its own Run settings
   const settings = picker.slice(picker.indexOf("const settingsMeta = async ("));
   assert.match(
     settings.slice(0, 1600),
-    /\(favorite && list\.find\(\(v\) => v\.quant\.toLowerCase\(\) === favorite\)\) \|\|\s*chooseQuant\(/,
+    /findSavedQuant\(list, row\.favoriteQuant\) \|\|\s*chooseQuant\(/,
   );
   assert.match(
     picker,
@@ -2105,6 +2106,17 @@ test("a one-quant or favorited exported GGUF row deletes that quant from the row
   assert.equal(soleOnDiskVariant([q4, q8], null), undefined);
   assert.equal(soleOnDiskVariant([q4, q8], "q8_0"), q8);
   assert.equal(soleOnDiskVariant([q4], "Q8_0"), undefined);
+  const paired = {
+    quant: "Q4_K_M-Paired/model-Q4_K_M-Paired.gguf",
+    legacy_quant: "q4_k_m",
+    downloaded: true,
+  };
+  assert.equal(soleOnDiskVariant([q8, paired], "Q4_K_M"), paired);
+  assert.equal(findSavedQuant([q4, paired], "Q4_K_M"), q4);
+  const notOnDisk = { ...q4, downloaded: false };
+  assert.equal(findSavedQuant([notOnDisk, paired], "Q4_K_M"), paired);
+  assert.equal(findSavedQuant([notOnDisk, q8], "Q4_K_M"), notOnDisk);
+  assert.equal(findSavedQuant([q8, paired], "Q6_K"), undefined);
   assert.equal(soleOnDiskVariant([], null), undefined);
   const picker = readSrc(
     "components/assistant-ui/composer-model-picker/composer-model-picker.tsx",

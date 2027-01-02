@@ -507,6 +507,7 @@ import {
 import {
   failureLabelFor,
   rememberedMissNote,
+  isSavedVariant,
   sameVariant,
   withRememberedMiss,
 } from "../utils/auto-load-remembered";
@@ -3199,6 +3200,7 @@ type AutoLoadCandidate = {
   ggufVariant: string | null;
   maxSeqLength: number;
   successLabel: string;
+  legacyQuant?: string;
   label?: string;
   strataConfig?: PerModelConfig;
 };
@@ -3871,6 +3873,7 @@ async function resolveAutoLoadCandidate(
     : downloaded;
   for (const variant of ordered) {
     const candidate = build(variant.quant);
+    if (variant.legacy_quant) candidate.legacyQuant = variant.legacy_quant;
     if (!isSkipped(candidate)) return candidate;
   }
   return null;
@@ -4819,7 +4822,7 @@ async function autoLoadSmallestModel(options?: AutoLoadOptions): Promise<{
       const isRemembered = remembered.has(source);
       const matchesVariant = (entry: AutoLoadCandidate): boolean =>
         (entry.ggufVariant === null && entry.kind === "gguf" && !source.listVariants) ||
-        sameVariant(entry.ggufVariant, wantedVariant);
+        isSavedVariant(entry, wantedVariant);
       const isTried = (entry: AutoLoadCandidate): boolean =>
         (exactVariant && !matchesVariant(entry)) ||
         skippedAutoLoadCandidates.has(
