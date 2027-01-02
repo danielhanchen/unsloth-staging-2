@@ -2123,6 +2123,20 @@ def _native_linux_system_rocm_lib_dirs(binary_dir: str = "") -> "list[str]":
     return out
 
 
+def _system_rocm_copies_old_bytes(lib_dirs: Iterable[str]) -> bool:
+    """rocm-systems issue 14886: of two small uploads in a row the second can write old bytes. Repaired in HIP 7.17 (ROCm 10.2)."""
+    from utils.hardware.amd import amd_kfd_hides_cache_line
+
+    # llama-server loads libamdhip64.so.7; where the installed ROCm has none, the bundle's is used.
+    hip = next(
+        (f"{d}/libamdhip64.so.7" for d in lib_dirs if os.path.exists(f"{d}/libamdhip64.so.7")), None
+    )
+    if hip is None:
+        return False
+    version = re.search(r"\.so\.7\.(\d+)", os.path.basename(os.path.realpath(hip)))
+    return version is not None and int(version[1]) < 17 and amd_kfd_hides_cache_line()
+
+
 # Artifacts are content no plan has; numbered lists are excluded as error-prone. Bounded runs limit backtracking.
 _CLOSED_CODE_FENCE = re.compile(
     r"(?<!`)(?P<bf>`{3,})(?!`)[^\r\n]{0,600}\r?\n[\s\S]{1,4000}?\r?\n[ \t>]*(?P=bf)`*[ \t]*(?:\r?\n|\Z)"
@@ -46590,6 +46604,8 @@ class LlamaCppBackend:
                     and LlamaCppBackend._system_rocm_hides_gpu(binary, _system_rocm)
                 ):
                     lib_dirs.extend(_system_rocm)
+                    if _system_rocm_copies_old_bytes(_system_rocm):
+                        env.setdefault("AMD_OPT_FLUSH", "0")
             lib_dirs.append(binary_dir)
             lib_dirs.extend(_oneapi_lib_dirs(binary_dir))
             _arch = platform.machine()

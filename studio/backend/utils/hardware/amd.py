@@ -633,6 +633,29 @@ def amd_kfd_gpu_gfx_targets(
     return targets
 
 
+def amd_kfd_hides_cache_line(nodes: str = "/sys/class/kfd/kfd/topology/nodes") -> bool:
+    """A gfx10.3 or gfx11 GPU whose L2 line size the kernel reports as 0: ROCm then assumes 64 bytes, the cards have 128."""
+    for path in glob.glob(os.path.join(glob.escape(nodes), "*", "properties")):
+        try:
+            with open(path, encoding = "utf-8") as fh:
+                version = re.search(r"\bgfx_target_version\s+(\d+)\b", fh.read())
+            target = int(version.group(1)) // 100 if version else 0
+            if target != 1003 and target // 100 != 11:
+                continue
+            for cache in glob.glob(
+                os.path.join(glob.escape(os.path.dirname(path)), "caches/*/properties")
+            ):
+                with open(cache, encoding = "utf-8") as fh:
+                    text = fh.read()
+                if re.search(r"\blevel\s+2\b", text) and re.search(
+                    r"\bcache_line_size\s+0\b", text
+                ):
+                    return True
+        except (OSError, UnicodeDecodeError):
+            continue
+    return False
+
+
 def hsa_override_gfx_target() -> Optional[str]:
     """gfx target HSA_OVERRIDE_GFX_VERSION forces on every GPU, else None; mirrors libhsakmt parsing."""
     if any(key.startswith("HSA_OVERRIDE_GFX_VERSION_") for key in os.environ):

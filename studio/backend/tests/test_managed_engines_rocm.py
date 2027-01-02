@@ -475,6 +475,17 @@ def test_rocm_mask_follows_an_inherited_rocr_mask(monkeypatch):
     assert "ROCR_VISIBLE_DEVICES" not in env
 
 
+def test_engine_on_a_card_without_a_reported_cache_line_copies_whole_lines(monkeypatch):
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising = False)
+    for hidden, env, flush in (
+        (True, {}, "0"),
+        (False, {}, None),
+        (True, {"AMD_OPT_FLUSH": "1"}, None),
+    ):
+        monkeypatch.setattr(managed_engine, "amd_kfd_hides_cache_line", lambda: hidden)
+        assert managed_engine._rocm_visibility(env, [0, 1]).get("AMD_OPT_FLUSH") == flush
+
+
 def test_kfd_topology_names_each_gpu_in_hip_order(tmp_path):
     from utils.hardware.amd import amd_kfd_gpu_gfx_targets
 

@@ -25,6 +25,7 @@ import httpx
 
 from utils.debug_log_sources import MANAGED_ENGINE_LOG_FAMILIES
 from utils.hardware.hardware import resolve_requested_gpu_ids
+from utils.hardware.amd import amd_kfd_hides_cache_line
 from utils.rocm_blas_env import strip_torch_blas_env
 
 from . import usage_cap
@@ -750,7 +751,11 @@ def _rocm_visibility(env: dict, gpu_ids) -> dict:
     if mask is None:
         env.pop("ROCR_VISIBLE_DEVICES", None)
         mask = physical
-    return {"HIP_VISIBLE_DEVICES": mask, "CUDA_VISIBLE_DEVICES": mask}
+    out = {"HIP_VISIBLE_DEVICES": mask, "CUDA_VISIBLE_DEVICES": mask}
+    # rocm-systems issue 14886: without it a model split over two RX 7000 cards answers with wrong words.
+    if "AMD_OPT_FLUSH" not in env and amd_kfd_hides_cache_line():
+        out["AMD_OPT_FLUSH"] = "0"
+    return out
 
 
 # SGLang raises when its derived gRPC port (HTTP + 10000) exceeds 65535.

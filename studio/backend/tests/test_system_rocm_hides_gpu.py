@@ -26,6 +26,7 @@ if not hasattr(sys.modules["structlog"], "get_logger"):
 
 from core.inference import llama_cpp as llama_module  # noqa: E402
 from core.inference.llama_cpp import LlamaCppBackend  # noqa: E402
+from utils.hardware.amd import amd_kfd_hides_cache_line  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason = "runs a POSIX shell stub")
 
@@ -220,3 +221,63 @@ def test_a_bundle_that_lists_fewer_cards_keeps_the_system_rocm(monkeypatch, tmp_
     _hipblaslt(sysrocm, _OTHER, per_arch_dir = False)
     _hipblaslt(binary.parent, _WAIT, per_arch_dir = True)
     assert _ld(LlamaCppBackend._llama_server_env_for_binary(str(binary)))[0] == sysrocm
+
+
+def _kfd_node(nodes: Path, number: int, gfx: int, line: int):
+    cache = nodes / str(number) / "caches" / "1"
+    cache.mkdir(parents = True)
+    (nodes / str(number) / "properties").write_text(f"simd_count 64\ngfx_target_version {gfx}\n")
+    (cache / "properties").write_text(f"level 2\nsize 6144\ncache_line_size {line}\n")
+
+
+@pytest.mark.parametrize(
+    "gfx, line, hidden",
+    [
+        (110000, 0, True),
+        (110501, 0, True),
+        (100300, 0, True),
+        (110000, 128, False),
+        (120001, 0, False),
+        (90010, 0, False),
+    ],
+)
+def test_cache_line_size_that_the_kernel_does_not_report(tmp_path, gfx, line, hidden):
+    (tmp_path / "0").mkdir()
+    (tmp_path / "0" / "properties").write_text("simd_count 0\ngfx_target_version 0\n")
+    _kfd_node(tmp_path, 1, gfx, line)
+    assert amd_kfd_hides_cache_line(str(tmp_path)) is hidden
+    assert amd_kfd_hides_cache_line(str(tmp_path / "missing")) is False
+
+
+@pytest.mark.parametrize(
+    "hip, hidden, typed, flush",
+    [
+        ("libamdhip64.so.7.16.26385-0000000", True, None, "0"),
+        ("libamdhip64.so.7.2.70204", True, None, "0"),
+        ("libamdhip64.so.6.4.60404", True, None, None),  # the bundle's HIP is used
+        ("libamdhip64.so.7.17.26434-0000000", True, None, None),
+        ("libamdhip64.so.7", True, None, None),  # version unknown
+        ("libamdhip64.so.7.16.26385-0000000", False, None, None),
+        ("libamdhip64.so.7.16.26385-0000000", True, "1", "1"),
+    ],
+)
+def test_installed_rocm_that_can_copy_old_bytes(
+    monkeypatch, tmp_path, linux_host, hip, hidden, typed, flush
+):
+    binary, _sysrocm, _calls = _make_server(tmp_path, mixed = _GPU, bundled = _GPU)
+    rocm = tmp_path / "rocm" / "lib"
+    rocm.mkdir(parents = True)
+    (rocm / hip).write_bytes(b"")
+    soname = hip[: len("libamdhip64.so.7")]
+    if hip != soname:
+        (rocm / soname).symlink_to(hip)
+    monkeypatch.setattr("utils.hardware.amd.amd_kfd_hides_cache_line", lambda: hidden)
+    monkeypatch.delenv("AMD_OPT_FLUSH", raising = False)
+    if typed is not None:
+        monkeypatch.setenv("AMD_OPT_FLUSH", typed)
+    _use_system_rocm(monkeypatch, str(rocm))
+    env = LlamaCppBackend._llama_server_env_for_binary(str(binary))
+    assert _ld(env)[0] == str(rocm)
+    assert env.get("AMD_OPT_FLUSH") == flush
+    env = LlamaCppBackend._llama_server_env_for_binary(str(binary), use_system_rocm = False)
+    assert env.get("AMD_OPT_FLUSH") == typed
