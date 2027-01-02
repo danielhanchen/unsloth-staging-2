@@ -48,6 +48,7 @@ from .cells import (
     join_question_options,
     paragraph_needs_options,
     message_list_columns,
+    refresh_answer_records,
     system_cells,
     system_column,
     unwrap_message_column,
@@ -433,6 +434,7 @@ def _format_dataset(
             ],
         }
 
+    dataset = refresh_answer_records(dataset)
     if custom_format_mapping:
         try:
             if format_type == "alpaca":

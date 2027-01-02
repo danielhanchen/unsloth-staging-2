@@ -30,6 +30,31 @@ def _finite(value):
     return value
 
 
+# `value` and `aliases` alone could be an entity that the dataset teaches the model to write as JSON.
+_ANSWER_RECORD = {"value", "aliases", "normalized_value"}
+
+
+def is_answer_record(value):
+    """A TriviaQA answer: `value` is the answer, and `aliases` lists it with the other forms a grader accepts."""
+    if not isinstance(value, dict) or not _ANSWER_RECORD <= value.keys():
+        return False
+    answer, aliases = value["value"], value["aliases"]
+    return (
+        isinstance(answer, str)
+        and bool(answer.strip())
+        and isinstance(aliases, list)
+        and answer in aliases
+    )
+
+
+def refresh_answer_records(dataset):
+    """`datasets` does not see a change in `cell_text`: a new fingerprint keeps rows cached before it out."""
+    features = getattr(dataset, "features", None) or {}
+    if any(isinstance(f, dict) and _ANSWER_RECORD <= f.keys() for f in features.values()):
+        return dataset.select_columns(list(features))
+    return dataset
+
+
 def cell_text(value):
     """None and NaN become empty text, since None would train the word None."""
     if value is None:
@@ -40,6 +65,8 @@ def cell_text(value):
         if isinstance(answer, list):
             answer = answer[0] if answer else None
         return cell_text(answer)
+    if is_answer_record(value):
+        return value["value"]
     if isinstance(value, str):
         return value
     if isinstance(value, float) and value != value:

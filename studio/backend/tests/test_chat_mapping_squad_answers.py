@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import json
+
 import pytest
 from datasets import Dataset
 
-from utils.datasets import apply_chat_template_to_dataset, format_dataset
+from utils.datasets import apply_chat_template_to_dataset, cells, format_dataset
 from utils.datasets.cells import cell_text
 
 
@@ -27,6 +29,90 @@ def test_chat_mapping_trains_the_squad_answer_not_the_dict(mapping):
 
     reply = result["dataset"][0]["conversations"][-1]
     assert reply == {"role": "assistant", "content": "Saint Bernadette Soubirous"}
+
+
+_TRIVIA = {"question": "user", "answer": "assistant"}
+
+
+def _trivia_rows(**more):
+    answer = {
+        "aliases": ["The Nile", "Nile"],
+        "normalized_aliases": ["nile"],
+        "matched_wiki_entity_name": "",
+        "normalized_matched_wiki_entity_name": "",
+        "normalized_value": "nile",
+        "type": "WikipediaEntity",
+        "value": "Nile",
+    }
+    row = {"question": "Which river flows through Cairo?", "question_id": "tc_1"}
+    return Dataset.from_list([{**row, "answer": {**answer, **more}}])
+
+
+@pytest.mark.parametrize("prompt", [{}, {"__system_prompt": "Be brief."}], ids = ["", "system"])
+@pytest.mark.parametrize("format_type", ["auto", "chatml", "alpaca"])
+def test_a_trivia_qa_answer_is_trained_without_its_aliases(format_type, prompt):
+    from hub.utils.dataset_format import check_dataset_format
+
+    rows = _trivia_rows()
+    assert check_dataset_format(rows)["suggested_mapping"] == _TRIVIA
+    mapped = format_dataset(
+        rows, format_type = format_type, custom_format_mapping = {**_TRIVIA, **prompt}
+    )["dataset"][0]
+    reply = mapped["output"] if format_type == "alpaca" else mapped["conversations"][-1]["content"]
+    assert reply == "Nile"
+
+
+def test_a_trivia_qa_answer_is_trained_without_picking_columns():
+    chat = format_dataset(_trivia_rows())["dataset"][0]["conversations"]
+    assert [turn["content"] for turn in chat] == ["Which river flows through Cairo?", "Nile"]
+
+
+@pytest.mark.parametrize(
+    "more",
+    [{"value": "<unk>", "aliases": []}, {"value": "Congo"}, {"value": None}, {"value": " "}],
+    ids = ["test split", "not an alias", "no value", "blank"],
+)
+def test_a_record_that_does_not_name_its_answer_stays_json(more):
+    rows = _trivia_rows(**more)
+    chat = format_dataset(rows, custom_format_mapping = _TRIVIA)["dataset"][0]["conversations"]
+    assert json.loads(chat[-1]["content"]) == rows[0]["answer"]
+
+
+def test_a_json_reply_with_a_value_and_aliases_stays_json():
+    entity = {"value": "New York", "aliases": ["New York", "NYC"], "type": "city"}
+    rows = Dataset.from_list([{"question": "Which city?", "answer": entity}])
+    chat = format_dataset(rows, custom_format_mapping = _TRIVIA)["dataset"][0]["conversations"]
+    assert json.loads(chat[-1]["content"]) == entity
+    assert cells.refresh_answer_records(rows) is rows
+
+
+def test_rows_cached_before_the_answer_rule_are_not_used_again(tmp_path, monkeypatch):
+    from datasets import load_dataset
+
+    path = str(tmp_path / "rows.parquet")
+    _trivia_rows().to_parquet(path)
+
+    def reply():
+        rows = load_dataset(
+            "parquet", data_files = path, split = "train", cache_dir = str(tmp_path / "cache")
+        )
+        mapped = format_dataset(rows, custom_format_mapping = _TRIVIA)["dataset"]
+        return mapped[0]["conversations"][-1]["content"]
+
+    with monkeypatch.context() as before:
+        before.setattr(cells, "is_answer_record", lambda value: False)
+        before.setattr("utils.datasets.dataset_utils.refresh_answer_records", lambda rows: rows)
+        assert reply().startswith("{")
+    assert reply() == "Nile"
+
+
+def test_kto_and_dpo_read_a_trivia_qa_answer_as_the_reply():
+    from core.training.preference import build_preference_dataset
+
+    rows = _trivia_rows().add_column("label", [True]).add_column("rejected", ["Congo"])
+    assert build_preference_dataset(rows, "kto")[0][0]["completion"][0]["content"] == "Nile"
+    pair = build_preference_dataset(rows, "dpo", {"chosen_column": "answer"})[0][0]
+    assert (pair["chosen"][0]["content"], pair["rejected"][0]["content"]) == ("Nile", "Congo")
 
 
 class _TurnTokenizer:

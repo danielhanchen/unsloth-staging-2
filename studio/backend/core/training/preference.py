@@ -414,11 +414,16 @@ def _conversation(value: Any) -> Optional[list[dict]]:
     ]
 
 
+def _reply_text(value: Any) -> str:
+    from utils.datasets.cells import is_answer_record
+    return value["value"] if is_answer_record(value) else _content_text(value)
+
+
 def _split_conversation(value: Any) -> tuple[Optional[list[dict]], list[dict]]:
     """A response column that holds the whole conversation: (prompt turns, final assistant reply)."""
     messages = _conversation(value)
     if messages is None:
-        return None, _assistant(_content_text(value))
+        return None, _assistant(_reply_text(value))
     if messages[-1]["role"] != "assistant":
         raise PreferenceConfigError(
             "A chosen / rejected conversation does not end on an assistant turn."
@@ -511,7 +516,7 @@ def _completion_after_prompt(value: Any, prompts: list[list[dict]]) -> list[dict
     """A conversation that repeats one of `prompts` keeps every turn after it, not just the last reply."""
     messages = _messages(value)
     if messages is None:
-        text = _content_text(value)
+        text = _reply_text(value)
         if not text.strip():
             raise EmptyRowError("A chosen, rejected or completion response is empty.")
         return _assistant(text)
@@ -691,10 +696,12 @@ def build_preference_dataset(
 ):
     """Map a Hugging Face Dataset to TRL's conversational preference layout; returns (dataset, columns)."""
     from datasets import Value
+    from utils.datasets.cells import refresh_answer_records
 
     settings = settings or {}
     if method not in METHODS:
         raise PreferenceConfigError(f"Unknown preference method {method!r}.")
+    dataset = refresh_answer_records(dataset)
     columns = list(getattr(dataset, "column_names", None) or [])
     cols = resolve_columns(method, columns, settings, getattr(dataset, "features", None))
     if "completion" in cols and not settings.get("completion_column") and len(dataset):
