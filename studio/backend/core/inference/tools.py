@@ -25678,7 +25678,6 @@ def _truncate(
     elif show_end and file_read is None and limit >= 512:
         end = text[-(limit // 4) :]
         end = end[end.find("\n", 0, len(end) // 2) + 1 :]
-        # The rest of a block whose first lines are hidden can name it, and does not show it.
         rest = _BROKEN_END_BLOCK.match(end)
         full = end[rest.end() :] if rest else end
         room = limit - len(end) - len(_OUTPUT_GAP)

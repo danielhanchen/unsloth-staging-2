@@ -22,7 +22,6 @@ _MAX_ITEMS = 24
 _NUMBERED = re.compile(
     r"(?!\d{4}-\d{2}-\d{2}\b|\d{1,2}:\d{2}:\d{2}\b)(?:\S*?[^\s:]:)?\d+[:-]|[ \t]*\d+\t"
 )
-# src/red/load.py holds the words of red_load, not the name.
 _NAMED = re.compile(r"[^\W_]+(?:_+[^\W_]+)+")
 _ITEMS = re.compile(r"[,;\n،؛、，；。？！]|[.?!؟।](?=\s|$)|\b(?:and|or|then)\b", re.IGNORECASE)
 # BM25 saturation with less length weight, as passages are short.
@@ -203,7 +202,6 @@ def _under(
 
 
 def cut_block(text: str, cut: int, request: str, chars: int) -> int:
-    """Where the enclosing block that text[:cut] breaks off and the request names starts, at most chars back, else cut."""
     after = next((line for line in text[cut : cut + chars].split("\n") if line.strip()), "")
     indent = len(after) - len(after.lstrip())
     if not indent:
@@ -270,7 +268,6 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
         or [place for place in column if place[1].startswith("##") and hit_count(place[1])]
         for column in _best(hidden, 0, request)
     ]
-    # What names the most of it goes first, with the lines under it; what stands in those needs no quote.
     most = []
     for column in columns:
         if not column:
@@ -306,7 +303,6 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
     lines, seen = [], 0
     for at, (end, quote) in sorted(found.items()):
         if at >= seen:
-            # Beside a line number of its own (grep -n, cat -n) ours gets reported instead.
             number = (
                 "" if _NUMBERED.match(quote) else f"[line {first + hidden.count(chr(10), 0, at)}] "
             )
