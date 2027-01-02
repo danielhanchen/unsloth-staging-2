@@ -358,3 +358,73 @@ def test_every_tool_loop_hands_over_what_was_asked(monkeypatch, loop):
     ]
     loop(monkeypatch, execute, messages)
     assert asked == [ASK]
+
+
+def test_a_cut_result_shows_the_omitted_lines_the_request_asks_for(monkeypatch):
+    shelves = [f"{n}. Shelf {n} holds {n % 9} boxes, counted last week." for n in range(1, 500)]
+    shelves[211] = "The door code of the Lisbon office is 7967."
+    text = "\n".join(shelves)
+
+    def cut(request, text = text):
+        monkeypatch.setattr(tools, "_loaded_context_tokens", lambda: None)
+        token = tools._REQUEST_TEXT.set(request)
+        try:
+            return tools._truncate(text, 4000, show_end = True)
+        finally:
+            tools._REQUEST_TEXT.reset(token)
+
+    out = cut("Read notes.txt and tell me the door code of the Lisbon office.")
+    assert f"[line 212] {shelves[211]}\n" in out and shelves[-1] in out
+    assert len(out.split("\n\n... (truncated")[0]) <= 4000
+    # What the shown part says too, or nothing says, adds nothing.
+    plain = cut("")
+    assert cut("How many boxes does the shelf hold?") == plain
+    assert cut("Is there a garage?") == plain
+
+
+def test_a_name_whose_parts_are_shown_apart_is_found_with_what_it_holds():
+    names = [f"{color}_{act}" for color in ("red", "blue", "green") for act in ("load", "send")]
+    code = [f"def {n}(item):\n    limit = {k}\n\n    return item\n\n" for k, n in enumerate(names)]
+    hidden = "\n".join(code)
+    shown = "def red_load():\ndef teal_send():\n"
+    found = cut_matches.hidden_lines(hidden, 40, shown, "What does red_send hold?", 500)
+    assert found == "[line 46] def red_send(item):\n    limit = 1\n\n    return item"
+    people = [
+        f"{a} {b}" for a in ("Ada", "Bob", "Cid", "Dan") for b in ("Ash", "Elm", "Oak", "Yew")
+    ]
+    rows = "\n".join(f"{n},{name},third floor on the left,{n * 7}" for n, name in enumerate(people))
+    found = cut_matches.hidden_lines(rows, 9, "Bob Ash\nCid Oak", "Where does Bob Oak sit?", 500)
+    assert found == "[line 15] 6,Bob Oak,third floor on the left,42"
+
+
+def test_headings_and_midline_fragments_keep_exact_lines_and_following_quotes():
+    detached = (
+        "## Section About Very Long Heading Title For Testing Overshoot\n"
+        + "\n".join(f"filler line {i} with ordinary text" for i in range(25))
+        + "\nThe alpha_code is 1111.\nplain separator line\nThe beta_code is 2222.\n"
+    )
+    out = cut_matches.hidden_lines(detached, 10, "", "What are alpha_code and beta_code?", 800)
+    assert "1111" in out and "2222" in out
+
+    adjacent = (
+        "intro line 1\n\n## Lisbon Office\nThe door code is 7967.\n\n"
+        "## Porto Office\nThe gate code is 4321.\n"
+    )
+    out = cut_matches.hidden_lines(
+        adjacent, 1, "", "What is the Lisbon door code and Porto gate code?", 500
+    )
+    assert "[line 3] ## Lisbon Office\nThe door code is 7967." in out
+    assert "[line 6] ## Porto Office\nThe gate code is 4321." in out
+
+    indented = (
+        "def big():\n"
+        "    " + ("filler words here " * 22) + ". The door code is 7967.\n"
+        "    unrelated_sibling = 100\n"
+    )
+    assert "unrelated_sibling" not in cut_matches.hidden_lines(
+        indented, 1, "", "What is the door code?", 500
+    )
+    double_space = "The door code is 7967.  " + ("more text on same line " * 18) + "\nnext line\n"
+    assert "more text on same line" not in cut_matches.hidden_lines(
+        double_space, 1, "", "What is the door code?", 500
+    )
