@@ -2,7 +2,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 """Gemma 4 26B and Qwen3.5 35B with an expert cache: one chat that filled the context left 145 MiB of a 12 GB
-card under Linux."""
+card under Linux, and Gemma 20 MiB on Windows, where CUDA counts the memory of other programs as free."""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ RTX3080 = _card("RTX 3080", "8.6", 10240, 9900)
 RTX3060 = _card("RTX 3060", "8.6", 12288, 11900)
 RTX4080 = _card("RTX 4080", "8.9", 16376, 15900, ctx = 262144)
 BUSY = {"free_mib": 11420, "cuda_free_mib": 11900, "cuda_sm_count": 28}
+BUSY16 = {"free_mib": 15420, "cuda_free_mib": 15900, "cuda_sm_count": 76}
+PIECES = {"n_ubatch": 2048}
 # system, model, card, the floor
 CASES = {
     "8gb_pieces_of_1120": ("linux", GEMMA, RTX3070, "304"),
@@ -44,13 +46,16 @@ CASES = {
     "qwen35": ("linux", QWEN35, RTX3060, "304"),
     "qwen35_10gb": ("linux", QWEN35, {**RTX3080, "disable_vision": True}, "304"),
     "qwen35_16gb": ("linux", QWEN35, {**RTX4080, "ctx": 0}, "304"),
+    "windows": ("win", GEMMA, {**RTX3060, **BUSY, **PIECES}, None),
+    "wsl": ("linux", GEMMA, {**RTX3060, **BUSY, **PIECES, "wsl": True}, None),
     # No expert cache, a launch that has a limit, and values set by hand: as before.
     "pieces_of_1536": ("linux", GEMMA, {**RTX3060, "n_ubatch": 1536}, ""),
     "qwen35_pieces_of_1024": ("linux", QWEN35, {**RTX3060, "n_ubatch": 1024}, ""),
     "has_one": ("linux", GEMMA, RTX4080, ""),
     "qwen36": ("linux", QWEN36, RTX3060, ""),
-    "windows": ("win", GEMMA, {**RTX3060, **BUSY}, ""),
-    "wsl": ("linux", GEMMA, {**RTX3060, **BUSY, "wsl": True}, ""),
+    "windows_pieces_of_512": ("win", GEMMA, {**RTX3060, **BUSY, "n_ubatch": 512}, ""),
+    "windows_10gb": ("win", GEMMA, {**RTX3080, **PIECES}, ""),
+    "windows_16gb": ("win", GEMMA, {**RTX4080, **BUSY16, **PIECES, "ctx": 32768}, ""),
     "qwen35_windows": ("win", QWEN35, {**RTX3060, **BUSY}, ""),
     "typed_floor": ("linux", GEMMA, {**RTX3060, "env": {FLOOR: "0"}}, ""),
     "no_cache": ("linux", E4B, RTX3060, ""),
@@ -80,8 +85,13 @@ def test_prompt_groups_leave_memory_free(plans, name):
     assert ("--moe-cache-mib" in now[2]) == (name != "no_cache")
     env, old = now[0]["env_added"], dict(was[0]["env_added"])
     want = CASES[name][3]
+    if want is None:
+        probe = CASES[name][2]
+        own = lc._CUDA_CONTEXT_MIB + lc._CUDA_CONTEXT_MIB_PER_SM * probe["cuda_sm_count"]
+        want = str(int(-(-(512 + 480 + own) // 1)))
     if want:
-        assert FLOOR not in old
+        # Some launches had 288 already, which on WSL2 is less than the other programs use.
+        assert old.get(FLOOR) in (None, "288")
         old |= {FLOOR: want, RETRY: "1"}
     old.pop(SWITCH, None)
     env = {k: v for k, v in env.items() if k != SWITCH}
