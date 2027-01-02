@@ -25567,6 +25567,9 @@ _SED_READ = re.compile(
 
 _OUTPUT_GAP = "\n... [output omitted] ...\n"
 _FAILURE_LINE = re.compile(r"^(?:fail(?:ed|ure)?|error|fatal|panic)\b", re.I | re.M | re.ASCII)
+_BROKEN_END_BLOCK = re.compile(
+    r"(?:[ \t]*\r?\n)*[ \t]+\S[^\n]*(?:\n(?:(?:[ \t]+\S[^\n]*|[ \t]*\r?)\n)*(?:[ \t]+\S[^\n]*\Z)?)?"
+)
 
 
 def _hidden_matches(hidden: str, first: int, shown: str, chars: int) -> str:
@@ -25580,6 +25583,19 @@ def _hidden_matches(hidden: str, first: int, shown: str, chars: int) -> str:
     except Exception:  # noqa: BLE001 -- the output itself is still an answer
         logger.debug("output matches failed", exc_info = True)
         return ""
+
+
+def _cut_block(text: str, cut: int, chars: int) -> int:
+    request = _REQUEST_TEXT.get()
+    if not request:
+        return cut
+    from . import cut_matches  # noqa: PLC0415
+
+    try:
+        return cut_matches.cut_block(text, cut, request, chars)
+    except Exception:  # noqa: BLE001 -- the output itself is still an answer
+        logger.debug("cut block failed", exc_info = True)
+        return cut
 
 
 def _truncate(
@@ -25662,21 +25678,33 @@ def _truncate(
     elif show_end and file_read is None and limit >= 512:
         end = text[-(limit // 4) :]
         end = end[end.find("\n", 0, len(end) // 2) + 1 :]
+        rest = _BROKEN_END_BLOCK.match(end)
+        full = end[rest.end() :] if rest else end
         room = limit - len(end) - len(_OUTPUT_GAP)
         intro = f"{_OUTPUT_GAP}Lines of it about the request:\n"
 
         def about(prefix: str) -> str:
             hidden = text[len(prefix) : len(text) - len(end)]
-            return _hidden_matches(hidden, prefix.count("\n") + 1, prefix + end, limit // 8)
+            return _hidden_matches(hidden, prefix.count("\n") + 1, prefix + full, limit // 8)
 
-        prefix, boundary = _head_whole_lines(text, room)
-        if found := about(prefix):
+        def cut_at(room: int) -> tuple[str, bool, str]:
+            prefix, boundary = _head_whole_lines(text, room)
+            found = about(prefix)
+            # A block the cut goes through is quoted whole: its name alone looks like an answer.
+            cut = _cut_block(text, len(prefix), limit // 8) if boundary else len(prefix)
+            if 0 < cut < len(prefix):
+                whole = prefix[:cut].removesuffix("\n")
+                if whole and (more := about(whole)) and more != found:
+                    return whole, True, more
+            return prefix, boundary, found
+
+        prefix, boundary, found = cut_at(room)
+        if found:
             before = found
-            prefix, boundary = _head_whole_lines(text, room - len(intro) - len(found))
+            prefix, boundary, found = cut_at(room - len(intro) - len(found))
             # The lines that made way can hold an answer too.
-            if (found := about(prefix)) != before:
-                prefix, boundary = _head_whole_lines(text, room - len(intro) - limit // 8)
-                found = about(prefix)
+            if found != before:
+                prefix, boundary, found = cut_at(room - len(intro) - limit // 8)
         gap = f"{intro}{found}{_OUTPUT_GAP}" if found else _OUTPUT_GAP
         split = prefix + gap + end
         if _dense_char_limit(split, cap, cost) >= len(split):
