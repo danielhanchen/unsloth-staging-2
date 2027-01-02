@@ -17,27 +17,32 @@ _PROGRESS = re.compile(
     r"|[█▓▒░━╸═]"
     r"|[\|[][=#]{2,}[>=#]"
 )
+# "Epoch 3, loss 0.4" is text, "Europe,3,0.4" and "Europe, 3" are cells.
+_CELLS = re.compile(r"[;\t]|,(?!\s+[^\W\d_])")
 
 
 def _plain(line: str) -> str:
     return _STYLE.sub("", line) if "\x1b" in line else line
 
 
-def _redraws(new: str, old: str) -> bool:
+def _redraws(new: str, old: str, move: str) -> bool:
     old_plain = _plain(old)
     if not old_plain.strip():
         return True
-    if not _PROGRESS.search(old_plain):
-        return False
     new_plain = _plain(new)
+    words = _WORD.findall(old_plain)
+    if not _PROGRESS.search(old_plain):
+        # A spinner or a counter without a bar: the same words, and no cells of a table.
+        if move[0] != "\r" or not words or _CELLS.search(old_plain):
+            return False
+        return _WORD.findall(new_plain) == words
     if not new_plain.strip():
         return True
-    words = _WORD.findall(old_plain)
     return _WORD.findall(new_plain) == words and (bool(words) or bool(_PROGRESS.search(new_plain)))
 
 
 def settled(text: str) -> str:
-    rows, at, over = [""], 0, False
+    rows, at, over = [""], 0, ""
     for n, piece in enumerate(_MOVES.split(text)):
         if n % 2 == 0:
             if not piece:
@@ -46,17 +51,17 @@ def settled(text: str) -> str:
                 rows[at] += piece
             elif rows[at] and "\x1b" in piece and not _plain(piece) and not _ERASE.search(piece):
                 continue
-            elif _redraws(piece, rows[at]):
+            elif _redraws(piece, rows[at], over):
                 rows[at] = piece
             else:
                 at += 1
                 rows.insert(at, piece)
-            over = False
+            over = ""
         elif piece[0] == "\x1b":
             at = max(0, at - (int(piece[2:-1] or 1) or 1))
-            over = True
+            over = piece
         else:
-            over = True
+            over = piece
             if piece == "\n":
                 at += 1
                 if at == len(rows):
