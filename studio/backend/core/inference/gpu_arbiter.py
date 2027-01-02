@@ -631,6 +631,12 @@ def require_no_foreign_generations(
         raise exc.as_http_exception(path) from exc
 
 
+def wait_for_late_release() -> None:
+    late_release = sys.modules.get("core.inference.late_release")
+    if late_release is not None:
+        late_release.wait()
+
+
 def acquire_for_request(
     owner: str,
     register = None,
@@ -667,6 +673,8 @@ def acquire_for(
     from utils.account_context import current_account_id
 
     acting = account_id or current_account_id()
+    # Outside _lock: a late holder may need it; coreside must see the freed VRAM.
+    wait_for_late_release()
     # A mask call arriving before register returns must stay off the card.
     handover = owner != DIFFUSION or register is not None or replacing
     with _lock, _handover_fence() if handover else nullcontext():
@@ -779,7 +787,8 @@ def acquire_for(
         # A raising registration loaded nothing and must not take residency.
         if claims:
             _prior_account, _owner_account = _owner_account, acting
-        return result
+    wait_for_late_release()
+    return result
 
 
 def would_evict(

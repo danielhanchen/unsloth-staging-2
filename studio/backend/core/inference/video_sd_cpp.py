@@ -623,6 +623,7 @@ def run_load(
                 host.commit_load_budget_fraction("video")
             finally:
                 backend._teardown_waiters -= 1
+    host.late_release.wait()
     host.page_read_ahead.note([Path(p) for p in (*paths.values(), upscaler) if p])
     host.page_read_ahead.loaded("video")
 

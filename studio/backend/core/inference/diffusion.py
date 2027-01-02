@@ -528,7 +528,7 @@ from . import diffusion_prompt_cache as prompt_cache
 from . import diffusion_embeddings
 from . import diffusion_minimax_h3_image_shared_encode as h3_shared_encode
 from . import diffusion_failed_load_cleanup as failed_load_cleanup
-from . import load_tail
+from . import late_release, load_tail
 from . import diffusion_gc_settle
 from . import diffusion_q21_host_prefix as q21_host_prefix
 from . import diffusion_te_release as te_release
@@ -14764,6 +14764,9 @@ class DiffusionBackend:
                     self._unload_locked()
                 finally:
                     self._release_teardown_locked()
+            late_release.wait()
+            with self._lock:
+                self._raise_if_load_cancelled(_load_token)
                 from .._triton_guard import card_after_unload
 
                 card_after_unload(logger, gpu_ordinal, "image")
@@ -27228,6 +27231,7 @@ class DiffusionBackend:
         cuda_graph.uninstall_all(state.cuda_graphs, flush = False)
         uninstall_static_step_skip(state.pipe)
         prompt_cache.release(state.pipe)
+        held_parts = late_release.held_parts(state.pipe)
         if getattr(state.family, "name", None) == MINIMAX_H3_IMAGE_FAMILY_NAME:
             try:
                 state.pipe.release()
@@ -27268,6 +27272,7 @@ class DiffusionBackend:
         finally:
             # finally: a sticky CUDA fault must not keep the pinned chunks locked.
             release_pinned_host_memory()
+        late_release.after_unload(held_parts, logger)
         # Must follow clear_gpu_cache() (runs gc) so the freed staging buffers can be returned.
         reclaim_host_memory(logger = logger)
         numpy_huge_pages.refresh()
