@@ -1,0 +1,88 @@
+name: local tests 9939281
+'on':
+  push:
+    branches:
+    - pr-9939281-localtests-ci
+permissions:
+  contents: read
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+defaults:
+  run:
+    shell: bash
+jobs:
+  macos-15:
+    name: macos-15 ${{ matrix.arm }} ${{ matrix.shard }}
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - arm: head
+          sha: b90a2b99dcac8a038aa43b9363252bfedf78f12b
+          kind: named
+          shard: named
+          list: '-'
+          part: 1
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        path: _st
+        ref: ${{ github.sha }}
+        sparse-checkout: .github/staging-local
+    - name: Lists
+      run: mkdir -p "$RUNNER_TEMP/st"; date +%s > "$RUNNER_TEMP/st/job.begin"; mv "_st/.github/staging-local" "$RUNNER_TEMP/st_lists"; rm -rf _st
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ matrix.sha }}
+    - name: Tree
+      run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.12'
+    - name: A Python that can load SQLite add-ons
+      run: "loads() { [ -x \"$(command -v \"$1\")\" ] && \"$1\" -c 'import sqlite3, sys; sys.exit(not hasattr(sqlite3.Connection, \"enable_load_extension\"))'; }\nif ! loads python; then\n  new=\n  for v in 3.12 3.13; do\n    for try in have install; do\n      [ $try = install ] && HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install -q \"python@$v\" || true\n      py=\"$(brew --prefix \"python@$v\" 2>/dev/null || true)/bin/python$v\"\n      if loads \"$py\"; then new=\"$py\"; break 2; fi\n    done\n  done\n  if [ -n \"$new\" ]; then\n    \"$new\" -m venv \"$RUNNER_TEMP/sqlite_py\"\n    echo \"$RUNNER_TEMP/sqlite_py/bin\" >> \"$GITHUB_PATH\"\n    \"$RUNNER_TEMP/sqlite_py/bin/python\" -VV\n  else\n    echo \"::warning::no Python with SQLite add-ons on this runner: tests of the document store fail here\"\n  fi\nfi\n"
+    - run: python -m pip install -r studio/backend/requirements/studio.txt pytest pytest-asyncio pytest-timeout python-multipart psutil
+    - run: python -m pip install git+https://github.com/unslothai/unsloth-zoo mlx mlx-lm mlx-vlm gguf
+    - run: python -c "import importlib.util as u, mlx.core as mx, mlx_lm; assert u.find_spec('unsloth_zoo'), 'unsloth_zoo missing'; print('mlx', mx.__version__, mx.default_device())"
+    - name: Versions
+      run: "cat > \"$RUNNER_TEMP/st_keep.py\" <<'EOF'\n\"\"\"The pip steps after the base step keep its transformers, trl, peft and torch.\ninstall ARGS: pip install ARGS with them as constraints; try ARGS: the same for packages that may be absent;\nkeep: write the constraints only; check: print the versions, fail when one that was asked for is gone.\"\"\"\nimport importlib.metadata as md, json, os, re, shlex, subprocess, sys\nfrom pathlib import Path\nfrom pip._vendor.packaging.requirements import InvalidRequirement, Requirement\nfrom pip._vendor.packaging.specifiers import SpecifierSet\nfrom pip._vendor.packaging.utils import canonicalize_name\n\nKEEP = [\"transformers\", \"trl\", \"peft\", \"torch\"]\nSHOW = KEEP + [\"datasets\", \"huggingface-hub\"]\nTMP = Path(os.environ[\"RUNNER_TEMP\"])\nRULES, STATE, OUT = TMP / \"st_keep.txt\", TMP / \"st_keep.json\", TMP / \"st\"\nWITH_VALUE = re.compile(\"(-i|-f|-t|-C|--(index-url|extra-index-url|find-links|no-binary|only-binary|config-settings|platform|python-version\"\n                        \"|target|prefix|root|proxy|timeout|retries|trusted-host|cache-dir|upgrade-strategy))$\")\n\n\ndef there(name):\n    try:\n        return md.version(name)\n    except md.PackageNotFoundError:\n        return None\n\n\ndef asked(args, folder=Path(\".\")):\n    \"\"\"{package: its version rule, \"\" = only the name, None = a link or a path}, files of -r and -c included.\"\"\"\n    out, it = {}, iter(args)\n    for a in it:\n        f = re.match(\"(?:-r|-c|--requirement|--constraint)(?:=|$)(.*)|-[rc](.+)\", a)\n        if f:\n            f = folder / (f[1] or f[2] or next(it, \"\"))\n            for line in f.read_text(encoding=\"utf-8\").splitlines() if f.is_file() else ():\n                line = re.split(r\"(?:^|\\s)#|\\s--hash\", line)[0].strip()\n                out.update(asked(shlex.split(line) if line.startswith(\"-\") else [line] if line else [], f.parent))\n        elif a.startswith(\"-\"):\n            if WITH_VALUE.match(a):\n                next(it, None)\n        else:\n            try:\n                r = Requirement(a)\n                if not r.marker or r.marker.evaluate():\n                    out[canonicalize_name(r.name)] = None if r.url else str(r.specifier)\n            except InvalidRequirement:\n                name = re.search(r\"[#&]egg=([\\w.-]+)|(?:^|[/\\\\])([\\w.-]+?)(?:\\.git)?(?:@[^#]*)?/?(?:#.*)?$\", a)\n                if name:\n                    out[canonicalize_name(name[1] or re.sub(r\"-\\d.*$\", \"\", name[2]))] = None\n    return out\n\n\ndef say(wrong):\n    now = {n: v for n in dict.fromkeys(SHOW + sorted(want)) if (v := there(n))}\n    if OUT.is_dir():\n        (OUT / \"versions.json\").write_text(json.dumps({\"versions\": {n.replace(\"-\", \"_\"): v for n, v in now.items() if n in SHOW}, \"wrong\": wrong}))\n    print(\"Versions:\", \", \".join(f\"{n.replace('-', '_')} {v}\" for n, v in now.items()), flush=True)\n    for x in wrong:\n        print(f\"::error::setup failed, {x}\", flush=True)\n    sys.exit(bool(wrong))\n\n\nmode, args = sys.argv[1], sys.argv[2:]\nnow = {n: v for n in KEEP if (v := there(n))}\nwant = json.loads(STATE.read_text()) if STATE.is_file() else {n: [\"==\" + v, \"the base step\"] for n, v in now.items()}\nif mode == \"check\":\n    say([f\"{n} {there(n) or 'absent'} is installed, {by} asked for {n}{rule}\" for n, (rule, by) in want.items()\n         if not (v := there(n)) or not SpecifierSet(rule).contains(v, prereleases=True)])\nnames, rules = asked(args), []\nfor n, v in now.items():\n    # by its name alone a package may go up, never back; with a version or a link it goes where that says\n    if not names.get(n, \"\"):\n        if n not in names or names[n] is not None:\n            rules.append(n + (\">=\" if n in names else \"==\") + v.split(\"+\")[0])\nRULES.write_text(\"\".join(r + \"\\n\" for r in rules))\nprint(\"Kept:\", \", \".join(rules) or \"nothing of \" + \", \".join(KEEP) + \" is installed or left to keep\", flush=True)\nif mode != \"keep\":\n    cmd = [\"pip\", \"install\", \"-c\", str(RULES), *args]\n    print(\"+\", shlex.join(cmd), flush=True)\n    rc = subprocess.run([sys.executable, \"-m\", *cmd]).returncode\n    if rc and mode == \"try\":\n        sys.exit(rc)\n    if rc:\n        say([f\"pip could not install {shlex.join(args)} beside {', '.join(rules) or 'what is there'} (its words are in the log; \"\n             \"to let one of these move, name it with a version)\"])\n    for n, rule in names.items():\n        if rule is None:\n            want.pop(n, None)\n        elif rule:\n            want[n] = [rule, \"the command\"]\n        elif n in now:\n            want[n] = [\">=\" + now[n].split(\"+\")[0], \"the base step\"]\nSTATE.write_text(json.dumps(want))\nEOF\npython \"$RUNNER_TEMP/st_keep.py\" check\n"
+    - name: Setup done
+      id: ready
+      run: "cat > \"$RUNNER_TEMP/st_keep.py\" <<'EOF'\n\"\"\"The pip steps after the base step keep its transformers, trl, peft and torch.\ninstall ARGS: pip install ARGS with them as constraints; try ARGS: the same for packages that may be absent;\nkeep: write the constraints only; check: print the versions, fail when one that was asked for is gone.\"\"\"\nimport importlib.metadata as md, json, os, re, shlex, subprocess, sys\nfrom pathlib import Path\nfrom pip._vendor.packaging.requirements import InvalidRequirement, Requirement\nfrom pip._vendor.packaging.specifiers import SpecifierSet\nfrom pip._vendor.packaging.utils import canonicalize_name\n\nKEEP = [\"transformers\", \"trl\", \"peft\", \"torch\"]\nSHOW = KEEP + [\"datasets\", \"huggingface-hub\"]\nTMP = Path(os.environ[\"RUNNER_TEMP\"])\nRULES, STATE, OUT = TMP / \"st_keep.txt\", TMP / \"st_keep.json\", TMP / \"st\"\nWITH_VALUE = re.compile(\"(-i|-f|-t|-C|--(index-url|extra-index-url|find-links|no-binary|only-binary|config-settings|platform|python-version\"\n                        \"|target|prefix|root|proxy|timeout|retries|trusted-host|cache-dir|upgrade-strategy))$\")\n\n\ndef there(name):\n    try:\n        return md.version(name)\n    except md.PackageNotFoundError:\n        return None\n\n\ndef asked(args, folder=Path(\".\")):\n    \"\"\"{package: its version rule, \"\" = only the name, None = a link or a path}, files of -r and -c included.\"\"\"\n    out, it = {}, iter(args)\n    for a in it:\n        f = re.match(\"(?:-r|-c|--requirement|--constraint)(?:=|$)(.*)|-[rc](.+)\", a)\n        if f:\n            f = folder / (f[1] or f[2] or next(it, \"\"))\n            for line in f.read_text(encoding=\"utf-8\").splitlines() if f.is_file() else ():\n                line = re.split(r\"(?:^|\\s)#|\\s--hash\", line)[0].strip()\n                out.update(asked(shlex.split(line) if line.startswith(\"-\") else [line] if line else [], f.parent))\n        elif a.startswith(\"-\"):\n            if WITH_VALUE.match(a):\n                next(it, None)\n        else:\n            try:\n                r = Requirement(a)\n                if not r.marker or r.marker.evaluate():\n                    out[canonicalize_name(r.name)] = None if r.url else str(r.specifier)\n            except InvalidRequirement:\n                name = re.search(r\"[#&]egg=([\\w.-]+)|(?:^|[/\\\\])([\\w.-]+?)(?:\\.git)?(?:@[^#]*)?/?(?:#.*)?$\", a)\n                if name:\n                    out[canonicalize_name(name[1] or re.sub(r\"-\\d.*$\", \"\", name[2]))] = None\n    return out\n\n\ndef say(wrong):\n    now = {n: v for n in dict.fromkeys(SHOW + sorted(want)) if (v := there(n))}\n    if OUT.is_dir():\n        (OUT / \"versions.json\").write_text(json.dumps({\"versions\": {n.replace(\"-\", \"_\"): v for n, v in now.items() if n in SHOW}, \"wrong\": wrong}))\n    print(\"Versions:\", \", \".join(f\"{n.replace('-', '_')} {v}\" for n, v in now.items()), flush=True)\n    for x in wrong:\n        print(f\"::error::setup failed, {x}\", flush=True)\n    sys.exit(bool(wrong))\n\n\nmode, args = sys.argv[1], sys.argv[2:]\nnow = {n: v for n in KEEP if (v := there(n))}\nwant = json.loads(STATE.read_text()) if STATE.is_file() else {n: [\"==\" + v, \"the base step\"] for n, v in now.items()}\nif mode == \"check\":\n    say([f\"{n} {there(n) or 'absent'} is installed, {by} asked for {n}{rule}\" for n, (rule, by) in want.items()\n         if not (v := there(n)) or not SpecifierSet(rule).contains(v, prereleases=True)])\nnames, rules = asked(args), []\nfor n, v in now.items():\n    # by its name alone a package may go up, never back; with a version or a link it goes where that says\n    if not names.get(n, \"\"):\n        if n not in names or names[n] is not None:\n            rules.append(n + (\">=\" if n in names else \"==\") + v.split(\"+\")[0])\nRULES.write_text(\"\".join(r + \"\\n\" for r in rules))\nprint(\"Kept:\", \", \".join(rules) or \"nothing of \" + \", \".join(KEEP) + \" is installed or left to keep\", flush=True)\nif mode != \"keep\":\n    cmd = [\"pip\", \"install\", \"-c\", str(RULES), *args]\n    print(\"+\", shlex.join(cmd), flush=True)\n    rc = subprocess.run([sys.executable, \"-m\", *cmd]).returncode\n    if rc and mode == \"try\":\n        sys.exit(rc)\n    if rc:\n        say([f\"pip could not install {shlex.join(args)} beside {', '.join(rules) or 'what is there'} (its words are in the log; \"\n             \"to let one of these move, name it with a version)\"])\n    for n, rule in names.items():\n        if rule is None:\n            want.pop(n, None)\n        elif rule:\n            want[n] = [rule, \"the command\"]\n        elif n in now:\n            want[n] = [\">=\" + now[n].split(\"+\")[0], \"the base step\"]\nSTATE.write_text(json.dumps(want))\nEOF\npython \"$RUNNER_TEMP/st_keep.py\" check\n"
+    - name: Tests 1
+      if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+      run: 'cd "$GITHUB_WORKSPACE"; cd studio/backend
+
+        : > "$RUNNER_TEMP/st/args.txt"
+
+        while IFS= read -r f || [ -n "$f" ]; do f="${f%$''\r''}"; if [ -f "$f" ]; then printf ''%s\n'' "$f" >> "$RUNNER_TEMP/st/args.txt"; fi; done < "$RUNNER_TEMP/st_lists/named-macos-15-1.${{ matrix.part }}.txt"
+
+        wc -l < "$RUNNER_TEMP/st/args.txt"
+
+        if [ ! -s "$RUNNER_TEMP/st/args.txt" ]; then echo "none of these files exist in this commit"; echo absent > "$RUNNER_TEMP/st/named1.absent"; exit 0; fi
+
+        trap ''echo $? > "$RUNNER_TEMP/st/named1.rc"'' EXIT
+
+        python -I -c "import importlib.metadata as m; print(*m.packages_distributions(), sep=chr(10))" >> "$RUNNER_TEMP/st/modules.txt" || true
+
+        export ST_RAN=named1; date +%s > "$RUNNER_TEMP/st/named1.begin"
+
+        ST_PYTHONPATH="${PYTHONPATH:-}" PYTHONPATH="$RUNNER_TEMP/st_lists" python -m pytest --junitxml="$RUNNER_TEMP/st/named1.xml" -p st_ran -p st_clock @"$RUNNER_TEMP/st/args.txt" -q -rs --tb=short --timeout=330 --timeout-method=thread --continue-on-collection-errors'
+    - name: End
+      if: always()
+      run: date +%s > "$RUNNER_TEMP/st/job.end"
+    - name: Results
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: st-${{ matrix.arm }}-macos-15-${{ matrix.shard }}
+        path: ${{ runner.temp }}/st/
+        retention-days: 1
