@@ -295,12 +295,12 @@ def _request(**kwargs):
     return ChatCompletionRequest(model = "local", thread_id = THREAD, stream = True, **kwargs)
 
 
-def _continuation():
+def _continuation(reasoning = "Step 12 needs the ledger moved first"):
     """What the chat's automatic continuation sends after the cut: the thought to resume."""
     return _request(
         messages = [
             {"role": "user", "content": "Plan the migration"},
-            {"role": "assistant", "content": "", "reasoning_content": _LONG_THOUGHT},
+            {"role": "assistant", "content": "", "reasoning_content": reasoning},
         ],
         continue_final_message = True,
         context_policy = "checkpoint",
@@ -347,6 +347,31 @@ def test_the_next_request_finishes_the_thought_instead_of_resuming_it(persisted,
     assert payload.context_overflow == "truncate_oldest"
     assert archived == [(THREAD, thought)]
     assert searchable is True
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_another_branch_leaves_the_cut_thought_for_its_own(persisted, archived, typed):
+    from routes import inference as inference_route
+
+    thought = _marked("Step 12 needs the ledger moved first. " * 20)
+
+    def request(reasoning):
+        turns = [
+            {"role": "user", "content": "Plan the migration"},
+            {"role": "assistant", "content": "", "reasoning_content": reasoning},
+        ]
+        if typed:
+            return _request(messages = [*turns, {"role": "user", "content": "go on"}])
+        return _request(messages = turns, continue_final_message = True)
+
+    other = request("The other answer starts with the invoices. " * 20)
+    before = other.model_dump()
+    assert inference_route._recover_cut_thought(other) is None
+    assert other.model_dump() == before and archived == []
+
+    own = request(thought.replace(" ", "  ")[:400])
+    assert inference_route._recover_cut_thought(own) is not None
+    assert own.messages[1].reasoning_content == thought.strip()
 
 
 def test_the_note_names_the_search_and_the_transcript(persisted, archived, tmp_path):
@@ -641,7 +666,7 @@ def test_reset_restores_long_request_without_the_cut_reasoning(
     from core.inference import llama_cpp
     from routes import inference
 
-    payload = _continuation()
+    payload = _continuation(_LONG_THOUGHT)
     task = "Retain the existing CLI.\n" + "\n".join(f"Check invoice {i}." for i in range(60))
     payload.messages[0].content = task
     _marked(_LONG_THOUGHT)
@@ -696,7 +721,7 @@ def test_a_resumed_thought_keeps_its_request_after_a_respawn(monkeypatch, persis
     task = "Retain the existing CLI.\n" + "\n".join(f"Check invoice {i}." for i in range(60))
 
     def run(server_died):
-        payload = _continuation()
+        payload = _continuation(_LONG_THOUGHT)
         payload.messages[0].content = task
         _marked(_LONG_THOUGHT)
         note, _, _ = inference._recover_cut_thought(payload)
@@ -755,7 +780,7 @@ def test_two_cuts_resume_without_repeating_the_same_work(
             recovering_thought = index > 0,
         )
         assert events[-1]["reasoning_checkpoint"] is (index < 2)
-        payload = _continuation()
+        payload = _continuation(text)
         recovery = route._recover_cut_thought(payload)
         if index == 2:
             assert recovery is None

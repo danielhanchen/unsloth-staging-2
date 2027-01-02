@@ -590,10 +590,16 @@ def _recover_cut_thought(payload) -> Optional[tuple[str, bool, bool]]:
     from models.inference import ChatMessage
 
     thread_id = getattr(payload, "thread_id", None)
-    cut = cut_thought.take(thread_id)
+    messages = list(getattr(payload, "messages", None) or [])
+    turn = next((m for m in reversed(messages) if getattr(m, "role", None) == "assistant"), None)
+    unfinished = turn is not None and not (
+        getattr(turn, "content", None) or getattr(turn, "tool_calls", None)
+    )
+    cut = cut_thought.take(
+        thread_id, getattr(turn, "reasoning_content", None) if unfinished else None
+    )
     if cut is None:
         return None
-    messages = list(getattr(payload, "messages", None) or [])
     closed = ChatMessage(role = "assistant", content = "", reasoning_content = cut.thought)
     resuming = bool(
         getattr(payload, "continue_final_message", None)

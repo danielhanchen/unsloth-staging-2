@@ -287,7 +287,9 @@ def test_a_thought_it_goes_on_with_does_not_count_against_its_room():
     assert begun.ask_for_notes({}, [])["max_tokens"] == cut_thought.NOTES_TOKENS
 
 
-@pytest.mark.parametrize("path, cap, requests", [("loop", 2000, 1), ("plain", 4000, 3)])
+@pytest.mark.parametrize(
+    "path, cap, requests", [("loop", 2000, 1), ("plain", 4000, 3), ("plain", 2501, 1)]
+)
 def test_the_callers_output_limit_still_ends_it(ask, path, cap, requests):
     streams = [*_cut("one", 220, 2000 if cap == 2000 else 2500), *_cut("two", 220, 1491), _ANSWER]
     payloads, events, _ = ask(path, streams, max_tokens = cap)

@@ -622,7 +622,7 @@ def test_a_model_whose_calls_never_end_stops(monkeypatch):
     assert shown[-1].endswith(TRUNCATED_TOOL_TURN_MESSAGE)
 
 
-@pytest.mark.parametrize("cap", [1978, 1979, 1990, 2100])
+@pytest.mark.parametrize("cap", [1977, 1978, 1979, 1990, 2100])
 def test_notes_leave_some_of_the_callers_cap(monkeypatch, cap):
     writer, caps, spent = _Writer([f"<think>{_THOUGHT * 3}"], 2048), [], []
 
@@ -637,7 +637,9 @@ def test_notes_leave_some_of_the_callers_cap(monkeypatch, cap):
 
     writer.run(monkeypatch, reply = reply, max_tokens = cap)
     # The notes and what follows them share what is left, and each gets something.
-    assert len(caps) == 3 and min(caps) > 0 and caps[1] + caps[2] <= max(2, cap - spent[0])
+    assert (
+        len(caps) == (1 if cap == 1977 else 3) and min(caps) > 0 and sum(caps[1:]) <= cap - spent[0]
+    )
 
 
 @pytest.mark.parametrize("words", ["", "more words"])

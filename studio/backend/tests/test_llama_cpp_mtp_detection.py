@@ -1643,6 +1643,13 @@ def test_backfill_usage_from_timings_fills_when_usage_missing():
     assert out["total_tokens"] == 170
 
 
+def test_backfill_usage_from_timings_counts_the_cached_prompt():
+    timings = {"prompt_n": 200, "cache_n": 2800, "predicted_n": 1096}
+    out = _backfill_usage_from_timings(None, timings)
+    assert (out["prompt_tokens"], out["total_tokens"]) == (3000, 4096)
+    assert _backfill_usage_from_timings({"prompt_tokens": 7}, timings)["prompt_tokens"] == 7
+
+
 def test_backfill_usage_from_timings_preserves_real_usage():
     real = {"prompt_tokens": 50, "completion_tokens": 200, "total_tokens": 250}
     out = _backfill_usage_from_timings(real, {"predicted_n": 999, "prompt_n": 999})

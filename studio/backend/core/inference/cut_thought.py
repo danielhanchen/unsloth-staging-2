@@ -115,12 +115,24 @@ def _prune() -> None:
             del cache[key]
 
 
-def take(thread_id: Optional[str]) -> Optional[Cut]:
+_SAME_THOUGHT_CHARS = 256
+
+
+def _same_thought(cut: Cut, reasoning: str) -> bool:
+    cut_text, saved = ("".join(text.split()) for text in (cut.emitted, reasoning))
+    some = min(len(cut_text), len(saved), _SAME_THOUGHT_CHARS)
+    return cut_text[:some] == saved[:some] or saved[-some:] in cut_text or cut_text[-some:] in saved
+
+
+def take(thread_id: Optional[str], reasoning: Optional[str] = None) -> Optional[Cut]:
     if not thread_id:
         return None
     key = _key(thread_id)
     with _lock:
-        entry = _pending.pop(key, None)
+        entry = _pending.get(key)
+        if entry is not None and reasoning and not _same_thought(entry[1], reasoning):
+            return None
+        _pending.pop(key, None)
         if entry is None or time.monotonic() - entry[0] > _TTL_S:
             return None
         _prune()

@@ -30799,7 +30799,7 @@ def _backfill_usage_from_timings(usage, timings):
     if not out.get("completion_tokens") and predicted_n is not None:
         out["completion_tokens"] = predicted_n
     if not out.get("prompt_tokens") and prompt_n is not None:
-        out["prompt_tokens"] = prompt_n
+        out["prompt_tokens"] = prompt_n + (timings.get("cache_n") or 0)
     out["total_tokens"] = int(out.get("prompt_tokens") or 0) + int(
         out.get("completion_tokens") or 0
     )
@@ -88695,7 +88695,7 @@ class LlamaCppBackend:
             left = cap - cut_tokens - spent if cap != window else None
             if (
                 (cuts >= _MAX_LENGTH_CONTINUATIONS and cut_tokens >= _CUT_REPLY_TOKENS)
-                or (left is not None and left <= 0)
+                or (left is not None and left <= (0 if said else 1))
                 or is_repetition_dominated(said or thought)
                 # A grammar starts over with each request.
                 or (payload.get("grammar") if said else not thoughts)
