@@ -9071,15 +9071,13 @@ class DiffusionBackend:
             cache_dir = hub_cache_dir(),
             token = kwargs.get("hf_token"),
         )
-        stored = {
-            name: StoredComponent(
-                name,
-                size.stored_bytes >> 20,
-                dtype_of_tag(max(size.bytes_by_dtype, key = lambda row: row[1])[0]),
-            )
-            for name, size in (sizes.components if sizes else {}).items()
-            if size.bytes_by_dtype
-        }
+        stored = {}
+        for name, size in (sizes.components if sizes else {}).items():
+            if not size.bytes_by_dtype:
+                continue
+            tag, nbytes = max(size.bytes_by_dtype, key = lambda row: row[1])
+            if nbytes > size.nonfloat_bytes:
+                stored[name] = StoredComponent(name, size.stored_bytes >> 20, dtype_of_tag(tag))
         return refusal(stored) if stored else None
 
     def _rocm_ram_refusal(self, fam: Any, kind: str, kwargs: dict) -> Optional[str]:
@@ -15114,6 +15112,32 @@ class DiffusionBackend:
                     and transformer_quant_pinned is None
                     and small_host_dense_enabled()
                 )
+                ideogram_small_host: Any = None
+
+                def _decide_ideogram_small_host(
+                    source: str, local_dir: Optional[str], supplied: tuple
+                ) -> Any:
+                    nonlocal ideogram_small_host
+                    decision = self._small_host_decision(
+                        source,
+                        # No render reads magic_prompt_lora/ (2.9 GB).
+                        dict.fromkeys((*supplied, "magic_prompt_lora")),
+                        target,
+                        dtype,
+                        lora_active = _has_active_lora(loras),
+                        dense_denoiser = small_host_dense,
+                        fetch = _per_component_small_host_fetch(
+                            fetch_base,
+                            local_dir,
+                            local_files_only,
+                            hub_token,
+                            skip = supplied,
+                            allow_patterns = krea2_hub_patterns(),
+                        ),
+                        cancel_check = lambda: self._raise_if_load_cancelled(_load_token),
+                    )
+                    ideogram_small_host = decision if decision and decision.engaged else None
+                    return ideogram_small_host
 
                 pipe = transformer = None
                 pipe_kwargs: dict[str, Any] = {}
@@ -16116,8 +16140,16 @@ class DiffusionBackend:
                                     )
                                     if _refuse:
                                         raise RuntimeError(_refuse)
+                                if fam.name == IDEOGRAM46_FAMILY_NAME and not ideogram_fp8_storage:
+                                    _decide_ideogram_small_host(
+                                        _ideogram_source,
+                                        _ideogram_dir,
+                                        ("text_encoder",) if ideogram_te is not None else (),
+                                    )
                                 with (
-                                    _custom_pipeline_pread(dtype, None, _load_device(target)),
+                                    _custom_pipeline_pread(
+                                        dtype, ideogram_small_host, _load_device(target)
+                                    ),
                                     host_bnb_load(plan, _load_device(target), logger) as bnb_host,
                                 ):
                                     if fam.name == IDEOGRAM4_FAMILY_NAME:
@@ -16147,8 +16179,26 @@ class DiffusionBackend:
                                             text_encoder = ideogram_te,
                                             fp8_storage = ideogram_fp8_storage,
                                             **_ideogram_local_kw,
+                                            **(
+                                                {
+                                                    "storage_dtypes": ideogram_small_host.storage_dtypes
+                                                }
+                                                if ideogram_small_host
+                                                else {}
+                                            ),
                                         )
                                 bnb_host.settle(pipe, logger)
+                                if ideogram_small_host:
+                                    plan = self._apply_small_host_route(
+                                        pipe,
+                                        plan,
+                                        ideogram_small_host,
+                                        target,
+                                        dtype,
+                                        fam,
+                                        logger,
+                                        _load_token,
+                                    )
                             else:
                                 pipe_kwargs = {
                                     "local_files_only": local_files_only,
@@ -17272,7 +17322,19 @@ class DiffusionBackend:
                                         _load_token
                                     ),
                                     second = second_transformer,
+                                    decide_small_host = _decide_ideogram_small_host,
                                 )
+                                if ideogram_small_host:
+                                    plan = self._apply_small_host_route(
+                                        pipe,
+                                        plan,
+                                        ideogram_small_host,
+                                        target,
+                                        dtype,
+                                        fam,
+                                        logger,
+                                        _load_token,
+                                    )
                             elif is_anima_family(fam):
                                 from .diffusion_anima import load_anima_pipeline
                                 anima_supplied = supplied_component_pipe_kwargs(
@@ -20240,6 +20302,7 @@ class DiffusionBackend:
         config_source: Optional[str],
         check_cancelled: Callable[[], None],
         second: Any = None,
+        decide_small_host: Optional[Callable[..., Any]] = None,
     ) -> Any:
         components: dict = {}
         if target is not None:
@@ -20256,7 +20319,11 @@ class DiffusionBackend:
                 config_source = config_source,
             )
         check_cancelled()
-        load, more = load_ideogram46_pipeline, {}
+        load, more, small_host = load_ideogram46_pipeline, {}, None
+        if fam.name == IDEOGRAM46_FAMILY_NAME and decide_small_host is not None:
+            supplied = ("transformer", *(k for k, v in components.items() if v is not None))
+            small_host = decide_small_host(source, config_source, supplied)
+            more = {"storage_dtypes": small_host.storage_dtypes} if small_host else {}
         if fam.name == IDEOGRAM4_FAMILY_NAME:
             load = load_ideogram4_pipeline
             more = {
@@ -20264,7 +20331,7 @@ class DiffusionBackend:
                 "fp8_storage": True,
                 "vae": components.get("vae"),
             }
-        with _custom_pipeline_pread(dtype, None, load_device):
+        with _custom_pipeline_pread(dtype, small_host, load_device):
             return load(
                 source,
                 dtype,

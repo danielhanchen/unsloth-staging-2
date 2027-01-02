@@ -490,18 +490,22 @@ def load_ideogram46_pipeline(
     fp8_storage: bool = False,
     local_files_only: bool = False,
     transformer: Any = None,
+    storage_dtypes: Optional[dict[str, str]] = None,
 ) -> Any:
+    """storage_dtypes: parts that keep the dtype of their file, so they stay memory-mapped."""
     check_cancelled = check_cancelled or (lambda: None)
     check_cancelled()
     import diffusers
+    import torch
 
+    stored = {name: getattr(torch, kind) for name, kind in (storage_dtypes or {}).items()}
     token = hf_token or None
     hub_kw = _hub_kwargs(token, local_files_only)
     pipe_cls = pipeline_class()
     if text_encoder is None:
         text_encoder = load_ideogram4_text_encoder(
             repo_id,
-            dtype,
+            stored.get("text_encoder", dtype),
             hf_token = token,
             check_cancelled = check_cancelled,
             local_files_only = local_files_only,
@@ -519,7 +523,7 @@ def load_ideogram46_pipeline(
     if transformer is None:
         transformer = load_ideogram46_transformer(
             repo_id,
-            dtype,
+            stored.get("transformer", dtype),
             hf_token = token,
             check_cancelled = check_cancelled,
             fp8_storage = fp8_storage,

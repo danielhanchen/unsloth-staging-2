@@ -136,3 +136,79 @@ def test_a_card_that_reads_the_hosted_int8_file_is_not_refused(pc, base):
 def test_a_load_that_does_not_ask_the_rule_is_not_refused(pc, monkeypatch):
     monkeypatch.setenv(small_host.DOWNLOAD_FIRST_ENV, "0")
     assert pc(16) is None
+
+
+def test_ideogram46_bf16_refuses_before_download_but_fp8_and_nf4_do_not(pc, monkeypatch):
+    bf16_repo = "ideogram-ai/Ideogram-4.6-dev"
+    fp8_repo = "ideogram-ai/Ideogram-4.6-dev-fp8"
+    nf4_repo = "ideogram-ai/Ideogram-4.6-dev-nf4"
+    by_repo = {
+        bf16_repo: diffusion_component_sizes.ComponentSize(
+            "transformer", int(18.56 * GB), int(9.28 * GB), 0, (("BF16", int(18.56 * GB)),)
+        ),
+        fp8_repo: diffusion_component_sizes.ComponentSize(
+            "transformer",
+            int(9.28 * GB),
+            int(9.28 * GB),
+            0,
+            (("F8_E4M3", int(9.28 * GB)), ("BF16", int(0.003 * GB))),
+        ),
+        nf4_repo: diffusion_component_sizes.ComponentSize(
+            "transformer",
+            int(5.68 * GB),
+            int(0.46 * GB),
+            int(4.48 * GB),
+            (("BF16", int(0.64 * GB)), ("F32", int(0.56 * GB))),
+        ),
+    }
+    backend = diffusion.DiffusionBackend()
+    target = types.SimpleNamespace(dtype = torch.float16, backend = "cuda", device = "cuda", ordinal = None)
+    monkeypatch.setattr(backend, "_target_for_ordinal", lambda *_a: target)
+    monkeypatch.setattr(backend, "_outgoing_host_mib", lambda: 0)
+    monkeypatch.setattr(backend, "_pipeline_planned_denoiser_scheme", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        diffusion_component_sizes,
+        "component_sizes",
+        lambda repo, **_k: diffusion_component_sizes.ComponentSizes({"transformer": by_repo[repo]}),
+    )
+    monkeypatch.setattr(transformer_quant, "torch_is_rocm", lambda: False)
+    monkeypatch.setattr(transformer_quant, "is_stubbed", lambda _n: False)
+    monkeypatch.setattr(transformer_quant, "_capability", lambda _o = None: (7, 5))
+
+    def ask(
+        repo,
+        ram_gib,
+        used_gib = 3,
+        *,
+        dtype = torch.float16,
+        spill_mib = None,
+    ):
+        target.dtype = dtype
+        monkeypatch.setattr(diffusion, "spill_capacity_mib", lambda: spill_mib)
+        monkeypatch.setattr(diffusion_memory, "_host_ram_capacity_mib", lambda: ram_gib * 1024)
+        monkeypatch.setattr(
+            diffusion_memory,
+            "_allocatable_host_memory_mib",
+            lambda *_a: (ram_gib - used_gib) * 1024,
+        )
+        return backend._pipeline_int8_ram_refusal(detect_family(repo), {"repo_id": repo})
+
+    said = ask(bf16_repo, 10, 2)
+    assert said is not None and "even the low-memory route needs about" in said
+    after = small_host.decide_small_host(
+        {
+            "transformer": small_host.StoredComponent(
+                "transformer", by_repo[bf16_repo].stored_bytes >> 20, "bfloat16"
+            )
+        },
+        torch.float16,
+        device = "cuda",
+        host_total_mib = 10 * 1024,
+        host_available_mib = 8 * 1024,
+    )
+    assert after.refuse == said
+    assert ask(bf16_repo, 12, 2, spill_mib = 200 * 1024) is None
+    assert ask(bf16_repo, 10, 2, dtype = torch.bfloat16) is None
+    assert ask(bf16_repo, 64, 4) is None
+    assert ask(fp8_repo, 8, 3) is None
+    assert ask(nf4_repo, 8, 3) is None
