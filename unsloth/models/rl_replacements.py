@@ -7178,6 +7178,21 @@ def _unsloth_vllm_keeps_expanded_prompts():
     return patch_vllm_expanded_prompts()
 
 
+def _unsloth_vllm_builds_stock_classes():
+    """vLLM >= 0.35 builds Llama, Qwen2 and Phi-3 from Transformers classes, but cannot read our patched forwards."""
+    try:
+        from unsloth_zoo.vllm_utils import (
+            patch_vllm_transformers_attention_interface,
+            patch_vllm_transformers_backend_class_isolation,
+            patch_vllm_transformers_backend_stock_classes,
+        )
+    except Exception:
+        return False  # older or broken unsloth_zoo: the engine must still start
+    patch_vllm_transformers_attention_interface()
+    patch_vllm_transformers_backend_class_isolation()
+    return patch_vllm_transformers_backend_stock_classes()
+
+
 def _unsloth_trl_vllm_engine_check(generation, model):
     """TRL >= 1.19 sends dequantized weights, which a pre-quantized bitsandbytes engine cannot load: record it."""
     llm = getattr(generation, "llm", None)
@@ -11565,6 +11580,7 @@ def vllm_generation_init_patch():
                 f"{indent}        self.return_sampling_mask = False\n"
                 f"{indent}else:\n"
                 f"{indent}    _unsloth_vllm_keeps_expanded_prompts()\n"
+                f"{indent}    _unsloth_vllm_builds_stock_classes()\n"
                 f"{indent}    try:\n"
                 + textwrap.indent(llm_block, indent + "        ")
                 + "\n"
@@ -11587,6 +11603,7 @@ def vllm_generation_init_patch():
         vllm_generation._unsloth_trl_vllm_engine_check = _unsloth_trl_vllm_engine_check
         vllm_generation._unsloth_bind_adapter_request = _unsloth_bind_adapter_request
         vllm_generation._unsloth_vllm_keeps_expanded_prompts = _unsloth_vllm_keeps_expanded_prompts
+        vllm_generation._unsloth_vllm_builds_stock_classes = _unsloth_vllm_builds_stock_classes
         vllm_generation._unsloth_trl_vllm_init_error = _unsloth_trl_vllm_init_error
         return patched_src
 

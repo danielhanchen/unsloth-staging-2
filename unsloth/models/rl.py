@@ -6322,6 +6322,8 @@ def patch_functions(
                     f"{indent}if getattr(getattr(model, 'vllm_engine', None), 'shared_weights', False):\n"
                     f"{indent}    self.llm = model.vllm_engine\n"
                     f"{indent}else:\n"
+                    f"{indent}    from unsloth.models.rl_replacements import _unsloth_vllm_builds_stock_classes\n"
+                    f"{indent}    _unsloth_vllm_builds_stock_classes()\n"
                     f"{indent}    {original.lstrip()}"
                 )
 

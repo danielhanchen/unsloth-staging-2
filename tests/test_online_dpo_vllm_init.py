@@ -83,6 +83,16 @@ def _patched_class(tmp_path):
     return namespace["_UnslothOnlineDPOTrainer"]
 
 
+def _count_stock_class_patches(monkeypatch):
+    from unsloth.models import rl_replacements
+
+    calls = []
+    monkeypatch.setattr(
+        rl_replacements, "_unsloth_vllm_builds_stock_classes", lambda: calls.append(1)
+    )
+    return calls
+
+
 def _without_rank(monkeypatch):
     """Set then delete RANK, so monkeypatch also undoes the RANK=0 the colocate branch writes."""
     monkeypatch.setenv("RANK", "0")
@@ -103,8 +113,10 @@ def _args():
 
 def test_trl_owned_vllm_engine_is_built(tmp_path, monkeypatch):
     _without_rank(monkeypatch)
+    calls = _count_stock_class_patches(monkeypatch)
     model = types.SimpleNamespace(name_or_path = "tiny-model")
     trainer = _patched_class(tmp_path)(model, _args())
+    assert calls == [1]
     assert isinstance(trainer.llm, _LLM)
     assert trainer.llm.kwargs["model"] == "tiny-model"
     assert trainer.generation_config["n"] == 2
@@ -114,9 +126,11 @@ def test_trl_owned_vllm_engine_is_built(tmp_path, monkeypatch):
 
 def test_fast_inference_reuses_the_shared_engine(tmp_path, monkeypatch):
     _without_rank(monkeypatch)
+    calls = _count_stock_class_patches(monkeypatch)
     engine = types.SimpleNamespace(shared_weights = True)
     model = types.SimpleNamespace(name_or_path = "tiny-model", vllm_engine = engine)
     trainer = _patched_class(tmp_path)(model, _args())
+    assert calls == []
     assert trainer.llm is engine
     assert trainer.generation_config["n"] == 2
     assert trainer._last_loaded_step == 0
