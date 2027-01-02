@@ -11956,7 +11956,9 @@ class DiffusionBackend:
             if lora and not hosted_int8_takes_loras(fam):
                 return None
             balanced = normalize_memory_mode(memory_mode) == MEMORY_MODE_BALANCED
-            if balanced and not (auto and balanced_hosted_int8_enabled()):
+            # INT8 by hand with Speed "off" keeps the torchao-free build: the hosted file would be compiled.
+            by_hand = mode == TQ_INT8 and str(speed_mode or "").strip().lower() != SPEED_OFF
+            if balanced and not ((auto or by_hand) and balanced_hosted_int8_enabled()):
                 return None
             forced_offload = _memory_request_forces_offload(memory_mode, cpu_offload)
             # SCOPED, not pinned: the pooled asyncio.to_thread thread must not be handed back set to this card.
@@ -12161,7 +12163,7 @@ class DiffusionBackend:
                 for rung in rungs:
                     if (
                         forced_offload
-                        and not auto
+                        and not (auto or balanced)
                         and native_quant_scheme(
                             target, rung, family = getattr(fam, "name", None), offload = True
                         )
