@@ -20,7 +20,6 @@ logger = get_logger(__name__)
 _installed = False
 _ORIGINAL_ENCODE = None
 _install_lock = threading.Lock()
-# (feature, method) -> (the stand-in, the method it stands in for)
 _waiting: dict = {}
 _waiting_lock = threading.RLock()
 

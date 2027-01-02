@@ -250,7 +250,6 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 
 def install() -> None:
-    """Without an effect on a process that loads torch first, as trainings do."""
     if (
         os.environ.get("UNSLOTH_STUDIO_TORCH_FACTS") == "0"
         or "datasets" in sys.modules

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
-"""Reading a dataset in the server must not load torch, and a process that has torch must not notice the difference."""
 
 from __future__ import annotations
 
@@ -52,7 +51,6 @@ install()
 
 @pytest.fixture
 def run(tmp_path):
-    """Runs code in a fresh Python whose torch and torchcodec are small stand-ins."""
     fakes = tmp_path / "fakes"
     files = {
         "torch/__init__.py": _TORCH,
