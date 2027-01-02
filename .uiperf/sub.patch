@@ -1,0 +1,122 @@
+diff --git a/studio/frontend/src/features/chat/components/edits-panel.tsx b/studio/frontend/src/features/chat/components/edits-panel.tsx
+index 1a8279dae1..283dd51470 100644
+--- a/studio/frontend/src/features/chat/components/edits-panel.tsx
++++ b/studio/frontend/src/features/chat/components/edits-panel.tsx
+@@ -806,6 +806,10 @@ export function EditsPanel() {
+   const [picked, setPicked] = useState<Scope | null>(null);
+   const [toggled, setToggled] = useState<Record<string, boolean>>({});
+   const [commit, setCommit] = useState<GitCommit | null>(null);
++  const pickCommit = useCallback((entry: GitCommit) => {
++    setCommit(entry);
++    setPicked(`commit:${entry.sha}`);
++  }, []);
+   const [ticked, setTicked] = useState<Record<string, boolean | undefined>>({});
+   const workingFolder = projects.find(
+     ({ id }) => id === projectId,
+@@ -1163,10 +1167,7 @@ export function EditsPanel() {
+           state={git}
+           refresh={refresh}
+           running={running}
+-          onPick={(entry) => {
+-            setCommit(entry);
+-            setPicked(`commit:${entry.sha}`);
+-          }}
++          onPick={pickCommit}
+         />
+       ) : files.length === 0 ? (
+         <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-center text-sm text-muted-foreground">
+diff --git a/studio/frontend/src/features/chat/components/edits.tsx b/studio/frontend/src/features/chat/components/edits.tsx
+index 9f06e8df88..9e4b289bbd 100644
+--- a/studio/frontend/src/features/chat/components/edits.tsx
++++ b/studio/frontend/src/features/chat/components/edits.tsx
+@@ -22,6 +22,7 @@ import {
+   editsByFile,
+   editsOfTurn,
+   foundEdits,
++  keepSameEdits,
+   replyIds,
+   withNetChanges,
+ } from "../lib/chat-edits";
+@@ -88,12 +89,13 @@ export function EditsBridge() {
+       if (!current) return;
+       const net = await getNetChanges(threadId, files, latestReply).catch(() => null);
+       if (!current) return;
++      const shownNow = useEditsStore.getState();
+       useEditsStore.setState(
+         net
+           ? {
+               ...listed,
+-              files: withNetChanges(files, net.files.map(withCutOffNote)),
+-              latest: withNetChanges(listed.latest, net.latest.map(withCutOffNote)),
++              files: keepSameEdits(shownNow.files, withNetChanges(files, net.files.map(withCutOffNote))),
++              latest: keepSameEdits(shownNow.latest, withNetChanges(listed.latest, net.latest.map(withCutOffNote))),
+             }
+           : listed,
+       );
+diff --git a/studio/frontend/src/features/chat/components/git-history.tsx b/studio/frontend/src/features/chat/components/git-history.tsx
+index 5d81f8fa39..97c261623e 100644
+--- a/studio/frontend/src/features/chat/components/git-history.tsx
++++ b/studio/frontend/src/features/chat/components/git-history.tsx
+@@ -12,6 +12,7 @@ import { useDebouncedValue } from "@/hooks/use-debounced-value";
+ import { useLocale, useT } from "@/i18n";
+ import { Copy01Icon } from "@/lib/copy-icon";
+ import { copyToClipboard } from "@/lib/copy-to-clipboard";
++import { keepSame } from "@/lib/keep-same";
+ import { openExternalLink } from "@/lib/open-link";
+ import { titleWhenCut } from "@/lib/title-when-cut";
+ import { toast } from "@/lib/toast";
+@@ -362,7 +363,7 @@ export function GitHistory({
+     const loaded = last?.of === of ? last.commits.length : 0;
+     const limit = Math.min(MOST_AT_ONCE, Math.max(PAGE, loaded));
+     gitLog(projectId, { skip: 0, limit, query, every }, controller.signal).then(
+-      (read) => setLog({ ...read, of }),
++      (read) => setLog((was) => keepSame(was, { ...read, of })),
+       (error) => {
+         if (controller.signal.aborted || loaded) return;
+         setLog({
+diff --git a/studio/frontend/src/features/chat/lib/activity.ts b/studio/frontend/src/features/chat/lib/activity.ts
+index c4c6cd4459..aee7aa69e6 100644
+--- a/studio/frontend/src/features/chat/lib/activity.ts
++++ b/studio/frontend/src/features/chat/lib/activity.ts
+@@ -220,7 +220,8 @@ export function describeCall(
+         kind: creates ? "create" : "edit",
+         subject: path,
+         path: str(args, "path").replace(/\\/g, "/").replace(/^\.\//, ""),
+-        delta: creates ? undefined : editDelta(edits),
++        // Shown once the call is done; while its arguments stream in, every piece would compare all lines again.
++        delta: creates || result === undefined ? undefined : editDelta(edits),
+       };
+     }
+     case "python":
+diff --git a/studio/frontend/src/features/chat/lib/chat-edits.ts b/studio/frontend/src/features/chat/lib/chat-edits.ts
+index 3258becdb6..81ee0e9f1a 100644
+--- a/studio/frontend/src/features/chat/lib/chat-edits.ts
++++ b/studio/frontend/src/features/chat/lib/chat-edits.ts
+@@ -443,6 +443,27 @@ export function withNetChanges(
+   });
+ }
+ 
++const sameFile = (a: EditedFile, b: EditedFile): boolean =>
++  a.created === b.created &&
++  a.added === b.added &&
++  a.removed === b.removed &&
++  a.madeIn === b.madeIn &&
++  a.net?.status === b.net?.status &&
++  a.net?.diff === b.net?.diff &&
++  a.edits.length === b.edits.length &&
++  a.edits.every((edit, at) => edit === b.edits[at]);
++
++/** The comparison comes back after every tool call, mostly unchanged: equal files stay the same objects. */
++export function keepSameEdits(last: EditedFile[], next: EditedFile[]): EditedFile[] {
++  const place = (file: EditedFile) => `${file.madeIn ?? ""}\u0000${file.path}`;
++  const known = new Map(last.map((file) => [place(file), file]));
++  const kept = next.map((file) => {
++    const was = known.get(place(file));
++    return was && sameFile(was, file) ? was : file;
++  });
++  return kept.length === last.length && kept.every((file, at) => file === last[at]) ? last : kept;
++}
++
+ export function stillChanged(files: readonly EditedFile[]): EditedFile[] {
+   return files.filter((file) => file.net?.status !== "unchanged");
+ }

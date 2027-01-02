@@ -1,0 +1,31 @@
+name: uiperf pr29753
+on: {push: {branches: ['uiperf-ws63-act-pr29753']}}
+permissions: {contents: read, actions: read}
+concurrency: {group: "uiperf-${{ github.ref }}", cancel-in-progress: true}
+defaults: {run: {shell: bash}}
+jobs:
+  act:
+    strategy: {fail-fast: false, matrix: {mode: [count, time]}}
+    name: ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env: {PYTHONUTF8: '1'}
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v5
+        with: {node-version: 24}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - run: |
+          set -x; export WORKSPACE="$PWD"; mkdir -p out temp/dists; B="$PWD/temp/dists/base"; F="$PWD/temp/dists/fix"; U="$PWD/temp/dists/sub"
+          (npm ci --prefix studio --no-fund --no-audit > /dev/null 2>&1; cd studio/frontend && npm ci --no-fund --no-audit > /dev/null) &
+          (pip install -q uv; uv pip install -q --system -r studio/backend/requirements/studio.txt psutil pillow numpy gguf 'playwright>=1.45,<2'; playwright install --with-deps chromium > /dev/null 2>&1) & wait
+          (cd studio/frontend && npx vite build --config vite.long-thread.config.ts --minify false --outDir "$B" > ../../out/base.txt 2>&1); tail -1 out/base.txt
+          git apply --whitespace=nowarn .uiperf/fix.patch; (cd studio/frontend && npx vite build --config vite.long-thread.config.ts --minify false --outDir "$F" > ../../out/fix.txt 2>&1); tail -1 out/fix.txt; git apply -R --whitespace=nowarn .uiperf/fix.patch
+          git apply --whitespace=nowarn .uiperf/sub.patch; (cd studio/frontend && npx vite build --config vite.long-thread.config.ts --minify false --outDir "$U" > ../../out/sub.txt 2>&1); tail -1 out/sub.txt; git apply -R --whitespace=nowarn .uiperf/sub.patch
+          set +ex; X="python -u .uiperf/act_time.py --src $PWD --dists base=$B,sub=$U,fix=$F --work $PWD/temp/w --python $(which python) --plan .uiperf/plan.py "
+          if [ ${{ matrix.mode }} = count ]; then $X --count --shots out/shots 2>&1 | tee out/count.txt | cut -c1-400; else $X --rounds 3 2>&1 | tee out/time.txt | cut -c1-300; fi; true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "act-${{ matrix.mode }}", path: out, retention-days: 5}
