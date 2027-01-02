@@ -293,7 +293,8 @@ class CutReplies:
         calls, closed = read(said)
         if closed != said:
             self.closed = ahead + closed
-        has_room = self.left is None or self.left > 0
+        # A thought needs one token for its notes and one to go on.
+        has_room = self.left is None or self.left > (0 if said else 1)
         name = calls[-1]["function"]["name"] if calls else None
         once = None
         if has_room and name in ends and name in schemas:
