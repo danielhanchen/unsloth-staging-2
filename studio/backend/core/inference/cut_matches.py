@@ -260,7 +260,9 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
     for at, (end, quote) in sorted(found.items()):
         if at >= seen:
             # Beside a line number of its own (grep -n, cat -n) ours gets reported instead.
-            number = "" if _NUMBERED.match(quote) else f"[line {first + hidden.count(chr(10), 0, at)}] "
+            number = (
+                "" if _NUMBERED.match(quote) else f"[line {first + hidden.count(chr(10), 0, at)}] "
+            )
             lines.append(number + quote)
             seen = end
     return "\n".join(lines)
