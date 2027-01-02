@@ -29346,6 +29346,11 @@ _QWEN4_8GB_64K_ROWS = tuple(
 )
 
 
+# After a long prompt read in one pass, a llama.cpp without the marker can run a kept graph on video memory that was given back.
+_KEPT_GRAPHS_ENV = "LLAMA_GRAPH_SMALL_CACHE"
+_KEPT_GRAPHS_REPAIRED_MARKER = b"LLAMA_GRAPH_REUSE_BUFFER_GEN"
+
+
 def _pin_opt_in_env(
     cmd: Sequence[str],
     env: dict,
@@ -29493,6 +29498,16 @@ def _pin_opt_in_env(
         for name, value in row.sets:
             env.setdefault(name, value)
         done.append(row.env)
+    if (
+        done
+        # The library reads the second one only where the first is not given.
+        and env.get("LLAMA_MTP_HROWS_LEND", env.get("LLAMA_PROMPT_ONE_PASS_MIN", "0")) != "0"
+        and _KEPT_GRAPHS_ENV not in env
+        and _args_run_a_draft_context(cmd, env)
+        and _lib_reads_env(lib_dir, _LLAMA_LIB_GLOBS, _KEPT_GRAPHS_ENV)
+        and not _lib_has_bytes(lib_dir, _LLAMA_LIB_GLOBS, _KEPT_GRAPHS_REPAIRED_MARKER)
+    ):
+        env[_KEPT_GRAPHS_ENV] = "0"
     if done and rows is _PIN_OPT_INS:  # a plan that asks for one row launches nothing
         logger.info(
             "Launching with %s (measured pin opt-ins; UNSLOTH_<name>=off skips one).",
@@ -95482,6 +95497,11 @@ for _row in _PIN_OPT_INS:
         *(re.compile(re.escape(m)) for m in (*_row.markers, *_row.absent)),
     )
 del _row
+_binary_scan.register(
+    _LLAMA_LIB_GLOBS,
+    _env_marker(_KEPT_GRAPHS_ENV),
+    re.compile(re.escape(_KEPT_GRAPHS_REPAIRED_MARKER)),
+)
 _binary_scan.register(_HYBRID_KEEP_GLOBS, _env_marker(_HYBRID_KEEP_ENV))
 # Both families name llama-server too: registered late, their first ask would read the server again.
 _binary_scan.register(_GGML_CPU_LIB_GLOBS, _CPU_MMID_LOCAL_RE)

@@ -140,6 +140,8 @@ def test_the_drafter_and_lent_chat_memory_behind_a_slow_link(plans, name):
     env, argv = plans[name]
     for key, value in {**LENT, **KEPT}.items():
         assert env.get(key) == value, key
+    # The release of the harness has no LLAMA_GRAPH_REUSE_BUFFER_GEN.
+    assert env["LLAMA_GRAPH_SMALL_CACHE"] == "0"
     workers = {"LLAMA_MOE_CPU_POOL": "1", "LLAMA_MOE_CPU_POOL_THREADS": "8"}
     if name in NO_WORKERS:
         by_hand = NO_WORKERS[name][1].get("env", {})

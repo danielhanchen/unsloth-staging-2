@@ -6750,6 +6750,8 @@ ONE_PASS_SETS = {
     "LLAMA_MOE_PROMPT_LEND_FLOOR_MIB": "480",
 }
 PCIE_3_X8, PCIE_4_X4, PCIE_3_X4, PCIE_3_X16 = 7.88, 7.876, 3.94, 15.76
+KEPT_GRAPHS = "LLAMA_GRAPH_SMALL_CACHE"
+KEPT_GRAPHS_REPAIRED = "LLAMA_GRAPH_REUSE_BUFFER_GEN"
 
 
 def _one_pass(
@@ -6758,10 +6760,11 @@ def _one_pass(
     *,
     link = PCIE_3_X8,
     free = 15750,
+    reads = (ONE_PASS,),
     **kw,
 ):
     (at := tmp_path / str(len([*tmp_path.iterdir()]))).mkdir()
-    binary = _build(at, {"libllama.so.1.1.1": (ONE_PASS,)})
+    binary = _build(at, {"libllama.so.1.1.1": reads})
     args = [*_from_ram("1024"), *MTP] if args is None else args
     kw = {"arch": "qwen4exp", "gpu_free_mib": (free,), "link_gbps": lambda: link, **kw}
     done, env = _run(binary, args, **{"cuda_sm": 120, "table_in_ram": True, **kw})
@@ -6773,6 +6776,21 @@ def _one_pass(
 def test_long_prompts_in_one_pass_behind_a_slow_link(tmp_path, linux, link):
     env = _one_pass(tmp_path, link = link)
     assert env == {**env, ONE_PASS: "auto", **ONE_PASS_SETS}
+
+
+@pytest.mark.parametrize(
+    "reads,by_hand,want",
+    [
+        ((KEPT_GRAPHS,), {}, "0"),
+        ((KEPT_GRAPHS, KEPT_GRAPHS_REPAIRED), {}, None),
+        ((), {}, None),
+        ((KEPT_GRAPHS,), {KEPT_GRAPHS: "1"}, "1"),
+        ((KEPT_GRAPHS,), {"LLAMA_MTP_HROWS_LEND": "0"}, None),
+    ],
+)
+def test_no_graph_is_kept_where_it_can_run_on_freed_memory(tmp_path, linux, reads, by_hand, want):
+    env = _one_pass(tmp_path, reads = (ONE_PASS, *reads), env = dict(by_hand))
+    assert env[ONE_PASS] == "auto" and env.get(KEPT_GRAPHS) == want
 
 
 @pytest.mark.parametrize(
@@ -7860,9 +7878,10 @@ def _flashnext_lends(
     tmp_path,
     monkeypatch,
     more = (*Q8, *MTP, *LOCKED, "--kv-unified"),
+    libs = FLASHNEXT_LEND_LIBS,
     **kw,
 ):
-    return _flashnext_24(tmp_path, monkeypatch, more = more, libs = FLASHNEXT_LEND_LIBS, **kw)
+    return _flashnext_24(tmp_path, monkeypatch, more = more, libs = libs, **kw)
 
 
 @pytest.mark.parametrize(
@@ -7883,6 +7902,32 @@ def _flashnext_lends(
 def test_flashnext_lends_chat_memory(tmp_path, linux, monkeypatch, card, room, one_pass, target):
     want = {**room, **FLASHNEXT_24_LENDS, **one_pass}
     assert _flashnext_lends(tmp_path, monkeypatch, **card) == (want, target)
+
+
+@pytest.mark.parametrize(
+    "card,want", [({}, "0"), ({"sm": 86}, "0"), (RTX5090, "0"), (RTX5080, None)]
+)
+def test_flashnext_keeps_no_graph_beside_a_drafter(tmp_path, linux, monkeypatch, card, want):
+    libs = {name: (*keys, KEPT_GRAPHS) for name, keys in FLASHNEXT_LEND_LIBS.items()}
+    env = _flashnext_lends(tmp_path, monkeypatch, libs = libs, **card)[0]
+    assert env[ONE_PASS] == "6144" and env.get(KEPT_GRAPHS) == want
+
+
+@pytest.mark.parametrize(
+    "by_hand,want",
+    [
+        ({ONE_PASS: "0"}, None),  # the whole row stays away then
+        ({ONE_PASS: "0", "LLAMA_MTP_HROWS_LEND": "1"}, "0"),
+        ({ONE_PASS: "0", "LLAMA_MTP_HROWS_LEND": "0"}, None),
+        ({"LLAMA_MTP_HROWS_LEND": "0"}, None),
+    ],
+)
+def test_flashnext_keeps_no_graph_while_the_rows_can_grow(
+    tmp_path, linux, monkeypatch, by_hand, want
+):
+    libs = {name: (*keys, KEPT_GRAPHS) for name, keys in FLASHNEXT_LEND_LIBS.items()}
+    env = _flashnext_lends(tmp_path, monkeypatch, libs = libs, env = dict(by_hand))[0]
+    assert env.get(KEPT_GRAPHS) == want
 
 
 @pytest.mark.parametrize(
