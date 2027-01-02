@@ -22,7 +22,7 @@ _MAX_ITEMS = 24
 _NUMBERED = re.compile(
     r"(?!\d{4}-\d{2}-\d{2}\b|\d{1,2}:\d{2}:\d{2}\b)(?:\S*?[^\s:]:)?\d+[:-]|[ \t]*\d+\t"
 )
-_NAMED = re.compile(r"[^\W_]+(?:_+[^\W_]+)+")
+_NAMED = re.compile(r"(?<![^\W_])[^\W_]+(?:_+[^\W_]+)+")
 _ITEMS = re.compile(r"[,;\n،؛、，；。？！]|[.?!؟।](?=\s|$)|\b(?:and|or|then)\b", re.IGNORECASE)
 # BM25 saturation with less length weight, as passages are short.
 _K1, _B = 1.2, 0.4

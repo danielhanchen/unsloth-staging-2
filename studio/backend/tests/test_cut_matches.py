@@ -546,3 +546,22 @@ def test_named_identifier_does_not_leak_into_other_request_items():
     )
     assert cols[0] == []
     assert [p[2] for p in cols[1]] == ["The function red_load returns 42."]
+
+
+def test_named_regex_stays_linear_on_long_unbroken_runs():
+    import time
+
+    assert cut_matches._NAMED.findall("_red_load __init__ a__b plain") == ["red_load", "a__b"]
+    start = time.perf_counter()
+    assert cut_matches._NAMED.findall("a" * 50_000) == []
+    assert cut_matches._NAMED.findall("a" * 20_000 + "_" * 20_000 + "!") == []
+    out = cut_matches.hidden_lines(
+        "a" * 30_000 + "\ndef red_load():\n    return 1\n",
+        1,
+        "b" * 30_000 + "\n",
+        "What does red_load return?",
+        300,
+    )
+    elapsed = time.perf_counter() - start
+    assert "def red_load():" in out
+    assert elapsed < 2.0, f"quadratic scan took {elapsed:.2f}s"
