@@ -25687,11 +25687,12 @@ def _truncate(
 
         def cut_at(room: int) -> tuple[str, bool, str]:
             prefix, boundary = _head_whole_lines(text, room)
+            found = about(prefix)
             # A block the cut goes through is quoted whole: its name alone looks like an answer.
             whole = prefix[: _cut_block(text, len(prefix), limit // 8)]
-            if 0 < len(whole) < len(prefix) and (found := about(whole)):
-                return whole, True, found
-            return prefix, boundary, about(prefix)
+            if 0 < len(whole) < len(prefix) and (more := about(whole)) and more != found:
+                return whole, True, more
+            return prefix, boundary, found
 
         prefix, boundary, found = cut_at(room)
         if found:
