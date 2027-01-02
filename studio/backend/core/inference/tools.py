@@ -25689,7 +25689,7 @@ def _truncate(
             prefix, boundary = _head_whole_lines(text, room)
             # A block the cut goes through is quoted whole: its name alone looks like an answer.
             whole = prefix[: _cut_block(text, len(prefix), limit // 8)]
-            if whole != prefix and (found := about(whole)):
+            if 0 < len(whole) < len(prefix) and (found := about(whole)):
                 return whole, True, found
             return prefix, boundary, about(prefix)
 

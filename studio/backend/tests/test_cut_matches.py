@@ -423,3 +423,35 @@ def test_lines_that_make_way_for_the_matches_are_still_found():
         tools._REQUEST_TEXT.reset(token)
     assert [out.count(code) for code in ("1111", "2222", "3333")] == [1, 1, 1]
     assert len(out.split("\n\n... (truncated")[0]) <= 4000
+
+
+def _client(names):
+    return "".join(
+        f"def {name}(item):\n    for attempt in range(3):\n        reply = get(item, attempt)\n\n"
+        f"        if reply.ok:\n            return reply\n    sleep({1000 + n})\n"
+        f'    raise TimeoutError("{name}")\n\n\n'
+        for n, name in enumerate(names)
+    )
+
+
+@pytest.mark.parametrize("limit", [4000, 8000, 16000])
+def test_a_function_is_shown_whole_wherever_the_cut_goes_through_it(limit):
+    colors = "red blue pale dark teal gray pink gold lime navy rust jade".split()
+    names = [f"{c}_{a}" for c in colors for a in ("load", "send", "check", "open", "close")]
+    names += [f"{name}_all" for name in names]
+    text = _client(names)
+    for n, name in enumerate(names):
+        token = tools._REQUEST_TEXT.set(f"In client.py, how long does {name} sleep?")
+        try:
+            out = tools._truncate(text, limit, show_end = True)
+        finally:
+            tools._REQUEST_TEXT.reset(token)
+        assert f"sleep({1000 + n})" in out, name
+        assert len(out.split("\n\n... (truncated")[0]) <= limit
+
+
+def test_a_path_with_the_words_of_a_name_does_not_hide_the_name():
+    shown = "src/red/load.py:3:def blue_send(item):\n"
+    hidden = "src/teal/send.py:8:def pale_open(item):\nsrc/blue/open.py:61:def red_load(item):\n"
+    found = cut_matches.hidden_lines(hidden, 2, shown, "Where is red_load defined?", 300)
+    assert found == "[line 3] src/blue/open.py:61:def red_load(item):"

@@ -19,6 +19,8 @@ _LEAST_CHARS = 60
 _SCAN_CHARS = 400_000
 _REQUEST_CHARS = 8000
 _MAX_ITEMS = 24
+# src/red/load.py holds the words of red_load, not the name.
+_NAMED = re.compile(r"[^\W_]+(?:_+[^\W_]+)+")
 _ITEMS = re.compile(r"[,;\n،؛、，；。？！]|[.?!؟।](?=\s|$)|\b(?:and|or|then)\b", re.IGNORECASE)
 # BM25 saturation with less length weight, as passages are short.
 _K1, _B = 1.2, 0.4
@@ -57,6 +59,7 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
     if not asked:
         return []
     words = frozenset(term for item in asked for term in item)
+    named = set(_NAMED.findall(request)) - set(_NAMED.findall(text[:begin]))
     pairs = {pair for item in asked for pair in zip(item, item[1:])}
     blocks = list(_blocks(text[: begin + _SCAN_CHARS]))
     leads = {lead for _, lead, _ in blocks}
@@ -89,7 +92,13 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
                 further.append((-score, place))
             else:
                 shown = max(shown, score)
-        columns.append([place for score, place in nsmallest(16, further) if -score > shown])
+        columns.append(
+            [
+                place
+                for score, place in nsmallest(16, further)
+                if -score > shown or not named.isdisjoint(_NAMED.findall(place[2]))
+            ]
+        )
     return columns
 
 
@@ -203,7 +212,8 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
         # Line by line, or the end of one and the start of the next read as a pair.
         lines = [terms_of(line) for line in text.split("\n")]
         return {word for line in lines for word in line}.union(
-            pair for line in lines for pair in zip(line, line[1:])
+            _NAMED.findall(text),
+            (pair for line in lines for pair in zip(line, line[1:])),
         )
 
     request = _URL.sub(" ", request)[:_REQUEST_CHARS]
@@ -232,7 +242,10 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
         most.append(sorted(best, key = column.index))
     left, found = chars, {}
     for part in (most, columns):
-        part = [[x for x in column if not any(a <= x[0] < b for a, (b, _) in found.items())] for column in part]
+        part = [
+            [x for x in column if not any(a <= x[0] < b for a, (b, _) in found.items())]
+            for column in part
+        ]
         quotes = _joined(hidden, _picked(hidden, part, left))
         left -= sum(len(quote) + 20 for _, quote in quotes)
         for at, quote in quotes:
