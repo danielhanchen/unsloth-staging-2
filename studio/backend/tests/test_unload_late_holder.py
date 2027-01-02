@@ -207,7 +207,14 @@ def test_acquire_for_waits_outside_arbiter_lock(card, backend, monkeypatch):
         gpu_arbiter._owner = gpu_arbiter.DIFFUSION
         gpu_arbiter._residents[gpu_arbiter.DIFFUSION] = None
     freed, wait = [], late_release.wait
-    monkeypatch.setattr(late_release, "wait", lambda: freed.append(wait()))
+
+    def record_wait(*args, **kwargs):
+        done = wait(*args, **kwargs)
+        if unloaded.is_set():
+            freed.append(done)
+        return done
+
+    monkeypatch.setattr(late_release, "wait", record_wait)
     try:
         gpu_arbiter.acquire_for(gpu_arbiter.CHAT)
         assert holder_done.wait(10)
@@ -216,6 +223,7 @@ def test_acquire_for_waits_outside_arbiter_lock(card, backend, monkeypatch):
         # No clock: each collection takes over a second in a worker that ran many tests.
         assert freed and all(freed)
     finally:
+        unloaded.set()
         thread.join(10)
         gpu_arbiter.release(gpu_arbiter.CHAT)
 
