@@ -1,0 +1,903 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Blocks malicious pickle weights, which execute on load even with trust_remote_code=False."""
+
+import json
+import os
+import posixpath
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+from loggers import get_logger
+
+logger = get_logger(__name__)
+
+# Pickle weights run code on load; grouped by family so a safetensors only suppresses its counterpart.
+_PICKLE_WEIGHT_RE = re.compile(
+    r"^(model|pytorch_model|adapter_model|consolidated)(-\d+-of-\d+)?"
+    r"\.(bin|pt|pth|ckpt|pkl|pickle)$",
+    re.IGNORECASE,
+)
+
+# Unlisted levels block, so schema drift fails closed.
+_NONBLOCKING_LEVELS = frozenset(
+    {"", "safe", "pending", "scanning", "queued", "unscanned", "error", "unknown", "none"}
+)
+
+_INERT_SUFFIXES = frozenset(
+    {
+        ".safetensors",
+        ".gguf",
+        ".json",
+        ".txt",
+        ".md",
+        ".rst",
+        ".yaml",
+        ".yml",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".bmp",
+        ".gitattributes",
+        ".gitignore",
+    }
+)
+
+# Weight loads never run source files; auto_map code is the consent gate's job.
+_SOURCE_SUFFIXES = frozenset({".py", ".pyc", ".pyx", ".pyi"})
+
+
+# from_pretrained torch.loads (pickle) any indexed shard not ending in .safetensors.
+_TORCH_INDEX_FILES = ("pytorch_model.bin.index.json", "model.safetensors.index.json")
+
+# A flagged subdir pickle is a load vector if a root index names it.
+_TRANSFORMERS_INDEX_FILES = (
+    "pytorch_model.bin.index.json",
+    "model.safetensors.index.json",
+    "tf_model.h5.index.json",
+    "flax_model.msgpack.index.json",
+)
+
+
+def _escapes_folder(name: str) -> bool:
+    spelled = name.replace("\\", "/")
+    if spelled.startswith("/") or (len(spelled) > 1 and spelled[1] == ":"):
+        return True
+    normalized = posixpath.normpath(spelled)
+    return normalized == ".." or normalized.startswith("../")
+
+
+def _confinement_roots(folder: Path) -> list:
+    # Plus a Hub snapshot's models--org--repo folder: its files link into that repo's blobs.
+    root = os.path.realpath(folder)
+    roots = [root]
+    ref = _hf_cache_snapshot_ref(root)
+    if ref is not None:
+        roots.append(os.path.realpath(ref[2].parent.parent))
+    return roots
+
+
+def _within(path: str, root: str) -> bool:
+    path, root = os.path.normcase(path), os.path.normcase(root)
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _climbs_through_link(folder: Path, name: str) -> bool:
+    # POSIX follows a link before applying "..", while Windows collapses ".." first.
+    parts = name.replace("\\", "/").split("/")
+    if ".." not in parts:
+        return False
+    head = "/".join(parts[: len(parts) - parts[::-1].index("..")])
+    try:
+        landing = os.path.realpath(os.path.join(folder, head))
+        roots = _confinement_roots(folder)
+    except (OSError, ValueError):
+        return True
+    return not any(_within(landing, root) for root in roots)
+
+
+def _lands_outside(folder: Path, module: Path, name: str) -> bool:
+    spelled = name.replace("\\", "/")
+    if spelled.startswith("/") or name[1:2] == ":":
+        return True
+    try:
+        landing = os.path.realpath(os.path.join(os.path.realpath(module), name))
+        roots = _confinement_roots(folder)
+    except (OSError, ValueError):
+        return True
+    return not any(_within(landing, root) for root in roots)
+
+
+def _same_folder(path: Path, folder: Path) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(path)) == os.path.normcase(
+            os.path.realpath(folder)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _escapes(folder: Path, name: str) -> bool:
+    return _escapes_folder(name) or _climbs_through_link(folder, name)
+
+
+def _in_subfolder(sub: str, name: str) -> str:
+    # A rooted or drive-qualified name ignores the subfolder it is joined onto.
+    spelled = name.replace("\\", "/")
+    if spelled.startswith("/") or name[1:2] == ":":
+        return name
+    return posixpath.join(sub.replace("\\", "/"), name)
+
+
+def _transformers_weights(folder: Path) -> list:
+    found: list = []
+
+    def walk(value, depth = 0):
+        if depth > 16:
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "transformers_weights":
+                    found.extend(
+                        [item]
+                        if isinstance(item, str)
+                        else item
+                        if isinstance(item, (list, tuple))
+                        else []
+                    )
+                else:
+                    walk(item, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item, depth + 1)
+
+    try:
+        config = json.loads((folder / "config.json").read_text(encoding = "utf-8-sig"))
+    except (OSError, ValueError):
+        config = None
+    walk(config)
+    extra = config.get("configuration_files") if isinstance(config, dict) else None
+    for name in extra if isinstance(extra, list) else []:
+        if not isinstance(name, str) or name == "config.json" or _escapes(folder, name):
+            continue
+        try:
+            walk(json.loads((folder / name).read_text(encoding = "utf-8-sig")))
+        except (OSError, ValueError):
+            continue
+    return [name for name in found if isinstance(name, str)]
+
+
+def _weight_names(folder: Path) -> list:
+    names = []
+    for index_name in _TORCH_INDEX_FILES:
+        try:
+            payload = json.loads((folder / index_name).read_text(encoding = "utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+        if isinstance(weight_map, dict):
+            names.extend(v for v in weight_map.values() if isinstance(v, str))
+    for name in _transformers_weights(folder):
+        if not isinstance(name, str):
+            continue
+        names.append(name)
+        if name.endswith(".index.json") and not _escapes(folder, name):
+            try:
+                payload = json.loads((folder / name).read_text(encoding = "utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+            if isinstance(weight_map, dict):
+                names.extend(v for v in weight_map.values() if isinstance(v, str))
+    return names
+
+
+def escaping_weight_references(folder) -> list:
+    """Weight names leaving the folder, by text except ".." (resolved like the kernel); blob symlinks pass."""
+    names = _escaping_weight_references(folder)
+    # Loaders open the normalize_path spelling, which can be another folder.
+    try:
+        from utils.paths.path_utils import normalize_path
+        spelled = normalize_path(str(folder))
+    except Exception:
+        spelled = str(folder)
+    if spelled != str(folder):
+        names = list(dict.fromkeys(names + _escaping_weight_references(spelled)))
+    return names
+
+
+def _escaping_weight_references(folder) -> list:
+    try:
+        folder = Path(str(folder)).expanduser()
+        if not folder.is_dir():
+            return []
+    except (OSError, ValueError):
+        return []
+    names = _weight_names(folder)
+    outside = []
+    try:
+        modules = json.loads((folder / "modules.json").read_text(encoding = "utf-8-sig"))
+    except (OSError, ValueError):
+        modules = None
+    for module in modules if isinstance(modules, list) else []:
+        sub = module.get("path") if isinstance(module, dict) else None
+        if not isinstance(sub, str):
+            continue
+        # Before the self-folder skip: "..", "../.." and "/" are only dots and slashes too.
+        if _escapes(folder, sub):
+            names.append(sub)
+            continue
+        # "\\" separates only on Windows, so judge both spellings; "..." is a real folder.
+        windows = sub.replace("\\", "/")
+        posix = "/".join(part.replace("\\", "_") for part in sub.split("/"))
+        spellings = {posixpath.normpath(p) for p in (windows, posix) if p} - {"."}
+        if any(_escapes_folder(spelled) for spelled in spellings):
+            names.append(sub)
+            continue
+        if not _same_folder(folder / sub, folder / os.path.normpath(sub)):
+            # link/.. or link/../x lands beside the link's target: judge names from there.
+            outside.extend(
+                _in_subfolder(sub, name)
+                for name in _weight_names(folder / sub)
+                if _lands_outside(folder, folder / sub, name)
+            )
+        elif spellings:
+            module_names = _weight_names(folder / sub)
+            for spelled in spellings:
+                names.extend(_in_subfolder(spelled, name) for name in module_names)
+    # Spark-TTS / BiCodec load their transformers model from LLM/.
+    if (folder / "LLM").is_dir():
+        names.extend(_in_subfolder("LLM", name) for name in _weight_names(folder / "LLM"))
+    names = [name for name in names if _escapes(folder, name)]
+    return list(dict.fromkeys(names + outside))
+
+
+def _normalize_repo_path(path: str) -> str:
+    # Do not strip whitespace: the loader opens the path as written.
+    p = (path or "").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _file_suffix(path: str) -> str:
+    base = _normalize_repo_path(path).rsplit("/", 1)[-1]
+    return "." + base.rsplit(".", 1)[1].lower() if "." in base else ""
+
+
+def _hf_cache_snapshot_ref(local_path: str) -> Optional[tuple[str, str, Path]]:
+    try:
+        path = Path(local_path).resolve(strict = False)
+    except (OSError, ValueError):
+        return None
+    for parent in path.parents:
+        if parent.name != "snapshots":
+            continue
+        encoded = parent.parent.name
+        if not encoded.startswith("models--"):
+            return None
+        repo_id = encoded.removeprefix("models--").replace("--", "/")
+        if not repo_id:
+            return None
+        revision = path.relative_to(parent).parts[0]
+        return repo_id, revision, parent / revision
+    return None
+
+
+def _load_relative_path(norm: str, load_subdirs) -> str:
+    relative = norm
+    for subdir in load_subdirs or ():
+        prefix = _normalize_repo_path(subdir).strip("/")
+        if prefix and norm.startswith(prefix + "/"):
+            # Load roots nest in publisher's modules.json order: innermost decides.
+            relative = min(relative, norm[len(prefix) + 1 :], key = len)
+    return relative
+
+
+def _index_prefixes(load_subdirs) -> tuple:
+    prefixes = [""]
+    for subdir in load_subdirs or ():
+        p = _normalize_repo_path(subdir).strip("/")
+        if p:
+            prefixes.append(p + "/")
+    return tuple(prefixes)
+
+
+def _indexed_shard_paths(
+    model_name: str,
+    hf_token: Optional[str],
+    load_subdirs = (),
+    revision: Optional[str] = None,
+):
+    """Empty set: no index files; None: inconclusive, so block flagged subdir pickles."""
+    import json
+
+    try:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import EntryNotFoundError
+        from utils.hf_cache_settings import active_hf_hub_cache
+        from utils.hf_probe import hf_file_definitely_absent
+
+        from hub.utils.hf_tokens import call_hub_with_anonymous_retry
+    except Exception:
+        return None
+
+    paths: set = set()
+    inconclusive = False
+    for prefix in _index_prefixes(load_subdirs):
+        for filename in _TRANSFORMERS_INDEX_FILES:
+            if hf_file_definitely_absent(
+                model_name, prefix + filename, revision = revision, token = hf_token or None
+            ):
+                continue
+            try:
+                index_path = call_hub_with_anonymous_retry(
+                    hf_hub_download,
+                    hf_token or None,
+                    model_name,
+                    prefix + filename,
+                    revision = revision,
+                    cache_dir = active_hf_hub_cache(),
+                )
+            except EntryNotFoundError:
+                continue
+            except Exception:
+                inconclusive = True
+                continue
+            try:
+                weight_map = (json.loads(open(index_path, encoding = "utf-8-sig").read()) or {}).get(
+                    "weight_map"
+                ) or {}
+                for shard in weight_map.values():
+                    shard_norm = _normalize_repo_path(str(shard))
+                    if prefix and not shard_norm.startswith(prefix):
+                        shard_norm = prefix + shard_norm
+                    paths.add(shard_norm)
+                    # The loader joins entries onto the folder: weights/./x.bin opens weights/x.bin.
+                    paths.add(posixpath.normpath(shard_norm))
+            except Exception:
+                inconclusive = True
+    # Any transient failure -> inconclusive (the shard could be listed only by the index we could not read), so fail closed. No index files -> empty set, a definitive "nothing sharded".
+    if inconclusive:
+        return None
+    return paths
+
+
+# Mirrors hub.workers.hf_download._retry_metadata_fetch.
+_REQUEST_TIMEOUT = 10.0
+_RETRY_TIMEOUT = 20.0
+
+# Hard-block causes, strongest first.
+UNSAFE_FILES = "unsafe_files"
+CRITICAL_FINDINGS = "critical_findings"
+UNSCANNED_WEIGHTS = "unscanned_weights"
+MANAGED_REFUSED = "managed_refused"
+NOT_ON_SOURCE = "not_on_source"
+UNSCANNABLE = "unscannable"
+_BLOCK_CAUSES = (
+    UNSAFE_FILES,
+    CRITICAL_FINDINGS,
+    UNSCANNED_WEIGHTS,
+    MANAGED_REFUSED,
+    NOT_ON_SOURCE,
+    UNSCANNABLE,
+)
+
+
+def strongest_block(blocks: list) -> tuple:
+    return min(
+        ((cause if cause in _BLOCK_CAUSES else UNSCANNABLE, target) for cause, target in blocks),
+        key = lambda block: _BLOCK_CAUSES.index(block[0]),
+        default = (None, None),
+    )
+
+
+@dataclass
+class FileSecurityDecision:
+    model_name: str
+    blocked: bool
+    unsafe_files: list = field(default_factory = list)
+    reason: str = ""
+    block_cause: Optional[str] = None
+
+    def response_payload(self) -> dict:
+        return {
+            "unsafe_files": self.unsafe_files,
+            "security_blocked": self.blocked,
+            "reason": self.reason,
+            "block_cause": self.block_cause,
+        }
+
+
+def security_load_subdirs(
+    model_name: str,
+    hf_token: Optional[str] = None,
+    local_files_only: bool = False,
+) -> tuple:
+    """Callers judging if an on-disk cache is usable must pass local_files_only."""
+    try:
+        from utils.models.model_config import detect_audio_type, load_model_defaults
+        if (
+            detect_audio_type(model_name, hf_token = hf_token, local_files_only = local_files_only)
+            == "bicodec"
+        ):
+            return ("LLM",)
+        # Tokenizer detection can fail, so the YAML audio type keeps LLM/ scanned.
+        if (load_model_defaults(model_name) or {}).get("audio_type") == "bicodec":
+            return ("LLM",)
+    except Exception:
+        pass
+    return ()
+
+
+def load_scan_target(model_name: str, load_subdirs: tuple) -> tuple:
+    """The alias <parent>/LLM loads LLM/ from unsloth/<parent>; the literal alias fails open."""
+    try:
+        from utils.paths import is_local_path
+        if is_local_path(model_name):
+            return model_name, load_subdirs
+    except Exception:
+        return model_name, load_subdirs
+    name = (model_name or "").strip().strip("/")
+    # Rewrite only a known bicodec alias: "evil/LLM" would scan unsloth/evil and fail open.
+    if name.endswith("/LLM") and name.count("/") == 1:
+        try:
+            from utils.models.model_config import load_model_defaults
+            if (load_model_defaults(name) or {}).get("audio_type") == "bicodec":
+                parent = name[: -len("/LLM")]
+                return f"unsloth/{parent}", tuple(dict.fromkeys((*load_subdirs, "LLM")))
+        except Exception:
+            pass
+    return model_name, load_subdirs
+
+
+def _fetch_security_status(
+    model_name: str,
+    hf_token: Optional[str],
+    revision: Optional[str] = None,
+):
+    from huggingface_hub import model_info as hf_model_info
+    from hub.utils.hf_tokens import call_hub_with_anonymous_retry
+
+    token_arg = hf_token if hf_token else False
+    last_exc = None
+    for attempt, timeout in enumerate((_REQUEST_TIMEOUT, _RETRY_TIMEOUT)):
+        try:
+            # A refused token still gets the public repo's scan, as the worker's load will.
+            info = call_hub_with_anonymous_retry(
+                hf_model_info,
+                token_arg,
+                model_name,
+                revision = revision,
+                securityStatus = True,
+                timeout = timeout,
+            )
+            return getattr(info, "security_repo_status", None)
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                continue
+    logger.debug(
+        "HF security scan unavailable for '%s' (%s).",
+        model_name,
+        type(last_exc).__name__ if last_exc else "unknown",
+    )
+    return None
+
+
+def _st_load_roots(snapshot: Path, load_subdirs = ()) -> list:
+    roots = [snapshot]
+
+    def _add_repo_root(raw_path: Any) -> None:
+        path = _normalize_repo_path(str(raw_path)).strip("/")
+        if not path or ".." in path.split("/"):
+            return
+        candidate = snapshot.joinpath(*path.split("/"))
+        if candidate not in roots:
+            roots.append(candidate)
+
+    for subdir in load_subdirs or ():
+        _add_repo_root(subdir)
+    try:
+        import json
+        modules = json.loads((snapshot / "modules.json").read_text(encoding = "utf-8-sig"))
+    except (OSError, ValueError):
+        return roots
+    for module in modules if isinstance(modules, list) else ():
+        if not isinstance(module, dict):
+            continue
+        path = str(module.get("path", ""))
+        native_path = Path(path)
+        if not path:
+            continue
+        if (
+            native_path.is_absolute()
+            or native_path.drive
+            or native_path.root
+            or ".." in native_path.parts
+        ):
+            raise OSError("unsafe SentenceTransformer module path")
+        candidate = snapshot / native_path
+        if candidate not in roots:
+            roots.append(candidate)
+    return roots
+
+
+def _snapshot_module_subdirs(snapshot: Path) -> tuple[str, ...]:
+    return tuple(root.relative_to(snapshot).as_posix() for root in _st_load_roots(snapshot)[1:])
+
+
+def _indexed_pickle_shards(index_path: Path, root: Path, snapshot: Path) -> list:
+    import json
+    import os
+
+    try:
+        # Pin UTF-8 so Windows' cp1252 does not misdecode the index.
+        parsed = json.loads(index_path.read_text(encoding = "utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise OSError(f"unreadable weight index: {index_path}") from exc
+    weight_map = parsed.get("weight_map") if isinstance(parsed, dict) else None
+    if not isinstance(weight_map, dict):
+        return []
+    snapshot_norm = os.path.normpath(str(snapshot))
+    shards = []
+    for shard in weight_map.values():
+        raw = str(shard)
+        if not raw:
+            continue
+        # Join the raw value like from_pretrained: on POSIX a backslash is a literal filename char.
+        joined = os.path.normpath(os.path.join(str(root), raw))
+        if joined != snapshot_norm and not joined.startswith(snapshot_norm + os.sep):
+            raise OSError(f"weight index escapes the snapshot: {index_path}")
+        shard_path = Path(joined)
+        # Case-sensitive like load_state_dict: payload.SAFETENSORS falls to torch.load.
+        if not shard_path.name.endswith(".safetensors") and shard_path.is_file():
+            shards.append(shard_path)
+    return shards
+
+
+def _loader_resolves(root: Path, name: str) -> bool:
+    """Not a case-fold: an uppercase decoy must count only where the loader would open it."""
+    return (root / name).is_file()
+
+
+def _cached_pickle_weight_files(snapshot: Path, load_subdirs = ()) -> list:
+    blocked = []
+    seen = set()
+
+    def _add(path: Path):
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            blocked.append(path)
+
+    for root in _st_load_roots(snapshot, load_subdirs):
+        try:
+            entries = [p for p in root.iterdir() if p.is_file()]
+        except OSError:
+            if root == snapshot:
+                raise
+            continue
+        # Only safetensors the loader resolves count; case-folding names would fail open.
+        has_direct_base_safetensors = _loader_resolves(root, "model.safetensors")
+        has_base_safetensors = has_direct_base_safetensors or _loader_resolves(
+            root, "model.safetensors.index.json"
+        )
+        has_adapter_safetensors = _loader_resolves(root, "adapter_model.safetensors")
+        for path in entries:
+            if not _PICKLE_WEIGHT_RE.match(path.name):
+                continue
+            is_adapter = path.name.lower().startswith("adapter_model")
+            has_alternative = has_adapter_safetensors if is_adapter else has_base_safetensors
+            if not has_alternative:
+                _add(path)
+        # Nested shards escape iterdir; model.safetensors wins over indexes.
+        for index_name in _TORCH_INDEX_FILES:
+            if not _loader_resolves(root, index_name):
+                continue
+            if has_direct_base_safetensors:
+                continue
+            if index_name == "pytorch_model.bin.index.json" and has_base_safetensors:
+                continue
+            for shard_path in _indexed_pickle_shards(root / index_name, root, snapshot):
+                _add(shard_path)
+    return blocked
+
+
+def _evaluate_local_snapshot(
+    model_name: str,
+    snapshot_path: Optional[Path] = None,
+    *,
+    context: str,
+    load_subdirs = (),
+) -> FileSecurityDecision:
+    if snapshot_path is None:
+        from utils.utils import hf_cache_snapshot_dir
+        try:
+            snapshot = hf_cache_snapshot_dir(model_name)
+        except Exception:
+            logger.warning(
+                "Local security fallback (%s): could not resolve the cache for '%s'; blocking.",
+                context,
+                model_name,
+            )
+            return FileSecurityDecision(
+                model_name,
+                True,
+                reason = f"{context}; could not inspect the local cache",
+                block_cause = UNSCANNABLE,
+            )
+    else:
+        try:
+            snapshot = snapshot_path.resolve(strict = True)
+            if not snapshot.is_dir():
+                raise OSError("snapshot is not a directory")
+        except (OSError, RuntimeError, ValueError):
+            logger.warning(
+                "Local security fallback (%s): could not resolve selected snapshot for "
+                "'%s'; blocking.",
+                context,
+                model_name,
+            )
+            return FileSecurityDecision(
+                model_name,
+                True,
+                reason = f"{context}; could not inspect the selected model snapshot",
+                block_cause = UNSCANNABLE,
+            )
+
+    if snapshot is None:
+        return FileSecurityDecision(
+            model_name,
+            False,
+            reason = f"{context}; nothing cached to load",
+        )
+
+    try:
+        pickles = _cached_pickle_weight_files(snapshot, load_subdirs)
+    except OSError:
+        logger.warning(
+            "Local security fallback (%s): could not read the cache for '%s'; blocking.",
+            context,
+            model_name,
+        )
+        return FileSecurityDecision(
+            model_name,
+            True,
+            reason = f"{context}; could not read the local cache",
+            block_cause = UNSCANNABLE,
+        )
+
+    if not pickles:
+        return FileSecurityDecision(
+            model_name,
+            False,
+            reason = f"{context}; cached weights are inert (safetensors/gguf)",
+        )
+
+    rel_paths = sorted(p.relative_to(snapshot).as_posix() for p in pickles)
+    names = ", ".join(rel_paths)
+    logger.warning(
+        "Blocking load of '%s': cached pickle weight(s) could not be malware-scanned "
+        "(%s) and have no safetensors alternative (%s).",
+        model_name,
+        context,
+        names,
+    )
+    return FileSecurityDecision(
+        model_name,
+        True,
+        unsafe_files = [{"path": rel, "level": "unscanned"} for rel in rel_paths],
+        reason = (f"{context}; unscanned pickle weights with no safetensors alternative: {names}"),
+        block_cause = UNSCANNED_WEIGHTS,
+    )
+
+
+def _modelscope_serves() -> bool:
+    try:
+        from utils.hub_settings import MODELSCOPE, active_source
+    except Exception:
+        return False
+    return active_source() == MODELSCOPE
+
+
+def _evaluate_unscanned_listing(
+    model_name: str,
+    hf_token: Optional[str],
+    load_subdirs = (),
+) -> FileSecurityDecision:
+    """ModelScope has no malware scan, so fail closed on pickle weights."""
+    context = "ModelScope has no malware scan"
+    try:
+        from huggingface_hub import HfApi
+        files = HfApi().list_repo_files(model_name, token = hf_token or False)
+    except Exception as exc:
+        from utils.hf_probe import is_repo_not_found, repo_not_found_message
+
+        if is_repo_not_found(exc):
+            from utils.utils import hf_cache_snapshot_dir_for_repo
+
+            # The hub falls back to this snapshot, so loads read its weights.
+            snapshot = hf_cache_snapshot_dir_for_repo(model_name)
+            if snapshot is not None:
+                return _evaluate_local_snapshot(
+                    model_name, snapshot, context = context, load_subdirs = load_subdirs
+                )
+            logger.warning("Blocking load of '%s': it is not on ModelScope.", model_name)
+            return FileSecurityDecision(
+                model_name,
+                True,
+                reason = repo_not_found_message(model_name),
+                block_cause = NOT_ON_SOURCE,
+            )
+        logger.warning(
+            "Blocking load of '%s': %s and its files could not be listed.", model_name, context
+        )
+        return FileSecurityDecision(
+            model_name,
+            True,
+            reason = f"{context}; could not list the repository",
+            block_cause = UNSCANNABLE,
+        )
+    by_dir: dict[str, set] = {}
+    for path in files:
+        folder, _, name = _normalize_repo_path(str(path)).rpartition("/")
+        by_dir.setdefault(folder, set()).add(name)
+    blocked = []
+    roots = {"", *(_normalize_repo_path(str(d)).strip("/") for d in load_subdirs or ())}
+    for folder, names in sorted(by_dir.items()):
+        if folder not in roots:
+            continue
+        prefix = f"{folder}/" if folder else ""
+        has_base = bool(names & {"model.safetensors", "model.safetensors.index.json"})
+        has_adapter = "adapter_model.safetensors" in names
+        for name in sorted(names):
+            if _PICKLE_WEIGHT_RE.match(name):
+                if not (has_adapter if name.lower().startswith("adapter_model") else has_base):
+                    blocked.append(prefix + name)
+        # Its shards are named freely and torch.loaded unless they end in .safetensors.
+        if "pytorch_model.bin.index.json" in names and not has_base:
+            blocked.append(prefix + "pytorch_model.bin.index.json")
+    if not blocked:
+        return FileSecurityDecision(
+            model_name, False, reason = f"{context}; no pickle weights to load"
+        )
+    listed = ", ".join(blocked)
+    logger.warning(
+        "Blocking load of '%s': %s and it ships pickle weights (%s).", model_name, context, listed
+    )
+    return FileSecurityDecision(
+        model_name,
+        True,
+        unsafe_files = [{"path": path, "level": "unscanned"} for path in blocked],
+        reason = (
+            f"{context}; unscanned pickle weights with no safetensors alternative: {listed}. "
+            "Switch the model source to Hugging Face in Settings to load it."
+        ),
+        block_cause = UNSCANNED_WEIGHTS,
+    )
+
+
+def evaluate_file_security(
+    model_name: str,
+    hf_token: Optional[str] = None,
+    *,
+    load_subdirs = (),
+    local_only_load: bool = False,
+) -> FileSecurityDecision:
+    """Call before any load, even without trust_remote_code; unresolved remote refs with no scan fail open."""
+    model_name, load_subdirs = load_scan_target(model_name, tuple(load_subdirs))
+
+    # Scan an HF-cache snapshot's exact commit so a local path cannot dodge the gate.
+    snapshot_revision = None
+    selected_snapshot = None
+    try:
+        from utils.paths import is_local_path
+        if is_local_path(model_name):
+            cache_ref = _hf_cache_snapshot_ref(model_name)
+            if cache_ref is None:
+                return FileSecurityDecision(model_name, False, reason = "local path; no Hub scan")
+            model_name, snapshot_revision, selected_snapshot = cache_ref
+    except Exception:
+        return FileSecurityDecision(model_name, False, reason = "path check failed; not blocked")
+
+    # Offline, fail closed from the cache rather than hang on model_info.
+    if local_only_load:
+        return _evaluate_local_snapshot(
+            model_name,
+            selected_snapshot,
+            context = "offline",
+            load_subdirs = load_subdirs,
+        )
+
+    status = _fetch_security_status(model_name, hf_token, revision = snapshot_revision)
+    if not isinstance(status, dict):
+        if selected_snapshot is not None:
+            return _evaluate_local_snapshot(
+                model_name,
+                selected_snapshot,
+                context = "Hub scan unavailable",
+                load_subdirs = load_subdirs,
+            )
+        if _modelscope_serves():
+            return _evaluate_unscanned_listing(model_name, hf_token, load_subdirs)
+        return FileSecurityDecision(
+            model_name, False, reason = "scan unavailable; allowed (fail-open)"
+        )
+    if selected_snapshot is not None:
+        try:
+            load_subdirs = tuple(
+                dict.fromkeys((*load_subdirs, *_snapshot_module_subdirs(selected_snapshot)))
+            )
+        except OSError:
+            return _evaluate_local_snapshot(
+                model_name,
+                selected_snapshot,
+                context = "invalid cached model metadata",
+                load_subdirs = load_subdirs,
+            )
+
+    # Not gated on scansDone, often false even when clean.
+    unsafe = []
+    skipped = []
+    maybe_shard = []
+    for entry in status.get("filesWithIssues") or []:
+        if not isinstance(entry, dict):
+            continue
+        level = str(entry.get("level", "")).lower()
+        if level in _NONBLOCKING_LEVELS:
+            continue
+        path = entry.get("path", "")
+        norm = _normalize_repo_path(path)
+        suffix = _file_suffix(norm)
+        load_rel = _load_relative_path(norm, load_subdirs)
+        if not norm or suffix in _INERT_SUFFIXES or suffix in _SOURCE_SUFFIXES:
+            skipped.append({"path": path, "level": level})
+        elif "/" not in load_rel:
+            unsafe.append({"path": path, "level": level})
+        else:
+            maybe_shard.append({"path": path, "level": level, "norm": norm})
+
+    if maybe_shard:
+        indexed = _indexed_shard_paths(
+            model_name, hf_token, load_subdirs, revision = snapshot_revision
+        )
+        for m in maybe_shard:
+            # Block on an inconclusive lookup; unlisted shards pass (e.g. NeMo nemo/*.distcp).
+            if indexed is None or m["norm"] in indexed:
+                unsafe.append({"path": m["path"], "level": m["level"]})
+            else:
+                skipped.append({"path": m["path"], "level": m["level"]})
+
+    if not unsafe:
+        if skipped:
+            logger.info(
+                "'%s': Hugging Face flagged files, but none are a load-path RCE "
+                "vector (subdir/inert); allowing the load. Flagged: %s",
+                model_name,
+                ", ".join(f"{s['path']}({s['level']})" for s in skipped),
+            )
+        return FileSecurityDecision(model_name, False, reason = "no unsafe files in the load path")
+
+    names = ", ".join(u["path"] for u in unsafe if u["path"]) or "unknown files"
+    logger.warning(
+        "Blocking load of '%s': Hugging Face security scan flagged unsafe files (%s).",
+        model_name,
+        names,
+    )
+    return FileSecurityDecision(
+        model_name,
+        True,
+        unsafe_files = unsafe,
+        reason = f"Hugging Face security scan flagged unsafe files: {names}",
+        block_cause = UNSAFE_FILES,
+    )

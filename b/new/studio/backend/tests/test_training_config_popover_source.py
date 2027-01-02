@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+from pathlib import Path
+
+_STUDIO_FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "src" / "features" / "studio"
+
+
+def _read(rel: str) -> str:
+    return (_STUDIO_FRONTEND / rel).read_text(encoding = "utf-8")
+
+
+def test_progress_section_prefers_override_over_form_store():
+    src = _read("sections/progress-section.tsx")
+    assert "const cfg = configOverride ?? (isHistorical ? undefined : config)" in src
+    assert "const cfgEpochs = cfg?.epochs" in src
+    assert "isHistorical ? configOverride?.epochs" not in src
+
+
+def test_live_view_fetches_the_active_run_config():
+    src = _read("live-training-view.tsx")
+    assert "getTrainingRun(" in src
+    assert "mapRunConfigToOverride(" in src
+    assert "configOverride={runConfigOverride}" in src
+
+
+def test_live_view_fetches_as_soon_as_the_job_id_exists():
+    # The run row is inserted before events are pumped, so the job id gates readiness.
+    src = _read("live-training-view.tsx")
+    assert "if (!runtime.jobId) {" in src
+    assert "[runtime.jobId, fetchedRunConfig, fetchAttempt]" in src
+    assert "runRowReady" not in src
+
+
+def test_live_view_retries_the_transient_row_miss():
+    # A lookup racing the row commit can 404.
+    src = _read("live-training-view.tsx")
+    assert "RUN_CONFIG_FETCH_RETRIES" in src
+    assert "RUN_CONFIG_FETCH_RETRY_MS" in src
+    assert "setFetchAttempt(" in src
+    assert "attempts >= RUN_CONFIG_FETCH_RETRIES" in src
+    assert "fetchAttempt?.jobId === jobId ? fetchAttempt.count : 0" in src
+    assert "clearTimeout(retryTimer)" in src
+
+
+def test_live_view_prefers_saved_training_method():
+    src = _read("live-training-view.tsx")
+    assert "runConfigOverride?.trainingMethod ?? config.trainingMethod" in src
+
+
+def test_history_view_uses_the_shared_mapper():
+    src = _read("historical-training-view.tsx")
+    assert "mapRunConfigToOverride(detail.config)" in src
+    assert "num_epochs" not in src
+
+
+def test_shared_mapper_matches_backend_config_keys():
+    src = _read("sections/run-config-override.ts")
+    for key in (
+        "training_type",
+        "load_in_4bit",
+        "num_epochs",
+        "batch_size",
+        "learning_rate",
+        "max_steps",
+        "max_seq_length",
+        "warmup_steps",
+        "optim",
+        "lora_r",
+        "lora_alpha",
+        "lora_dropout",
+        "use_rslora",
+        "use_loftq",
+        "use_dora",
+    ):
+        assert key in src, f"run-config mapper lost backend key {key}"

@@ -1,0 +1,632 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import threading
+import time
+
+import pytest
+
+from state import run_subscribers, tool_approvals
+from state.tool_approvals import (
+    TOOL_APPROVAL_EXPIRED_MESSAGE,
+    TOOL_REJECTED_MESSAGE,
+    abort_tool_decision,
+    begin_tool_decision,
+    new_approval_id,
+    request_tool_decision,
+    resolve_tool_decision,
+    wait_tool_decision,
+)
+
+
+@pytest.fixture(autouse = True)
+def _clear_pending():
+    with tool_approvals._lock:
+        tool_approvals._pending.clear()
+    yield
+    with tool_approvals._lock:
+        tool_approvals._pending.clear()
+
+
+class _Waiter:
+    def __init__(
+        self,
+        session_id,
+        approval_id,
+        cancel_event = None,
+        timeout = None,
+    ):
+        self.session_id = session_id
+        self.approval_id = approval_id
+        self.cancel_event = cancel_event
+        self.timeout = timeout
+        self.result = None
+        self._thread = threading.Thread(target = self._run, daemon = True)
+
+    def _run(self):
+        kwargs = {"cancel_event": self.cancel_event}
+        if self.timeout is not None:
+            kwargs["timeout"] = self.timeout
+        self.result = request_tool_decision(self.session_id, self.approval_id, **kwargs)
+
+    def start(self):
+        self._thread.start()
+        _wait_until(lambda: _has_pending(self.approval_id))
+        return self
+
+    def join(self, timeout = 5.0):
+        self._thread.join(timeout = timeout)
+        assert not self._thread.is_alive(), "waiter thread did not finish"
+        return self.result
+
+
+def _has_pending(approval_id) -> bool:
+    with tool_approvals._lock:
+        return approval_id in tool_approvals._pending
+
+
+def _wait_until(
+    pred,
+    timeout = 2.0,
+    interval = 0.005,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return False
+
+
+def test_allow_decision():
+    aid = new_approval_id()
+    w = _Waiter("sess", aid).start()
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join() == "allow"
+
+
+def test_deny_decision():
+    aid = new_approval_id()
+    w = _Waiter("sess", aid).start()
+    assert resolve_tool_decision(aid, "deny", session_id = "sess") is True
+    assert w.join() == "deny"
+
+
+def test_slot_cleaned_up_after_decision():
+    aid = new_approval_id()
+    w = _Waiter("sess", aid).start()
+    resolve_tool_decision(aid, "allow")
+    w.join()
+    assert _wait_until(lambda: not _has_pending(aid))
+
+
+def test_abort_tool_decision_removes_unwaited_slot():
+    aid = new_approval_id()
+    slot = begin_tool_decision("sess", aid)
+    abort_tool_decision(slot, aid)
+    assert not _has_pending(aid)
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is False
+
+
+def test_approval_ids_are_unique():
+    ids = {new_approval_id() for _ in range(1000)}
+    assert len(ids) == 1000
+
+
+def test_resolve_before_wait_is_not_lost():
+    aid = new_approval_id()
+    slot = begin_tool_decision("sess", aid)
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert wait_tool_decision(slot, aid) == "allow"
+    assert tool_approvals.decision_reason({"event": None}) is None
+    assert tool_approvals.decision_reason(None) is None
+    assert not _has_pending(aid)
+
+
+def test_resolve_unknown_approval_returns_false():
+    assert resolve_tool_decision(new_approval_id(), "allow") is False
+
+
+def test_resolve_empty_approval_returns_false():
+    assert resolve_tool_decision("", "allow") is False
+    assert resolve_tool_decision(None, "allow") is False
+
+
+def test_resolve_wrong_session_scope_returns_false():
+    aid = new_approval_id()
+    w = _Waiter("sess-a", aid).start()
+    assert resolve_tool_decision(aid, "allow", session_id = "sess-b") is False
+    assert _has_pending(aid)
+    assert resolve_tool_decision(aid, "allow", session_id = "sess-a") is True
+    assert w.join() == "allow"
+
+
+def test_duplicate_resolve_after_completion_returns_false():
+    aid = new_approval_id()
+    w = _Waiter("sess", aid).start()
+    assert resolve_tool_decision(aid, "allow") is True
+    w.join()
+    assert _wait_until(lambda: not _has_pending(aid))
+    assert resolve_tool_decision(aid, "deny") is False
+
+
+def test_first_decision_is_immutable():
+    aid = new_approval_id()
+    slot = begin_tool_decision("sess", aid)
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert resolve_tool_decision(aid, "deny", session_id = "sess") is False
+    assert slot["decision"] == "allow"
+    assert wait_tool_decision(slot, aid) == "allow"
+    assert not _has_pending(aid)
+
+
+def test_cancel_event_breaks_wait_as_deny():
+    cancel = threading.Event()
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    cancel.set()
+    assert w.join(timeout = 3.0) == "deny"
+    assert _wait_until(lambda: not _has_pending(aid))
+
+
+def test_timeout_returns_deny():
+    aid = new_approval_id()
+    start = time.monotonic()
+    result = request_tool_decision("sess", aid, timeout = 0.1)
+    assert result == "deny"
+    assert time.monotonic() - start < 2.0
+    assert not _has_pending(aid)
+
+
+def test_two_pending_calls_same_session_are_independent():
+    a1, a2 = new_approval_id(), new_approval_id()
+    w1 = _Waiter("sess", a1).start()
+    w2 = _Waiter("sess", a2).start()
+
+    assert resolve_tool_decision(a1, "deny", session_id = "sess") is True
+    assert w1.join() == "deny"
+    assert _has_pending(a2)
+    assert resolve_tool_decision(a2, "allow", session_id = "sess") is True
+    assert w2.join() == "allow"
+
+
+def test_concurrent_distinct_calls_route_their_own_decisions():
+    n = 25
+    waiters = {}
+    for i in range(n):
+        aid = new_approval_id()
+        waiters[aid] = _Waiter(f"s{i}", aid).start()
+    expected = {aid: ("allow" if i % 2 == 0 else "deny") for i, aid in enumerate(waiters)}
+    for aid, decision in expected.items():
+        assert resolve_tool_decision(aid, decision) is True
+    for aid, w in waiters.items():
+        assert w.join() == expected[aid]
+
+
+def test_rejected_message_is_user_facing_text():
+    assert isinstance(TOOL_REJECTED_MESSAGE, str)
+    assert TOOL_REJECTED_MESSAGE.strip()
+
+
+# Disconnect never sets cancel_event on durable runs, so approvals park; explicit Stop denies.
+
+
+def test_durable_approval_parks_past_timeout():
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel, timeout = 0.2).start()
+    time.sleep(0.6)
+    assert _has_pending(aid), "durable gate must park past its timeout, not auto-deny"
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+def test_durable_cancel_still_denies():
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    cancel.set()
+    assert w.join(timeout = 3.0) == "deny"
+    assert _wait_until(lambda: not _has_pending(aid))
+
+
+def test_an_unanswered_park_is_released_by_the_settles_cancel_not_a_ceiling():
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel, timeout = 0.2).start()
+    time.sleep(0.6)
+    assert _has_pending(aid), "the park has not timed out yet; only cancel releases it"
+    cancel.set()
+    assert w.join(timeout = 3.0) == "deny", "the settle's cancel must read as deny"
+    assert _wait_until(lambda: not _has_pending(aid)), "the slot must be popped on release"
+
+
+def test_durable_park_denies_at_park_timeout(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    time.sleep(0.6)
+    assert w.join(timeout = 3.0) == "deny", "the park timeout must release an unanswered approval"
+    assert _wait_until(lambda: not _has_pending(aid)), "the slot must be popped on timeout"
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("30", 30.0),
+        ("0", 0.0),
+        ("0.5", 0.5),
+        ("  45  ", 45.0),
+        # Bad values fall back rather than raise: this module is imported on the chat path.
+        ("5m", 300.0),
+        ("", 300.0),
+        ("   ", 300.0),
+        ("none", 300.0),
+        ("-1", 300.0),
+        ("nan", 300.0),
+        ("inf", 300.0),
+    ],
+)
+def test_the_park_ceiling_reads_the_env_without_ever_raising(monkeypatch, value, expected):
+    monkeypatch.setenv("UNSLOTH_STUDIO_TOOL_APPROVAL_TIMEOUT_S", value)
+    assert tool_approvals._park_timeout_from_env() == expected
+
+
+def test_an_unset_park_ceiling_is_the_documented_default(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_STUDIO_TOOL_APPROVAL_TIMEOUT_S", raising = False)
+    assert tool_approvals._park_timeout_from_env() == 300.0
+    assert tool_approvals._PARK_TIMEOUT_DEFAULT_S == 300.0
+
+
+def test_a_zero_ceiling_denies_at_the_first_poll_not_before_it(monkeypatch):
+    """With a 0 ceiling, a decision landing before the first 500ms poll still wins."""
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.0)
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    time.sleep(0.05)
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+def test_a_returning_session_past_the_ceiling_cannot_resolve_its_own_approval(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    assert w.join(timeout = 3.0) == "deny"
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is False
+
+
+def test_a_pending_approval_reports_pending_and_a_decided_one_does_not():
+    approval_id = tool_approvals.new_approval_id()
+    slot = tool_approvals.begin_tool_decision("sess-a", approval_id)
+    assert tool_approvals.tool_decision_is_pending(approval_id, "sess-a") is True
+
+    assert tool_approvals.resolve_tool_decision(approval_id, "allow", session_id = "sess-a") is True
+    # Decided but not yet collected by the waiter must not read as pending.
+    assert tool_approvals.tool_decision_is_pending(approval_id, "sess-a") is False
+
+    assert tool_approvals.wait_tool_decision(slot, approval_id, timeout = 30) == "allow"
+    assert tool_approvals.tool_decision_is_pending(approval_id, "sess-a") is False
+
+
+def test_the_pending_check_is_session_scoped_and_unguessable():
+    approval_id = tool_approvals.new_approval_id()
+    tool_approvals.begin_tool_decision("sess-a", approval_id)
+    assert tool_approvals.tool_decision_is_pending(approval_id, "sess-b") is False
+    assert tool_approvals.tool_decision_is_pending(approval_id, "sess-a") is True
+    # An empty or unknown id must never reveal whether anything is pending.
+    assert tool_approvals.tool_decision_is_pending("", "sess-a") is False
+    assert tool_approvals.tool_decision_is_pending(None, "sess-a") is False
+    assert tool_approvals.tool_decision_is_pending("not-a-real-id", "sess-a") is False
+
+
+# Unwatched time counts toward the park ceiling unless run_subscribers has a follower.
+
+
+@pytest.fixture(autouse = True)
+def _clear_subscribers():
+    run_subscribers.reset_for_tests()
+    yield
+    run_subscribers.reset_for_tests()
+
+
+def test_an_attended_park_does_not_expire_at_the_park_ceiling(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-attended"
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+
+    # Stamp a follower heartbeat as routes/chat_generation_runs.py does.
+    for _ in range(6):
+        run_subscribers.mark_subscriber_seen("run-attended", "tab-1")
+        time.sleep(0.1)
+    assert _has_pending(aid), "an attended park must not expire at the park ceiling"
+
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+def test_a_park_expires_once_its_followers_go(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(run_subscribers, "_ATTENDED_FOR_S", 0.1)
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-leaving"
+    aid = new_approval_id()
+    run_subscribers.mark_subscriber_seen("run-leaving", "tab-1")
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    assert w.join(timeout = 5.0) == "deny"
+    assert _wait_until(lambda: not _has_pending(aid))
+
+
+def test_an_unattended_park_is_unchanged_without_a_run_id(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    assert w.join(timeout = 3.0) == "deny"
+
+
+def test_attendance_cannot_hold_an_approval_past_the_absolute_ceiling(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(tool_approvals, "_DECISION_TIMEOUT", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-forever"
+    aid = new_approval_id()
+    slot = begin_tool_decision("sess", aid)
+
+    stop = threading.Event()
+
+    def _stamp():
+        while not stop.is_set():
+            run_subscribers.mark_subscriber_seen("run-forever", "tab-1")
+            time.sleep(0.02)
+
+    stamper = threading.Thread(target = _stamp, daemon = True)
+    stamper.start()
+    try:
+        verdict = tool_approvals.wait_tool_decision(slot, aid, cancel_event = cancel)
+        reason = tool_approvals.decision_reason(slot)
+    finally:
+        stop.set()
+        stamper.join(timeout = 2.0)
+    assert (verdict, reason) == ("deny", tool_approvals.DECISION_EXPIRED)
+
+
+def test_the_reason_separates_an_expiry_from_a_deny_from_a_cancel(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+
+    cancel = threading.Event()
+    cancel.durable = True
+    aid = new_approval_id()
+    slot = begin_tool_decision("sess", aid)
+    assert tool_approvals.wait_tool_decision(slot, aid, cancel_event = cancel) == "deny"
+    assert tool_approvals.decision_reason(slot) == tool_approvals.DECISION_EXPIRED
+
+    cancel2 = threading.Event()
+    cancel2.durable = True
+    aid2 = new_approval_id()
+    slot2 = begin_tool_decision("sess", aid2)
+    cancel2.set()
+    assert tool_approvals.wait_tool_decision(slot2, aid2, cancel_event = cancel2) == "deny"
+    assert tool_approvals.decision_reason(slot2) == tool_approvals.DECISION_CANCELLED
+
+    aid3 = new_approval_id()
+    slot3 = begin_tool_decision("sess", aid3)
+    resolve_tool_decision(aid3, "deny", session_id = "sess")
+    assert tool_approvals.wait_tool_decision(slot3, aid3) == "deny"
+    assert tool_approvals.decision_reason(slot3) == tool_approvals.DECISION_ANSWERED
+
+
+def test_the_expiry_message_does_not_claim_the_user_decided():
+    assert TOOL_APPROVAL_EXPIRED_MESSAGE != TOOL_REJECTED_MESSAGE
+    assert TOOL_APPROVAL_EXPIRED_MESSAGE.strip()
+    lowered = TOOL_APPROVAL_EXPIRED_MESSAGE.lower()
+    assert "declin" not in lowered, "an expiry must not be reported as the user declining"
+    assert "the user" not in lowered, "an expiry is not a statement about the user"
+
+
+def test_the_waiter_keeps_its_name_signature_and_bare_verdict(monkeypatch):
+    """The reason rides on the slot so fakes returning a bare verdict string keep working."""
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    aid = new_approval_id()
+    slot = begin_tool_decision("sess", aid)
+    resolve_tool_decision(aid, "allow", session_id = "sess")
+    assert wait_tool_decision(slot, aid) == "allow"
+
+
+def test_presence_expires_by_age_so_a_leaked_stamp_cannot_park_forever(monkeypatch):
+    monkeypatch.setattr(run_subscribers, "_ATTENDED_FOR_S", 0.1)
+    run_subscribers.mark_subscriber_seen("run-x", "tab-1")
+    assert run_subscribers.is_attended("run-x") is True
+    time.sleep(0.2)
+    assert run_subscribers.is_attended("run-x") is False
+
+
+def test_presence_is_per_run_and_an_empty_id_is_never_attended():
+    run_subscribers.mark_subscriber_seen("run-a", "tab-1")
+    assert run_subscribers.is_attended("run-a") is True
+    assert run_subscribers.is_attended("run-b") is False
+    run_subscribers.mark_subscriber_seen("", "tab-1")
+    assert run_subscribers.is_attended("") is False
+
+
+def test_a_departing_follower_drops_its_stamp_promptly():
+    run_subscribers.mark_subscriber_seen("run-c", "tab-1")
+    assert run_subscribers.is_attended("run-c") is True
+    run_subscribers.subscriber_departed("run-c", "tab-1")
+    assert run_subscribers.is_attended("run-c") is False
+
+
+# Cleanup by one follower must not clear another's stamp, which refreshes only every 15s.
+
+
+def test_one_tab_closing_leaves_another_tabs_attendance_intact():
+    run_subscribers.mark_subscriber_seen("run-two-tabs", "tab-a")
+    run_subscribers.mark_subscriber_seen("run-two-tabs", "tab-b")
+    assert run_subscribers.attendance_for_tests("run-two-tabs") == 2
+
+    run_subscribers.subscriber_departed("run-two-tabs", "tab-a")
+    assert (
+        run_subscribers.is_attended("run-two-tabs") is True
+    ), "tab-b is still watching; its heartbeat must survive tab-a's cleanup"
+    assert run_subscribers.attendance_for_tests("run-two-tabs") == 1
+
+    run_subscribers.subscriber_departed("run-two-tabs", "tab-b")
+    assert run_subscribers.is_attended("run-two-tabs") is False
+    assert run_subscribers.attendance_for_tests("run-two-tabs") == 0
+
+
+def test_an_attended_park_survives_a_second_tab_closing(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-two-tabs-park"
+    aid = new_approval_id()
+
+    run_subscribers.mark_subscriber_seen("run-two-tabs-park", "tab-a")
+    run_subscribers.mark_subscriber_seen("run-two-tabs-park", "tab-b")
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+
+    run_subscribers.subscriber_departed("run-two-tabs-park", "tab-a")
+    time.sleep(0.8)
+    assert _has_pending(aid), "the park expired while a second tab was still attended"
+
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+def test_a_follower_only_clears_its_own_stamp_not_the_run():
+    run_subscribers.mark_subscriber_seen("run-solo", "tab-a")
+    run_subscribers.subscriber_departed("run-solo", "tab-ghost")
+    assert run_subscribers.is_attended("run-solo") is True
+    run_subscribers.subscriber_departed("run-solo", "tab-a")
+    assert run_subscribers.is_attended("run-solo") is False
+
+
+# Parking makes no progress, so renew the run lease before _LEASE_TIMEOUT_SECONDS or be swept.
+
+
+def test_an_attended_park_renews_the_runs_lease(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(tool_approvals, "_LEASE_RENEW_EVERY_S", 0.0)
+    renewals = []
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-lease"
+    cancel.renew_lease = lambda: renewals.append(time.monotonic())
+    aid = new_approval_id()
+
+    run_subscribers.mark_subscriber_seen("run-lease", "tab-1")
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    for _ in range(6):
+        run_subscribers.mark_subscriber_seen("run-lease", "tab-1")
+        time.sleep(0.1)
+
+    assert renewals, (
+        "an attended park renewed its own counter but never the run's lease, so the sweeper "
+        "settles the run at the lease timeout and cancels the decision"
+    )
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+def test_an_unattended_park_does_not_renew_the_lease(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(tool_approvals, "_LEASE_RENEW_EVERY_S", 0.0)
+    renewals = []
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-abandoned"
+    cancel.renew_lease = lambda: renewals.append(1)
+    aid = new_approval_id()
+
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    assert w.join(timeout = 3.0) == "deny"
+    assert renewals == [], "nobody was watching; the lease must be allowed to lapse"
+
+
+def test_lease_renewal_is_throttled_not_once_per_poll(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(tool_approvals, "_LEASE_RENEW_EVERY_S", 30.0)
+    renewals = []
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-throttle"
+    cancel.renew_lease = lambda: renewals.append(1)
+    aid = new_approval_id()
+
+    run_subscribers.mark_subscriber_seen("run-throttle", "tab-1")
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    for _ in range(8):
+        run_subscribers.mark_subscriber_seen("run-throttle", "tab-1")
+        time.sleep(0.1)
+    assert len(renewals) == 1, f"expected a single renewal in the first window, got {len(renewals)}"
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+def test_a_waiter_with_no_renew_hook_still_works(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "run-no-hook"
+    aid = new_approval_id()
+    run_subscribers.mark_subscriber_seen("run-no-hook", "tab-1")
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    time.sleep(0.6)
+    assert _has_pending(aid), "attendance must still hold the park open without a renew hook"
+    assert resolve_tool_decision(aid, "allow", session_id = "sess") is True
+    assert w.join(timeout = 3.0) == "allow"
+
+
+# studio.db is per-account and run ids come from the client, so two accounts can share an id.
+
+
+def test_attendance_does_not_cross_accounts():
+    run_subscribers.mark_subscriber_seen("shared-id", "tab-a", "account-a")
+    assert run_subscribers.is_attended("shared-id", "account-a") is True
+    assert (
+        run_subscribers.is_attended("shared-id", "account-b") is False
+    ), "another account's follower must not report this run as attended"
+    assert run_subscribers.is_attended("shared-id") is False
+
+
+def test_a_departure_only_clears_its_own_accounts_stamp():
+    run_subscribers.mark_subscriber_seen("shared-id", "tab-a", "account-a")
+    run_subscribers.mark_subscriber_seen("shared-id", "tab-b", "account-b")
+    run_subscribers.subscriber_departed("shared-id", "tab-a", "account-a")
+    assert run_subscribers.is_attended("shared-id", "account-a") is False
+    assert run_subscribers.is_attended("shared-id", "account-b") is True
+
+
+def test_another_accounts_follower_cannot_hold_this_park_open(monkeypatch):
+    monkeypatch.setattr(tool_approvals, "_PARK_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(tool_approvals, "_LEASE_RENEW_EVERY_S", 0.0)
+    renewals = []
+    cancel = threading.Event()
+    cancel.durable = True
+    cancel.durable_run_id = "shared-id"
+    cancel.durable_account_id = "account-a"
+    cancel.renew_lease = lambda: renewals.append(1)
+    aid = new_approval_id()
+
+    run_subscribers.mark_subscriber_seen("shared-id", "tab-b", "account-b")
+    w = _Waiter("sess", aid, cancel_event = cancel).start()
+    assert (
+        w.join(timeout = 3.0) == "deny"
+    ), "account A's approval was held open by account B's follower"
+    assert renewals == [], "account A's lease was renewed on the strength of account B's follower"

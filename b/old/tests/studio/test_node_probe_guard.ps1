@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Under "Stop", a bare `node -v` for an absent node throws past `2>$null`.
+$ErrorActionPreference = "Stop"
+$script:failures = 0
+function Check($name, $cond) {
+    if ($cond) { Write-Host "  PASS  $name" }
+    else { Write-Host "  FAIL  $name" -ForegroundColor Red; $script:failures++ }
+}
+
+$setupPath = (Resolve-Path ([System.IO.Path]::Combine($PSScriptRoot, "..", "..", "studio", "setup.ps1"))).Path
+$probeLines = (Get-Content $setupPath) | Where-Object {
+    $_ -match '\$Sys(Node|Npm)Version = try \{ if \(Get-Command (node|npm) -ErrorAction SilentlyContinue'
+}
+Check "setup.ps1 guards both node and npm probes with Get-Command" ($probeLines.Count -eq 2)
+
+# Resolve pwsh by absolute path BEFORE scrubbing PATH.
+$pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+if (-not $pwshExe) { $pwshExe = (Get-Command powershell).Source }
+$emptyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("uns_probe_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+
+function Invoke-WithoutNode([string]$body) {
+    $script = "`$ErrorActionPreference = 'Stop'`n$body"
+    $file = Join-Path $emptyDir ("probe_" + [guid]::NewGuid().ToString("N") + ".ps1")
+    Set-Content -Path $file -Value $script -Encoding utf8
+    $saved = $env:PATH
+    try {
+        $env:PATH = $emptyDir
+        $out = & $pwshExe -NoProfile -File $file 2>&1 | Out-String
+        $code = $LASTEXITCODE
+    } finally {
+        $env:PATH = $saved
+    }
+    return [pscustomobject]@{ ExitCode = $code; Output = $out }
+}
+
+$guarded = ($probeLines -join "`n") + "`nWrite-Output ""RESULT node=[`$SysNodeVersion] npm=[`$SysNpmVersion]"""
+$r = Invoke-WithoutNode $guarded
+Check "guarded probes do not terminate when node is absent (exit 0)" ($r.ExitCode -eq 0)
+Check "guarded probes yield empty node/npm versions" ($r.Output -match 'RESULT node=\[\] npm=\[\]')
+
+$unguarded = "`$SysNodeVersion = (node -v 2>`$null)`nWrite-Output ""REACHED"""
+$n = Invoke-WithoutNode $unguarded
+Check "unguarded bare probe terminates under Stop (negative control)" ($n.ExitCode -ne 0 -and $n.Output -notmatch 'REACHED')
+
+$throwShims = "function node { throw 'boom' }`nfunction npm { throw 'boom' }`n"
+$broken = $throwShims + ($probeLines -join "`n") + "`nWrite-Output ""RESULT node=[`$SysNodeVersion] npm=[`$SysNpmVersion]"""
+$b = Invoke-WithoutNode $broken
+Check "guarded probes do not terminate when a present shim throws (exit 0)" ($b.ExitCode -eq 0)
+Check "guarded probes yield empty versions when a present shim throws" ($b.Output -match 'RESULT node=\[\] npm=\[\]')
+
+$brokenUnguarded = "function node { throw 'boom' }`n`$SysNodeVersion = if (Get-Command node -ErrorAction SilentlyContinue) { (node -v 2>`$null) } else { '' }`nWrite-Output ""REACHED"""
+$bn = Invoke-WithoutNode $brokenUnguarded
+Check "if-guard without try/catch terminates on a throwing present command (negative control)" ($bn.ExitCode -ne 0 -and $bn.Output -notmatch 'REACHED')
+
+Remove-Item -Recurse -Force $emptyDir -ErrorAction SilentlyContinue
+
+if ($script:failures -gt 0) { Write-Host "$($script:failures) check(s) failed" -ForegroundColor Red; exit 1 }
+Write-Host "All checks passed"

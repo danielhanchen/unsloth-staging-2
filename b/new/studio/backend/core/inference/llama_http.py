@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Streams must skip this pool to end GPU decode."""
+
+from __future__ import annotations
+
+import asyncio
+import weakref
+
+import httpx
+
+from core.inference.steady_http import SteadyAsyncClient
+
+_LIMITS = httpx.Limits(max_connections = 64, max_keepalive_connections = 32)
+
+
+def _new_client() -> httpx.AsyncClient:
+    return SteadyAsyncClient(limits = _LIMITS, trust_env = False)
+
+
+# Transports bind to the first loop.
+_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def nonstreaming_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    client = _clients.get(loop)
+    if client is None or client.is_closed:
+        client = _new_client()
+        _clients[loop] = client
+    return client
+
+
+async def aclose() -> None:
+    clients = list(_clients.values())
+    _clients.clear()
+    for client in clients:
+        try:
+            await client.aclose()
+        except Exception:
+            pass

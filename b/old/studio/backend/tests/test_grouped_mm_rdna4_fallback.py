@@ -1,0 +1,347 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import ast
+import re
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+_WORKER_PATH = Path(__file__).resolve().parents[1] / "core" / "training" / "worker.py"
+_WORKER_SOURCE = _WORKER_PATH.read_text(encoding = "utf-8")
+
+
+def _load_installer():
+    tree = ast.parse(_WORKER_SOURCE)
+    fn = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_install_grouped_mm_cpu_fallback"
+    ]
+    assert fn, "_install_grouped_mm_cpu_fallback not found in core/training/worker.py"
+    ns: dict = {}
+    exec(compile(ast.Module(body = fn, type_ignores = []), str(_WORKER_PATH), "exec"), ns)
+    return ns["_install_grouped_mm_cpu_fallback"]
+
+
+_install_grouped_mm_cpu_fallback = _load_installer()
+
+
+class _RecordingLibrary:
+    def __init__(self, namespace, kind):
+        self.namespace = namespace
+        self.kind = kind
+        self.registrations = []
+
+    def impl(self, name, fn, dispatch_key):
+        self.registrations.append((name, fn, dispatch_key))
+
+
+class _RecordingLogger:
+    def __init__(self):
+        self.info_calls = []
+        self.warning_calls = []
+
+    def info(self, *args, **kwargs):
+        self.info_calls.append(args)
+
+    def warning(self, *args, **kwargs):
+        self.warning_calls.append(args)
+
+
+def _fake_torch():
+    return SimpleNamespace(
+        library = SimpleNamespace(Library = _RecordingLibrary),
+        mm = torch.mm,
+        bmm = torch.bmm,
+        matmul = torch.matmul,
+        cat = torch.cat,
+        zeros = torch.zeros,
+    )
+
+
+@pytest.fixture
+def fallback():
+    torch_mod = _fake_torch()
+    logger = _RecordingLogger()
+    lib = _install_grouped_mm_cpu_fallback(torch_mod, logger, "test")
+    assert lib.registrations, "the fallback registered nothing"
+    name, fn, key = lib.registrations[0]
+    return SimpleNamespace(fn = fn, lib = lib, logger = logger, name = name, key = key)
+
+
+class TestRegistration:
+    def test_overrides_aten_grouped_mm_on_the_cuda_key(self, fallback):
+        assert fallback.lib.namespace == "aten"
+        assert fallback.lib.kind == "IMPL"
+        assert fallback.name == "_grouped_mm"
+        # ROCm dispatches through the CUDA key; HIP/PrivateUse1 would not bind.
+        assert fallback.key == "CUDA"
+
+    def test_registers_exactly_once(self, fallback):
+        assert len(fallback.lib.registrations) == 1
+
+    def test_returns_the_library_so_the_caller_can_keep_it_alive(self, fallback):
+        """A garbage-collected Library silently unregisters mid-run."""
+        assert isinstance(fallback.lib, _RecordingLibrary)
+        assert "_WINDOWS_ROCM_GROUPED_MM_LIB = _install_grouped_mm_cpu_fallback(" in _WORKER_SOURCE
+
+    def test_logs_the_patch_with_its_label(self, fallback):
+        assert fallback.logger.info_calls, "the patch must be visible in the run log"
+        assert "test" in fallback.logger.info_calls[0]
+
+
+class TestUngroupedNumerics:
+    def test_2d_by_2d_matches_mm(self, fallback):
+        a = torch.randn(6, 4)
+        b = torch.randn(4, 5)
+        torch.testing.assert_close(fallback.fn(a, b), torch.mm(a, b))
+
+    def test_3d_by_3d_matches_bmm(self, fallback):
+        a = torch.randn(3, 6, 4)
+        b = torch.randn(3, 4, 5)
+        torch.testing.assert_close(fallback.fn(a, b), torch.bmm(a, b))
+
+    def test_3d_by_2d_matches_matmul(self, fallback):
+        a = torch.randn(3, 6, 4)
+        b = torch.randn(4, 5)
+        torch.testing.assert_close(fallback.fn(a, b), torch.matmul(a, b))
+
+    def test_2d_by_3d_matches_matmul(self, fallback):
+        a = torch.randn(6, 4)
+        b = torch.randn(3, 4, 5)
+        torch.testing.assert_close(fallback.fn(a, b), torch.matmul(a, b))
+
+    def test_non_contiguous_inputs_are_handled(self, fallback):
+        a = torch.randn(4, 6).t()
+        b = torch.randn(5, 4).t()
+        torch.testing.assert_close(fallback.fn(a, b), torch.mm(a, b))
+
+
+class TestGroupedNumerics:
+    """offs holds the end row of each group."""
+
+    def test_matches_per_group_mm_with_3d_weights(self, fallback):
+        a = torch.randn(7, 4)
+        b = torch.randn(3, 4, 5)
+        offs = torch.tensor([2, 5, 7])
+        expected = torch.cat([a[0:2] @ b[0], a[2:5] @ b[1], a[5:7] @ b[2]], dim = 0)
+        torch.testing.assert_close(fallback.fn(a, b, offs), expected)
+
+    def test_shared_2d_weight_is_reused_for_every_group(self, fallback):
+        a = torch.randn(7, 4)
+        b = torch.randn(4, 5)
+        offs = torch.tensor([2, 5, 7])
+        torch.testing.assert_close(fallback.fn(a, b, offs), a @ b)
+
+    def test_empty_group_produces_no_rows(self, fallback):
+        a = torch.randn(5, 4)
+        b = torch.randn(3, 4, 5)
+        offs = torch.tensor([2, 2, 5])
+        expected = torch.cat([a[0:2] @ b[0], a[2:5] @ b[2]], dim = 0)
+        got = fallback.fn(a, b, offs)
+        assert got.shape == (5, 5)
+        torch.testing.assert_close(got, expected)
+
+    def test_rows_past_the_last_offset_are_not_dropped(self, fallback):
+        a = torch.randn(7, 4)
+        b = torch.randn(3, 4, 5)
+        offs = torch.tensor([2, 5])
+        expected = torch.cat([a[0:2] @ b[0], a[2:5] @ b[1], a[5:7] @ b[-1]], dim = 0)
+        got = fallback.fn(a, b, offs)
+        assert got.shape[0] == a.shape[0]
+        torch.testing.assert_close(got, expected)
+
+    def test_zero_rows_returns_an_empty_result_not_an_error(self, fallback):
+        a = torch.randn(0, 4)
+        b = torch.randn(3, 4, 5)
+        offs = torch.tensor([], dtype = torch.int64)
+        got = fallback.fn(a, b, offs)
+        assert got.shape == (0, 5)
+        assert got.dtype == a.dtype
+
+    def test_offsets_may_arrive_as_a_device_tensor_of_any_int_dtype(self, fallback):
+        a = torch.randn(4, 4)
+        b = torch.randn(2, 4, 5)
+        expected = torch.cat([a[0:2] @ b[0], a[2:4] @ b[1]], dim = 0)
+        for dtype in (torch.int32, torch.int64):
+            torch.testing.assert_close(
+                fallback.fn(a, b, torch.tensor([2, 4], dtype = dtype)), expected
+            )
+
+
+class TestBiasAndDtype:
+    def test_bias_is_added(self, fallback):
+        a = torch.randn(6, 4)
+        b = torch.randn(4, 5)
+        bias = torch.randn(5)
+        torch.testing.assert_close(fallback.fn(a, b, None, bias), torch.mm(a, b) + bias)
+
+    def test_bias_is_added_on_the_grouped_path_too(self, fallback):
+        a = torch.randn(4, 4)
+        b = torch.randn(2, 4, 5)
+        bias = torch.randn(5)
+        offs = torch.tensor([2, 4])
+        expected = torch.cat([a[0:2] @ b[0], a[2:4] @ b[1]], dim = 0) + bias
+        torch.testing.assert_close(fallback.fn(a, b, offs, bias), expected)
+
+    def test_out_dtype_is_honoured(self, fallback):
+        a = torch.randn(6, 4)
+        b = torch.randn(4, 5)
+        got = fallback.fn(a, b, None, None, torch.float64)
+        assert got.dtype == torch.float64
+        torch.testing.assert_close(got, torch.mm(a, b).to(torch.float64))
+
+    def test_promotion_from_bias_is_cast_back_to_the_input_dtype(self, fallback):
+        a = torch.randn(6, 4, dtype = torch.float32)
+        b = torch.randn(4, 5, dtype = torch.float32)
+        bias = torch.randn(5, dtype = torch.float64)
+        got = fallback.fn(a, b, None, bias)
+        assert got.dtype == torch.float32
+
+    def test_out_dtype_wins_over_the_input_dtype_restore(self, fallback):
+        a = torch.randn(6, 4, dtype = torch.float32)
+        b = torch.randn(4, 5, dtype = torch.float32)
+        bias = torch.randn(5, dtype = torch.float64)
+        got = fallback.fn(a, b, None, bias, torch.float64)
+        assert got.dtype == torch.float64
+
+    def test_bf16_inputs_stay_bf16(self, fallback):
+        a = torch.randn(6, 4).to(torch.bfloat16)
+        b = torch.randn(4, 5).to(torch.bfloat16)
+        got = fallback.fn(a, b)
+        assert got.dtype == torch.bfloat16
+        torch.testing.assert_close(got.float(), (a.float() @ b.float()), rtol = 2e-2, atol = 2e-2)
+
+
+def _exec_source_snippet(anchor: str, last_line: str, **variables):
+    start = _WORKER_SOURCE.find(anchor)
+    assert start != -1, f"gate snippet not found in worker.py: {anchor!r}"
+    start = _WORKER_SOURCE.rfind("\n", 0, start) + 1
+    end = _WORKER_SOURCE.find(last_line, start)
+    assert end != -1, f"end of gate snippet not found: {last_line!r}"
+    snippet = textwrap.dedent(_WORKER_SOURCE[start : end + len(last_line)])
+    ns = {"re": re, **variables}
+    exec(compile(snippet, str(_WORKER_PATH), "exec"), ns)
+    return ns
+
+
+class TestLinuxHipVersionGate:
+    """Below ROCm 7.13 keep the fallback, or the 7.12 segfault returns."""
+
+    _ANCHOR = '_m = re.match(r"(\\d+)\\.(\\d+)", _hip_str)'
+    _LAST = '_hip_lt_713 = "rocmsdk" not in _ver'
+
+    def _decide(self, hip_str, version):
+        ns = _exec_source_snippet(self._ANCHOR, self._LAST, _hip_str = hip_str, _ver = version.lower())
+        return ns["_hip_lt_713"]
+
+    @pytest.mark.parametrize(
+        "hip_str,version,affected",
+        [
+            ("7.12.0", "2.10.0+rocm7.12.0", True),
+            ("7.6.0", "2.9.0+rocm7.6.0", True),
+            ("6.4.0", "2.8.0+rocm6.4.0", True),
+            ("7.13.0", "2.11.0+rocm7.13.0", False),
+            ("7.14.0", "2.11.0+rocm7.14.0", False),
+            ("8.0.0", "2.12.0+rocm8.0.0", False),
+        ],
+    )
+    def test_torch_version_hip_decides_when_present(self, hip_str, version, affected):
+        assert self._decide(hip_str, version) is affected
+
+    @pytest.mark.parametrize(
+        "version,affected",
+        [
+            ("2.10.0+rocm7.12.0", True),
+            ("2.11.0+rocm7.13.0", False),
+            ("2.11.0+rocm7.14.0", False),
+        ],
+    )
+    def test_falls_back_to_the_rocm_tag_in_torch_version(self, version, affected):
+        assert self._decide("", version) is affected
+
+    def test_unknown_version_is_assumed_affected(self):
+        assert self._decide("", "2.9.0+unknown") is True
+
+    def test_rocmsdk_wheels_without_a_version_are_assumed_fixed(self):
+        assert self._decide("", "2.10.0+rocmsdk20260107") is False
+
+
+class TestLinuxRdna4NameMatch:
+    def _pattern(self):
+        m = re.search(r"re\.search\(r\"([^\"]+)\",\s*_lin_name\)", _WORKER_SOURCE)
+        assert m, "could not locate the RDNA4 device-name regex in worker.py"
+        return m.group(1)
+
+    def test_name_is_lowercased_before_matching(self):
+        assert self._pattern() == self._pattern().lower(), "pattern is not all-lowercase"
+        assert re.search(
+            r"_lin_name\s*=\s*\(getattr\(_props,\s*\"name\",\s*\"\"\)\s*or\s*\"\"\)\.lower\(\)",
+            _WORKER_SOURCE,
+        ), "worker.py must lowercase the device name before matching the RDNA4 pattern"
+
+    def test_name_match_is_only_a_fallback_when_arch_is_unknown(self):
+        assert re.search(
+            r"not _lin_arch and re\.search\(r\"[^\"]+\",\s*_lin_name\)", _WORKER_SOURCE
+        ), "the RDNA4 name regex must be guarded by `not _lin_arch`"
+
+    @pytest.mark.parametrize(
+        "name,is_rdna4",
+        [
+            ("AMD Radeon RX 9070 XT", True),
+            ("AMD Radeon RX 9060 XT", True),
+            ("Radeon RX9070", True),
+            ("AMD Radeon AI PRO R9700", True),
+            ("AMD Radeon RX 7900 XTX", False),
+            ("AMD Radeon 8060S Graphics", False),
+            ("AMD Radeon RX 6800 XT", False),
+            ("NVIDIA GeForce RTX 4090", False),
+        ],
+    )
+    def test_matches_only_rdna4_cards(self, name, is_rdna4):
+        assert bool(re.search(self._pattern(), name.lower())) is is_rdna4
+
+
+class TestLinuxGateStructure:
+    def _linux_block(self):
+        start = _WORKER_SOURCE.find("1f-linux")
+        assert start != -1, "the Linux ROCm gfx120X guard (#7292) is gone from worker.py"
+        end = _WORKER_SOURCE.find("1g.", start)
+        assert end != -1
+        return _WORKER_SOURCE[start:end]
+
+    def test_gated_on_linux_and_rocm(self):
+        block = self._linux_block()
+        assert 'sys.platform.startswith("linux")' in block
+        assert "_hw.IS_ROCM" in block, "guard must not run on NVIDIA/CPU hosts"
+
+    def test_requires_both_rdna4_and_an_affected_hip(self):
+        block = self._linux_block()
+        assert "if _rdna4 and _hip_lt_713:" in block
+
+    def test_scans_every_visible_device(self):
+        block = self._linux_block()
+        assert "for _i in range(_torch_lin.cuda.device_count()):" in block
+
+    def test_matches_both_rdna4_arch_ids(self):
+        block = self._linux_block()
+        assert '("gfx1200", "gfx1201")' in block
+
+    def test_failure_to_patch_is_non_fatal(self):
+        block = self._linux_block()
+        assert "except Exception" in block
+        assert "logger.warning" in block
+
+    def test_windows_and_linux_share_one_implementation(self):
+        """#7292"""
+        assert _WORKER_SOURCE.count("def _install_grouped_mm_cpu_fallback(") == 1
+        assert _WORKER_SOURCE.count("_install_grouped_mm_cpu_fallback(") >= 3
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

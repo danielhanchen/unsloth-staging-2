@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import types
+
+import pytest
+
+from core.inference.llama_cpp import LlamaCppBackend
+from utils import hardware
+from utils.hardware import amd
+
+
+def _payload(*gpus: tuple[int, int, int]):
+    return [
+        {
+            "gpu": idx,
+            "mem_usage": {
+                "used_vram": {"value": used, "unit": "MB"},
+                "total_vram": {"value": total, "unit": "MB"},
+            },
+        }
+        for idx, used, total in gpus
+    ]
+
+
+def _fake_amd_smi(metric, hip_by_gpu = None):
+    def _run(*args, **kwargs):
+        if args and args[0] == "list":
+            if hip_by_gpu is None:
+                return None
+            return [{"gpu": gpu, "hip_id": hip} for gpu, hip in hip_by_gpu.items()]
+        return metric
+
+    return _run
+
+
+def _hip_sees(
+    monkeypatch,
+    count,
+    totals = None,
+):
+    """Empty totals mean torch cannot describe the devices, so the probe fails open."""
+    monkeypatch.setattr(LlamaCppBackend, "_rocm_hip_device_count", staticmethod(lambda: count))
+    monkeypatch.setattr(
+        LlamaCppBackend,
+        "_rocm_total_memory_mib_by_physical_id",
+        staticmethod(lambda: dict(totals or {})),
+    )
+
+
+@pytest.fixture
+def rocm(monkeypatch):
+    monkeypatch.setattr(LlamaCppBackend, "_torch_is_rocm", staticmethod(lambda torch: True))
+    monkeypatch.setattr(LlamaCppBackend, "_rocm_hip_is_reachable", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        LlamaCppBackend, "_rocm_unified_memory_gpu_ids", staticmethod(lambda: set())
+    )
+    for _var in (
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+    ):
+        monkeypatch.delenv(_var, raising = False)
+    _hip_sees(monkeypatch, 2)
+
+
+@pytest.fixture
+def two_cards(rocm, monkeypatch):
+    monkeypatch.setattr(
+        amd,
+        "_run_amd_smi",
+        _fake_amd_smi(_payload((0, 4096, 24576), (1, 8192, 16384)), {0: 0, 1: 1}),
+    )
+
+
+class TestGpuDeviceOrdinalIsHonoured:
+    """The resolver ignores GPU_DEVICE_ORDINAL, and HIP may ignore it, so the branch declines."""
+
+    def test_a_masked_process_is_not_offered_the_hidden_card(self, two_cards, monkeypatch):
+        monkeypatch.setenv("GPU_DEVICE_ORDINAL", "1")
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == []
+
+    def test_a_full_ordinal_list_defers_too(self, two_cards, monkeypatch):
+        monkeypatch.setenv("GPU_DEVICE_ORDINAL", "1,0")
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == []
+
+    def test_an_unset_or_blank_variable_is_not_a_mask(self, two_cards, monkeypatch):
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == [(0, 20480, 24576), (1, 8192, 16384)]
+        monkeypatch.setenv("GPU_DEVICE_ORDINAL", "   ")
+        assert LlamaCppBackend._gpu_device_ordinal_active() is False
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() != []
+
+
+class TestTheInventoryMustBeTheOneHipOpens:
+    def test_a_device_cgroup_container_defers_to_torch(self, two_cards, monkeypatch):
+        _hip_sees(monkeypatch, 1)
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == []
+
+    def test_the_container_still_gets_torchs_single_device(self, two_cards, monkeypatch):
+        _hip_sees(monkeypatch, 1)
+        monkeypatch.setattr(
+            LlamaCppBackend, "_is_vulkan_backend", staticmethod(lambda binary: False)
+        )
+
+        def _no_nvidia_smi(*args, **kwargs):
+            raise FileNotFoundError("nvidia-smi")
+
+        monkeypatch.setattr(subprocess, "run", _no_nvidia_smi)
+        torch_mod = types.ModuleType("torch")
+        torch_mod.cuda = types.SimpleNamespace(
+            is_available = lambda: True,
+            device_count = lambda: 1,
+            mem_get_info = lambda *a: (0, 0),
+        )
+        monkeypatch.setitem(sys.modules, "torch", torch_mod)
+        monkeypatch.setattr(
+            hardware, "trusted_mem_get_info", lambda *a, **k: (20 * 1024**3, 24 * 1024**3)
+        )
+        assert LlamaCppBackend._get_gpu_memory() == [(0, 20480, 24576)]
+
+    def test_a_row_amd_smi_omitted_does_not_pass_for_a_one_card_host(self, rocm, monkeypatch):
+        monkeypatch.setattr(amd, "_run_amd_smi", _fake_amd_smi(_payload((0, 4096, 24576)), None))
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == []
+
+    def test_a_masked_subset_is_measured_against_the_mask(self, rocm, monkeypatch):
+        monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+        _hip_sees(monkeypatch, 1)
+        monkeypatch.setattr(
+            amd,
+            "_run_amd_smi",
+            _fake_amd_smi(_payload((0, 4096, 24576), (1, 8192, 16384)), {0: 0, 1: 1}),
+        )
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == [(1, 8192, 16384)]
+
+
+class TestAnApuTheClassifierMisses:
+    """A Phoenix iGPU without is_integrated is classed discrete, so APU deferral never fires."""
+
+    @pytest.fixture
+    def phoenix(self, rocm, monkeypatch):
+        monkeypatch.setattr(amd, "_run_amd_smi", _fake_amd_smi(_payload((0, 128, 512)), None))
+        _hip_sees(monkeypatch, 1, {0: 16384})
+
+    def test_the_branch_declines_rather_than_reporting_the_carve_out(self, phoenix):
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == []
+
+    def test_the_probe_still_reports_the_pool_the_model_runs_in(self, phoenix, monkeypatch):
+        monkeypatch.setattr(
+            LlamaCppBackend, "_is_vulkan_backend", staticmethod(lambda binary: False)
+        )
+
+        def _no_nvidia_smi(*args, **kwargs):
+            raise FileNotFoundError("nvidia-smi")
+
+        monkeypatch.setattr(subprocess, "run", _no_nvidia_smi)
+        torch_mod = types.ModuleType("torch")
+        torch_mod.cuda = types.SimpleNamespace(
+            is_available = lambda: True,
+            device_count = lambda: 1,
+            mem_get_info = lambda *a: (0, 0),
+        )
+        monkeypatch.setitem(sys.modules, "torch", torch_mod)
+        monkeypatch.setattr(
+            hardware, "trusted_mem_get_info", lambda *a, **k: (12 * 1024**3, 16 * 1024**3)
+        )
+        assert LlamaCppBackend._get_gpu_memory() == [(0, 12288, 16384)]
+
+    def test_a_partitioned_card_defers_the_other_way_round(self, rocm, monkeypatch):
+        monkeypatch.setattr(amd, "_run_amd_smi", _fake_amd_smi(_payload((0, 4096, 196608)), None))
+        _hip_sees(monkeypatch, 1, {0: 24576})
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == []
+
+    def test_two_readings_of_one_pool_are_accepted(self, rocm, monkeypatch):
+        """amd-smi and HIP totals differ (reserved pages, MB vs MiB); allow a 10% margin."""
+        monkeypatch.setattr(amd, "_run_amd_smi", _fake_amd_smi(_payload((0, 4096, 24576)), None))
+        _hip_sees(monkeypatch, 1, {0: 24400})
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == [(0, 20480, 24576)]
+
+    def test_a_device_torch_cannot_describe_fails_open(self, rocm, monkeypatch):
+        monkeypatch.setattr(amd, "_run_amd_smi", _fake_amd_smi(_payload((0, 4096, 24576)), None))
+        _hip_sees(monkeypatch, 1, {})
+        assert LlamaCppBackend._get_gpu_memory_amd_smi() == [(0, 20480, 24576)]

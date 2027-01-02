@@ -1,0 +1,448 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""System ROCm lib dirs precede the bundled HIP runtime, or the server segfaults."""
+
+import ast
+import importlib.util
+import os
+import re
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[3]
+
+_PREBUILT_PATH = PACKAGE_ROOT / "studio" / "install_llama_prebuilt.py"
+_LLAMA_CPP_PATH = PACKAGE_ROOT / "studio" / "backend" / "core" / "inference" / "llama_cpp.py"
+
+_HELPERS = ("_bundled_hip_present", "_native_linux_system_rocm_lib_dirs")
+
+
+def _load_prebuilt_module():
+    spec = importlib.util.spec_from_file_location(
+        "studio_install_llama_prebuilt_native", _PREBUILT_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _extract_functions(path: Path, names) -> dict:
+    tree = ast.parse(path.read_text(encoding = "utf-8"))
+    wanted = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    found = {n.name for n in wanted}
+    assert found == set(names), f"{path.name}: missing {sorted(set(names) - found)}"
+    module = ast.Module(body = wanted, type_ignores = [])
+    ns: dict = {"os": os, "sys": sys, "Path": Path}
+    exec(compile(module, str(path), "exec"), ns)
+    return ns
+
+
+prebuilt_mod = _load_prebuilt_module()
+llama_ns = _extract_functions(_LLAMA_CPP_PATH, _HELPERS)
+
+
+def _impls():
+    return {
+        "studio/install_llama_prebuilt.py": prebuilt_mod._native_linux_system_rocm_lib_dirs,
+        "studio/backend/core/inference/llama_cpp.py": llama_ns[
+            "_native_linux_system_rocm_lib_dirs"
+        ],
+    }
+
+
+def _norm(paths):
+    """os.path.join emits backslashes on the Windows test host."""
+    return [str(p).replace("\\", "/") for p in paths]
+
+
+def _fake_exists(present):
+    present = {p.replace("\\", "/") for p in present}
+
+    def _exists(p):
+        return str(p).replace("\\", "/") in present
+
+    return _exists
+
+
+@pytest.fixture
+def bundle_dir(tmp_path):
+    d = tmp_path / "bundle"
+    d.mkdir()
+    (d / "libggml-hip.so").write_text("")
+    return d
+
+
+@pytest.fixture(autouse = True)
+def _clean_rocm_env(monkeypatch):
+    for var in ("UNSLOTH_LLAMA_NO_SYSTEM_ROCM", "HIP_PATH", "HIP_PATH_57", "ROCM_PATH"):
+        monkeypatch.delenv(var, raising = False)
+
+
+def _call(
+    impl,
+    bundle,
+    present,
+    platform = "linux",
+):
+    """Patch sys.platform inside the call, not in a fixture: pytest's tmp_path branches on it."""
+    with patch.object(sys, "platform", platform):
+        # The llvm probe requires a directory.
+        with (
+            patch("os.path.exists", _fake_exists(present)),
+            patch("os.path.isdir", _fake_exists(present)),
+        ):
+            return _norm(impl(str(bundle)))
+
+
+class TestBundledHipPresent:
+    @pytest.mark.parametrize(
+        "where", ["studio/install_llama_prebuilt.py", "studio/backend/core/inference/llama_cpp.py"]
+    )
+    def test_detects_versioned_and_plain_sonames(self, tmp_path, where):
+        impl = (
+            prebuilt_mod._bundled_hip_present
+            if where == "studio/install_llama_prebuilt.py"
+            else llama_ns["_bundled_hip_present"]
+        )
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        (plain / "libggml-hip.so").write_text("")
+        versioned = tmp_path / "versioned"
+        versioned.mkdir()
+        (versioned / "libggml-hip.so.0.0.1").write_text("")
+        cpu_only = tmp_path / "cpu"
+        cpu_only.mkdir()
+        (cpu_only / "libggml-cpu.so").write_text("")
+        assert impl(str(plain)) is True, f"{where}: plain soname not detected"
+        assert impl(str(versioned)) is True, f"{where}: versioned soname not detected"
+        assert impl(str(cpu_only)) is False, f"{where}: CPU-only build treated as HIP"
+        assert impl("") is False, f"{where}: empty binary_dir must be falsy"
+        assert (
+            impl(str(tmp_path / "does-not-exist")) is False
+        ), f"{where}: missing dir must be falsy"
+
+
+class TestNativeLinuxGates:
+    _ROCM_LIB = "/opt/rocm/lib"
+    _HOST = {"/dev/kfd", "/opt/rocm/lib/libhsa-runtime64.so"}
+
+    _run = staticmethod(_call)
+
+    def test_returns_system_rocm_lib_on_a_native_rocm_host(self, bundle_dir):
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, self._HOST) == [self._ROCM_LIB], where
+
+    def test_accepts_versioned_hsa_runtime_soname(self, bundle_dir):
+        present = {"/dev/kfd", "/opt/rocm/lib/libhsa-runtime64.so.1"}
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [self._ROCM_LIB], where
+
+    @pytest.mark.parametrize("platform", ["win32", "darwin"])
+    def test_no_op_off_linux(self, bundle_dir, platform):
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, self._HOST, platform = platform) == [], where
+
+    def test_no_op_on_wsl(self, bundle_dir):
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, self._HOST | {"/dev/dxg"}) == [], where
+
+    def test_no_op_without_amdkfd(self, bundle_dir):
+        present = {"/opt/rocm/lib/libhsa-runtime64.so"}
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [], where
+
+    def test_no_op_when_prebuilt_bundles_no_hip(self, tmp_path):
+        cpu_bundle = tmp_path / "cpu-bundle"
+        cpu_bundle.mkdir()
+        for where, impl in _impls().items():
+            assert self._run(impl, cpu_bundle, self._HOST) == [], where
+
+    def test_no_op_when_system_rocm_has_no_hsa_runtime(self, bundle_dir):
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, {"/dev/kfd"}) == [], where
+
+    def test_opt_out_env_wins_over_everything(self, bundle_dir, monkeypatch):
+        monkeypatch.setenv("UNSLOTH_LLAMA_NO_SYSTEM_ROCM", "1")
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, self._HOST) == [], where
+
+    def test_opt_out_env_only_honours_exactly_one(self, bundle_dir, monkeypatch):
+        for value in ("0", "", "false"):
+            monkeypatch.setenv("UNSLOTH_LLAMA_NO_SYSTEM_ROCM", value)
+            for where, impl in _impls().items():
+                assert self._run(impl, bundle_dir, self._HOST) == [
+                    self._ROCM_LIB
+                ], f"{where} ({value!r})"
+
+
+class TestNativeLinuxRootResolution:
+    _run = staticmethod(_call)
+
+    def test_env_roots_take_precedence_over_opt_rocm(self, bundle_dir, monkeypatch):
+        monkeypatch.setenv("HIP_PATH", "/usr/local/rocm7")
+        present = {
+            "/dev/kfd",
+            "/usr/local/rocm7/lib/libhsa-runtime64.so",
+            "/opt/rocm/lib/libhsa-runtime64.so",
+        }
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [
+                "/usr/local/rocm7/lib",
+                "/opt/rocm/lib",
+            ], where
+
+    def test_all_three_env_roots_are_consulted_in_order(self, bundle_dir, monkeypatch):
+        monkeypatch.setenv("HIP_PATH", "/a")
+        monkeypatch.setenv("HIP_PATH_57", "/b")
+        monkeypatch.setenv("ROCM_PATH", "/c")
+        present = {
+            "/dev/kfd",
+            "/a/lib/libhsa-runtime64.so",
+            "/b/lib/libhsa-runtime64.so",
+            "/c/lib/libhsa-runtime64.so",
+        }
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == ["/a/lib", "/b/lib", "/c/lib"], where
+
+    def test_lib64_layout_is_found(self, bundle_dir):
+        present = {"/dev/kfd", "/opt/rocm/lib64/libhsa-runtime64.so"}
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == ["/opt/rocm/lib64"], where
+
+    def test_nested_llvm_runtime_follows_system_rocm_lib(self, bundle_dir):
+        """7446: libamd_comgr needs ROCm's LLVM under lib/llvm/lib."""
+        present = {
+            "/dev/kfd",
+            "/opt/rocm/lib/libhsa-runtime64.so",
+            "/opt/rocm/lib/llvm/lib",
+        }
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [
+                "/opt/rocm/lib",
+                "/opt/rocm/lib/llvm/lib",
+            ], where
+
+    def test_lib64_host_still_finds_llvm_under_lib(self, bundle_dir):
+        """LLVM sits in <root>/lib/llvm even with HSA in lib64."""
+        present = {
+            "/dev/kfd",
+            "/opt/rocm/lib64/libhsa-runtime64.so",
+            "/opt/rocm/lib/llvm/lib",
+        }
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [
+                "/opt/rocm/lib64",
+                "/opt/rocm/lib/llvm/lib",
+            ], where
+
+    def test_lib64_host_prefers_its_own_llvm_dir_when_both_exist(self, bundle_dir):
+        present = {
+            "/dev/kfd",
+            "/opt/rocm/lib64/libhsa-runtime64.so",
+            "/opt/rocm/lib64/llvm/lib",
+            "/opt/rocm/lib/llvm/lib",
+        }
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [
+                "/opt/rocm/lib64",
+                "/opt/rocm/lib64/llvm/lib",
+                "/opt/rocm/lib/llvm/lib",
+            ], where
+
+    def test_llvm_path_that_is_a_file_is_not_prepended(self, tmp_path, bundle_dir):
+        """The serve-time caller has no is-dir filter, so a non-directory must not get through."""
+        root = tmp_path / "rocm"
+        (root / "lib").mkdir(parents = True)
+        (root / "lib" / "libhsa-runtime64.so").write_text("")
+        (root / "lib" / "llvm").mkdir()
+        (root / "lib" / "llvm" / "lib").write_text("not a directory")
+        real_exists = os.path.exists
+        # A WSL test host has /dev/dxg, which would take the WSL early return.
+        pinned = {"/dev/kfd": True, "/dev/dxg": False}
+
+        def _exists(p):
+            return pinned.get(str(p), None) if str(p) in pinned else real_exists(p)
+
+        # The test host may have a real /opt/rocm.
+        for where, impl in _impls().items():
+            with (
+                patch.object(sys, "platform", "linux"),
+                patch.dict(os.environ, {"ROCM_PATH": str(root)}, clear = True),
+                patch("os.path.exists", _exists),
+            ):
+                out = impl(str(bundle_dir))
+            assert str(root / "lib") in out, where
+            assert str(root / "lib" / "llvm" / "lib") not in out, where
+
+    def test_lib_precedes_lib64_when_both_exist(self, bundle_dir):
+        present = {
+            "/dev/kfd",
+            "/opt/rocm/lib/libhsa-runtime64.so",
+            "/opt/rocm/lib64/libhsa-runtime64.so",
+        }
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == [
+                "/opt/rocm/lib",
+                "/opt/rocm/lib64",
+            ], where
+
+    def test_duplicate_roots_are_deduped(self, bundle_dir, monkeypatch):
+        monkeypatch.setenv("ROCM_PATH", "/opt/rocm")
+        present = {"/dev/kfd", "/opt/rocm/lib/libhsa-runtime64.so"}
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == ["/opt/rocm/lib"], where
+
+    def test_empty_env_var_is_ignored(self, bundle_dir, monkeypatch):
+        monkeypatch.setenv("HIP_PATH", "")
+        present = {"/dev/kfd", "/opt/rocm/lib/libhsa-runtime64.so"}
+        for where, impl in _impls().items():
+            assert self._run(impl, bundle_dir, present) == ["/opt/rocm/lib"], where
+
+
+class TestHelperParity:
+    @pytest.mark.parametrize("name", _HELPERS)
+    def test_bodies_are_identical(self, name):
+        a = _function_ast(_PREBUILT_PATH, name)
+        b = _function_ast(_LLAMA_CPP_PATH, name)
+        assert ast.dump(a) == ast.dump(b), (
+            f"{name} has drifted between install_llama_prebuilt.py and llama_cpp.py; "
+            "the install-time and serve-time launchers must resolve the same lib dirs"
+        )
+
+
+def _function_ast(path: Path, name: str) -> ast.FunctionDef:
+    tree = ast.parse(path.read_text(encoding = "utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            for child in ast.walk(node):
+                if isinstance(child, (ast.AnnAssign, ast.arg)):
+                    child.annotation = None
+                elif isinstance(child, ast.FunctionDef):
+                    child.returns = None
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                node.body = node.body[1:]
+            return node
+    raise AssertionError(f"{name} not found in {path.name}")
+
+
+class TestBinaryEnvNativeOrdering:
+    @staticmethod
+    def _linux_host():
+        return prebuilt_mod.HostInfo(
+            system = "Linux",
+            machine = "x86_64",
+            is_windows = False,
+            is_linux = True,
+            is_macos = False,
+            is_x86_64 = True,
+            is_arm64 = False,
+            nvidia_smi = None,
+            driver_cuda_version = None,
+            compute_caps = [],
+            visible_cuda_devices = None,
+            has_physical_nvidia = False,
+            has_usable_nvidia = False,
+            has_rocm = True,
+        )
+
+    def test_system_rocm_precedes_bundle_dir(self, tmp_path):
+        binary = tmp_path / "bundle" / "llama-server"
+        binary.parent.mkdir(parents = True)
+        binary.write_text("")
+        sys_rocm = tmp_path / "sysrocm"  # dedupe_existing_dirs drops missing dirs
+        sys_rocm.mkdir()
+        with patch.object(prebuilt_mod, "_wsl_system_rocm_lib_dirs", return_value = []):
+            with patch.object(
+                prebuilt_mod, "_native_linux_system_rocm_lib_dirs", return_value = [str(sys_rocm)]
+            ):
+                with patch.dict(os.environ, {}, clear = True):
+                    env = prebuilt_mod.binary_env(binary, tmp_path, self._linux_host())
+        ld = [str(Path(p).resolve()) for p in env["LD_LIBRARY_PATH"].split(os.pathsep)]
+        assert ld.index(str(sys_rocm.resolve())) < ld.index(str(binary.parent.resolve()))
+
+    def test_native_path_does_not_enable_dxg_detection(self, tmp_path):
+        """HSA_ENABLE_DXG_DETECTION on bare metal changes HSA agent enumeration."""
+        binary = tmp_path / "bundle" / "llama-server"
+        binary.parent.mkdir(parents = True)
+        binary.write_text("")
+        sys_rocm = tmp_path / "sysrocm"
+        sys_rocm.mkdir()
+        with patch.object(prebuilt_mod, "_wsl_system_rocm_lib_dirs", return_value = []):
+            with patch.object(
+                prebuilt_mod, "_native_linux_system_rocm_lib_dirs", return_value = [str(sys_rocm)]
+            ):
+                with patch.dict(os.environ, {}, clear = True):
+                    env = prebuilt_mod.binary_env(binary, tmp_path, self._linux_host())
+        assert "HSA_ENABLE_DXG_DETECTION" not in env
+
+    def test_helper_is_asked_about_the_binary_dir_not_the_install_dir(self, tmp_path):
+        binary = tmp_path / "bundle" / "llama-server"
+        binary.parent.mkdir(parents = True)
+        binary.write_text("")
+        seen = []
+
+        def _spy(binary_dir = ""):
+            seen.append(binary_dir)
+            return []
+
+        with patch.object(prebuilt_mod, "_wsl_system_rocm_lib_dirs", return_value = []):
+            with patch.object(prebuilt_mod, "_native_linux_system_rocm_lib_dirs", _spy):
+                with patch.dict(os.environ, {}, clear = True):
+                    prebuilt_mod.binary_env(binary, tmp_path, self._linux_host())
+        assert seen == [str(binary.parent)]
+
+    def test_no_prepend_leaves_bundle_dir_first(self, tmp_path):
+        binary = tmp_path / "bundle" / "llama-server"
+        binary.parent.mkdir(parents = True)
+        binary.write_text("")
+        with patch.object(prebuilt_mod, "_wsl_system_rocm_lib_dirs", return_value = []):
+            with patch.object(prebuilt_mod, "_native_linux_system_rocm_lib_dirs", return_value = []):
+                with patch.dict(os.environ, {}, clear = True):
+                    env = prebuilt_mod.binary_env(binary, tmp_path, self._linux_host())
+        assert env["LD_LIBRARY_PATH"].split(os.pathsep)[0] == str(binary.parent)
+
+
+class TestLlamaCppRuntimeNativeOrdering:
+    def test_prepends_before_binary_dir(self):
+        source = _LLAMA_CPP_PATH.read_text(encoding = "utf-8")
+        idx_helper = source.find("_native_linux_system_rocm_lib_dirs(binary_dir)")
+        assert (
+            idx_helper != -1
+        ), "serve-time launcher must call the native-Linux helper with binary_dir"
+        # #14933 holds the result in a local to drop it when it hides the GPU.
+        call = source[source.rfind("\n", 0, idx_helper) : source.find("\n", idx_helper)]
+        held = re.match(r"\s*(\w+)\s*=\s*_native_linux_system_rocm_lib_dirs", call)
+        extend = f"lib_dirs.extend({held.group(1)})" if held else "lib_dirs.extend("
+        idx_extend = source.find(extend, idx_helper)
+        idx_binary = source.find("lib_dirs.append(binary_dir)", idx_helper)
+        assert idx_extend != -1 and idx_binary != -1
+        assert (
+            idx_helper < idx_extend < idx_binary
+        ), "system ROCm must be searched before the bundled HIP runtime"
+
+    def test_dxg_detection_stays_on_the_wsl_branch(self):
+        source = _LLAMA_CPP_PATH.read_text(encoding = "utf-8")
+        idx_wsl = source.find("lib_dirs.extend(_wsl_system_rocm_lib_dirs())")
+        idx_dxg = source.find('env.setdefault("HSA_ENABLE_DXG_DETECTION", "1")', idx_wsl)
+        idx_native = source.find("_native_linux_system_rocm_lib_dirs(binary_dir)")
+        assert idx_wsl != -1 and idx_dxg != -1 and idx_native != -1
+        assert idx_wsl < idx_dxg < idx_native, (
+            "HSA_ENABLE_DXG_DETECTION must be decided from the WSL dirs alone, before the "
+            "native-Linux dirs are appended to lib_dirs"
+        )
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

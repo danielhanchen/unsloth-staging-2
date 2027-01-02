@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _en_catalog import en_string  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[2]
+HARDWARE = REPO / "studio/backend/utils/hardware/hardware.py"
+HOOK = REPO / "studio/frontend/src/hooks/use-hardware-info.ts"
+ABOUT = REPO / "studio/frontend/src/features/settings/tabs/about-tab.tsx"
+LOCALES = REPO / "studio/frontend/src/i18n/locales"
+
+
+def test_backend_still_emits_an_xpu_version():
+    src = HARDWARE.read_text(encoding = "utf-8")
+    assert 'versions["xpu"]' in src
+
+
+def test_hardware_info_declares_and_maps_xpu():
+    src = HOOK.read_text(encoding = "utf-8")
+    assert "xpu: string | null;" in src, "HardwareInfo must declare xpu"
+    assert "xpu: data?.versions?.xpu ?? null," in src, "xpu must be mapped from the API response"
+    assert src.count("xpu: null,") >= 1
+
+
+def test_about_tab_renders_the_xpu_runtime_row():
+    src = ABOUT.read_text(encoding = "utf-8")
+    assert 'labelKey: "settings.about.xpu"' in src, "About tab must offer an xpu runtime label"
+    assert "hw.xpu" in src
+    assert "hw.gpus.length > 0 || runtimes.length > 0" in src
+
+
+def test_about_tab_shows_every_runtime_not_just_the_first():
+    src = ABOUT.read_text(encoding = "utf-8")
+    assert "acceleratorRuntimes" in src, "the runtime picker must return all matches"
+    assert src.count("rows.push(") == 3, "cuda, rocm and xpu must each be pushed"
+    assert "runtimes.map(" in src, "every reported runtime must be rendered"
+    picker = src.split("function acceleratorRuntimes")[1].split("\n}")[0]
+    assert picker.count("return") == 1, "the picker must not return early on the first hit"
+
+
+def test_the_xpu_label_resolves_in_every_locale():
+    # Only en, the fallback, must carry the key.
+    assert en_string("settings.about.xpu") == "XPU"
+    wrong = [
+        p.name
+        for p in sorted(LOCALES.glob("*.ts"))
+        for line in p.read_text(encoding = "utf-8").splitlines()
+        if line.strip().startswith("xpu:") and line.strip() != 'xpu: "XPU",'
+    ]
+    assert not wrong, f"locales whose xpu label diverges from en: {wrong}"

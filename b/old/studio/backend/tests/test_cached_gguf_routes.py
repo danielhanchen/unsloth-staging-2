@@ -1,0 +1,6322 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import asyncio
+import json
+import os
+import struct
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+# Keep this test runnable without optional logging deps.
+if "structlog" not in sys.modules:
+
+    class _DummyLogger:
+        def __getattr__(self, _name):
+            return lambda *args, **kwargs: None
+
+    sys.modules["structlog"] = types.SimpleNamespace(
+        BoundLogger = _DummyLogger,
+        get_logger = lambda *args, **kwargs: _DummyLogger(),
+    )
+
+import routes.models as models_route
+from hub.services.models import catalog_classification as _classification
+from hub.services.models import gguf_variants as GV
+
+
+def _variants(**kwargs):
+    return asyncio.run(
+        models_route.get_gguf_variants(
+            repo_id = "org/repo", hf_token = None, current_subject = "test-user", **kwargs
+        )
+    )
+
+
+def _pin_cache_roots(monkeypatch, active, tmp_path):
+    monkeypatch.setattr(
+        "utils.hf_cache_settings.get_hf_cache_paths",
+        lambda: SimpleNamespace(
+            hub_cache = active, hf_home = tmp_path, source = "studio", cache_home = tmp_path
+        ),
+    )
+    monkeypatch.setattr("hub.utils.hf_cache_state.hf_cache_roots", lambda **kw: [active])
+    monkeypatch.setattr(
+        "hub.utils.hf_cache_state.hf_cache_root",
+        lambda create = False, root = None, **kw: root if root is not None else active,
+    )
+
+
+def _scanned_repos(monkeypatch, *repos):
+    monkeypatch.setattr(
+        models_route, "_all_hf_cache_scans", lambda: [SimpleNamespace(repos = list(repos))]
+    )
+
+
+def _snapshot_repo(repo_id, repo_path, snapshot, files):
+    return _repo(
+        repo_id, [], repo_path, revisions = [SimpleNamespace(files = files, snapshot_path = snapshot)]
+    )
+
+
+def _stub_repo_scan(monkeypatch, repo, active):
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+
+def _answer(
+    repo_id,
+    variants = (),
+    *,
+    default_variant = None,
+    source = None,
+):
+    return GV.VariantsAnswer(
+        SimpleNamespace(
+            repo_id = repo_id,
+            variants = list(variants),
+            has_vision = False,
+            default_variant = default_variant,
+        ),
+        source,
+    )
+
+
+def _repo(
+    repo_id: str,
+    files: list[SimpleNamespace],
+    repo_path: Path,
+    *,
+    revisions: list[SimpleNamespace] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        repo_id = repo_id,
+        repo_type = "model",
+        repo_path = repo_path,
+        revisions = revisions or [SimpleNamespace(files = files)],
+    )
+
+
+def _file(
+    name: str,
+    size_on_disk: int,
+    *,
+    blob_path: str | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        file_name = name,
+        size_on_disk = size_on_disk,
+        blob_path = blob_path,
+    )
+
+
+def test_iter_gguf_paths_matches_extension_case_insensitively(tmp_path):
+    nested = tmp_path / "snapshots" / "rev"
+    nested.mkdir(parents = True)
+    lower = nested / "Q4_K_M.gguf"
+    upper = nested / "Q8_0.GGUF"
+    other = nested / "README.md"
+    lower.write_text("a")
+    upper.write_text("b")
+    other.write_text("c")
+
+    result = sorted(path.name for path in models_route._iter_gguf_paths(tmp_path))
+
+    assert result == ["Q4_K_M.gguf", "Q8_0.GGUF"]
+
+
+def _empty_sources(tmp_path, **roots):
+    from hub.services.models import local_inventory
+    return local_inventory._LocalInventorySources(
+        **{
+            "hf_cache_dir": tmp_path / "active",
+            "legacy_hf": tmp_path / "legacy",
+            "hf_default": tmp_path / "default",
+            "lm_dirs": (),
+            "ollama_dirs": (),
+            "hermes_dirs": (),
+            "known_hf_caches": (),
+            **roots,
+        }
+    )
+
+
+def test_hf_scan_uses_snapshot_path_for_inactive_cache(tmp_path):
+    from hub.services.models import local_inventory
+
+    repo = tmp_path / "models--Org--Model"
+    snapshot = repo / "snapshots" / "revision"
+    snapshot.mkdir(parents = True)
+    (snapshot / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
+
+    [row] = local_inventory._scan_hf_cache(tmp_path, active_cache = False)
+
+    assert row.model_id == "Org/Model"
+    assert row.id == str(snapshot.resolve())
+    assert row.path == str(snapshot.resolve())
+
+
+def test_collect_local_models_scans_previous_cache(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    previous = tmp_path / "previous"
+    active.mkdir()
+    snapshot = previous / "models--Org--Previous" / "snapshots" / "revision"
+    snapshot.mkdir(parents = True)
+    (snapshot / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr("storage.studio_db.list_scan_folders", lambda: [])
+
+    rows = models_route.collect_local_models(
+        tmp_path / "models",
+        sources = _empty_sources(tmp_path, known_hf_caches = (active, previous)),
+    )
+
+    previous_row = next(row for row in rows if row.model_id == "Org/Previous")
+    assert previous_row.id == str(snapshot.resolve())
+
+
+def test_collect_local_models_prefers_complete_previous_copy(monkeypatch, tmp_path):
+    from hub.utils import download_manifest
+
+    active = tmp_path / "active"
+    previous = tmp_path / "previous"
+    active_partial = active / "models--Org--Model" / "blobs" / "abc.incomplete"
+    active_partial.parent.mkdir(parents = True)
+    active_partial.write_bytes(b"partial")
+    snapshot = previous / "models--Org--Model" / "snapshots" / "revision"
+    snapshot.mkdir(parents = True)
+    (snapshot / "model.safetensors").write_bytes(b"complete")
+    build_calls = []
+    real_build = download_manifest.build_variant_state_index
+
+    def record_build(repositories, **kwargs):
+        repositories = tuple(repositories)
+        build_calls.append(repositories)
+        return real_build(repositories, **kwargs)
+
+    monkeypatch.setattr("hub.utils.download_manifest.build_variant_state_index", record_build)
+    monkeypatch.setattr("storage.studio_db.list_scan_folders", lambda: [])
+
+    rows = models_route.collect_local_models(
+        tmp_path / "models",
+        sources = _empty_sources(tmp_path, known_hf_caches = (active, previous)),
+    )
+    [row] = [row for row in rows if row.model_id == "Org/Model" and not row.partial]
+    assert row.id == str(snapshot.resolve())
+    assert row.partial is False
+    assert row.active_cache is False
+    assert len(build_calls) == 1
+    assert set(build_calls[0]) == {
+        ("model", "Org/Model", active),
+        ("model", "Org/Model", previous),
+    }
+
+
+def test_legacy_custom_inventory_filters_registered_mtp_root(tmp_path, monkeypatch):
+    root = tmp_path / "MTP"
+    root.mkdir()
+    main = root / "Qwen3.6-27B-MTP-Q6_K.gguf"
+    companion = root / "gemma-4-12b-it-Q8_0-MTP.gguf"
+    model_dir = root / "model"
+    model_dir.mkdir()
+    main.write_bytes(b"x")
+    companion.write_bytes(b"x")
+    model_main = model_dir / "Qwen3.6-27B-MTP-Q8_0.gguf"
+    model_main.write_bytes(b"x")
+    real_is_dir = Path.is_dir
+
+    def locked_is_dir(path):
+        if path == model_main:
+            raise OSError("locked")
+        return real_is_dir(path)
+
+    monkeypatch.setattr(Path, "is_dir", locked_is_dir)
+    companion_dir = root / "companion-only"
+    (companion_dir / "other").mkdir(parents = True)
+    (companion_dir / "mtp-gemma-4-12b-it-Q8_0.gguf").write_bytes(b"x")
+    (companion_dir / "other" / "Qwen3.6-27B-Q8_0.gguf").write_bytes(b"x")
+    snapshot = root / "models--Org--Nested" / "snapshots" / "revision"
+    quant_dir = snapshot / "BF16"
+    quant_dir.mkdir(parents = True)
+    (quant_dir / "Qwen3.6-27B-MTP-BF16.gguf").write_bytes(b"x")
+
+    def fail_recursive_variant_scan(*_args, **_kwargs):
+        raise AssertionError("unexpected recursive variant scan")
+
+    monkeypatch.setattr(
+        "utils.models.model_config._iter_gguf_files",
+        fail_recursive_variant_scan,
+    )
+    monkeypatch.setattr(
+        "storage.studio_db.list_scan_folders",
+        lambda: pytest.fail("captured custom folders were reloaded"),
+    )
+
+    rows = models_route.collect_local_models(
+        tmp_path / "models", custom_folders = [{"path": str(root)}], sources = _empty_sources(tmp_path)
+    )
+    paths = {row.path for row in rows}
+
+    assert {str(main), str(model_dir), str(snapshot.resolve())} <= paths
+    assert str(companion_dir) not in paths
+    assert str(companion) not in paths
+
+
+def test_list_cached_gguf_reports_snapshot_load_id_for_inactive_cache(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    snapshot = tmp_path / "legacy" / "models--Org--Away" / "snapshots" / "rev"
+    snapshot.mkdir(parents = True)
+    (snapshot / "Q4_K_M.gguf").write_bytes(b"\0")
+    away = _snapshot_repo(
+        "Org/Away",
+        tmp_path / "legacy" / "models--Org--Away",
+        snapshot,
+        [_file("Q4_K_M.gguf", 5_000)],
+    )
+    here = _repo("Org/Here", [_file("Q4_K_M.gguf", 6_000)], active / "models--Org--Here")
+
+    _scanned_repos(monkeypatch, away, here)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }
+
+    assert rows["Org/Away"]["load_id"] == str(snapshot)
+    assert "load_id" not in rows["Org/Here"]
+
+
+def test_list_cached_gguf_pins_a_snapshot_for_a_recovered_active_cache_repo(monkeypatch, tmp_path):
+    """Pin a snapshot when refs/main names a missing commit: an offline load would fail on it."""
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Recovered"
+    snapshot = repo_dir / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents = True)
+    (snapshot / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("c" * 40, encoding = "utf-8")
+
+    recovered = _snapshot_repo(
+        "Org/Recovered",
+        repo_dir,
+        snapshot,
+        [_file("Model-Q4_K_M.gguf", 256)],
+    )
+    _scanned_repos(monkeypatch, recovered)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }
+    assert rows["Org/Recovered"]["load_id"] == str(snapshot)
+
+    (repo_dir / "refs" / "main").write_text("a" * 40, encoding = "utf-8")
+    rows = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }
+    assert "load_id" not in rows["Org/Recovered"]
+
+
+def test_list_cached_gguf_load_id_follows_snapshot_dir_mtime(monkeypatch, tmp_path):
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = tmp_path / "legacy" / "models--Org--Multi"
+    older, newer = repo_dir / "snapshots" / "rev-a", repo_dir / "snapshots" / "rev-b"
+    for path in (older, newer):
+        path.mkdir(parents = True)
+    (older / "Q4_K_M.gguf").write_bytes(b"\0")
+    (newer / "Q8_0.gguf").write_bytes(b"\0")
+    os.utime(older, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+
+    repo = _repo(
+        "Org/Multi",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [_file("Q4_K_M.gguf", 5_000, blob_path = "b1")], snapshot_path = older
+            ),
+            SimpleNamespace(files = [_file("Q8_0.gguf", 6_000, blob_path = "b2")], snapshot_path = newer),
+        ],
+    )
+
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr(
+        models_route, "_blob_mtime", lambda f: 9_000 if f.blob_path == "b1" else 1.0
+    )
+
+    rows = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+
+    assert rows[0]["load_id"] == str(newer)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_list_cached_gguf_load_id_breaks_mtime_ties_like_variant_discovery(
+    reverse, monkeypatch, tmp_path
+):
+    """Equal snapshot mtimes tie-break as variant discovery does, not by set iteration order."""
+    import os
+
+    from hub.utils.gguf import iter_hf_cache_snapshots
+    from hub.utils.hf_cache_state import snapshot_selection_key
+
+    active = tmp_path / "active"
+    legacy = tmp_path / "legacy"
+    repo_dir = legacy / "models--Org--Tied"
+    low, high = repo_dir / "snapshots" / "rev-a", repo_dir / "snapshots" / "rev-b"
+    for path in (low, high):
+        path.mkdir(parents = True)
+    (low / "Model-Q4_K_M.gguf").write_bytes(b"\0")
+    (high / "Model-Q5_K_M.gguf").write_bytes(b"\0")
+    for path in (low, high):
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+
+    revisions = [
+        SimpleNamespace(files = [_file("Model-Q4_K_M.gguf", 5_000)], snapshot_path = low),
+        SimpleNamespace(files = [_file("Model-Q5_K_M.gguf", 6_000)], snapshot_path = high),
+    ]
+    repo = _repo("Org/Tied", [], repo_dir, revisions = revisions[::-1] if reverse else revisions)
+
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr(
+        "hub.utils.hf_cache_state.hf_cache_roots", lambda **kw: [legacy], raising = False
+    )
+
+    rows = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+
+    expected = max((low, high), key = snapshot_selection_key)
+    assert rows[0].get("load_id") == str(expected)
+    assert next(iter(iter_hf_cache_snapshots("Org/Tied"))) == expected
+
+
+def test_list_cached_gguf_load_id_skips_partial_split_snapshot(monkeypatch, tmp_path):
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = tmp_path / "legacy" / "models--Org--Split"
+    older, newer = repo_dir / "snapshots" / "rev-a", repo_dir / "snapshots" / "rev-b"
+    for path in (older, newer):
+        path.mkdir(parents = True)
+    (older / "Model-Q8_0.gguf").write_bytes(b"\0")
+    (newer / "Model-Q4_K_M-00001-of-00003.gguf").write_bytes(b"\0")
+    os.utime(older, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+
+    repo = _repo(
+        "Org/Split",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("Model-Q8_0.gguf", 5_000)], snapshot_path = older),
+            SimpleNamespace(
+                files = [_file("Model-Q4_K_M-00001-of-00003.gguf", 6_000)], snapshot_path = newer
+            ),
+        ],
+    )
+
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+
+    assert rows[0]["load_id"] == str(older)
+
+
+def test_list_cached_gguf_marks_partial_when_no_snapshot_is_complete(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = tmp_path / "legacy" / "models--Org--Torn"
+    snapshot = repo_dir / "snapshots" / "rev"
+    snapshot.mkdir(parents = True)
+    (snapshot / "Model-Q4_K_M-00001-of-00003.gguf").write_bytes(b"\0")
+
+    repo = _snapshot_repo(
+        "Org/Torn",
+        repo_dir,
+        snapshot,
+        [_file("Model-Q4_K_M-00001-of-00003.gguf", 6_000)],
+    )
+
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+
+    assert "load_id" not in rows[0]
+    assert rows[0]["partial"] is True
+
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: repo_dir.parent)
+    rows = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    assert "load_id" not in rows[0]
+    assert rows[0]["partial"] is True
+
+
+def test_list_cached_gguf_load_id_takes_the_snapshot_holding_a_whole_quant(monkeypatch, tmp_path):
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = tmp_path / "legacy" / "models--Org--Mixed"
+    older, newer = repo_dir / "snapshots" / "rev-a", repo_dir / "snapshots" / "rev-b"
+    for path in (older, newer):
+        path.mkdir(parents = True)
+    (older / "Model-Q4_K_M.gguf").write_bytes(b"\0")
+    (newer / "Model-Q8_0.gguf").write_bytes(b"\0")
+    (newer / "Model-Q4_K_M-00001-of-00003.gguf").write_bytes(b"\0")
+    os.utime(older, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+
+    repo = _repo(
+        "Org/Mixed",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("Model-Q4_K_M.gguf", 5_000)], snapshot_path = older),
+            SimpleNamespace(
+                files = [
+                    _file("Model-Q8_0.gguf", 5_000),
+                    _file("Model-Q4_K_M-00001-of-00003.gguf", 6_000),
+                ],
+                snapshot_path = newer,
+            ),
+        ],
+    )
+
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+
+    assert rows[0].get("load_id") == str(newer)
+    from hub.utils.gguf import list_local_gguf_variants
+    from hub.utils.inventory_scan import complete_snapshot_variants
+
+    pinned = rows[0]["load_id"]
+    offered = {v.quant for v in list_local_gguf_variants(pinned)[0] if v.quant}
+    advertised = offered & complete_snapshot_variants(pinned)
+    assert advertised == {"Q8_0"}
+    assert advertised - {v.quant for v in list_local_gguf_variants(str(older))[0] if v.quant}
+
+
+def test_a_zero_byte_first_gguf_leaves_the_quant_incomplete(tmp_path):
+    """The resolver takes the first file per label, so a zero-byte first file is incomplete."""
+    from hub.utils.inventory_scan import complete_snapshot_variants
+    from utils.models.model_config import _find_local_gguf_by_variant
+
+    snapshot = tmp_path / "models--Org--Quant" / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents = True)
+    (snapshot / "A-Q4_K_M.gguf").write_bytes(b"")
+    (snapshot / "B-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+
+    assert Path(_find_local_gguf_by_variant(str(snapshot), "Q4_K_M")).name == "A-Q4_K_M.gguf"
+    assert complete_snapshot_variants(str(snapshot)) == set()
+
+    (snapshot / "A-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (snapshot / "B-Q4_K_M.gguf").write_bytes(b"")
+    assert complete_snapshot_variants(str(snapshot)) == {"Q4_K_M"}
+
+
+def test_a_snapshot_scope_from_another_repo_is_not_used(tmp_path):
+    """The response names the requested repo, so another repo's snapshot must not be its scope."""
+    other = tmp_path / "models--Org--Other" / "snapshots" / ("a" * 40)
+    mine = tmp_path / "models--Org--Quant" / "snapshots" / ("b" * 40)
+    for path in (other, mine):
+        path.mkdir(parents = True)
+
+    assert GV._snapshot_scope_for_request("Org/Quant", str(other)) is None
+    assert GV._snapshot_scope_for_request("Org/Quant", str(mine)) == mine
+    assert GV._snapshot_scope_for_request("org/quant", str(mine)) == mine
+
+
+@pytest.mark.parametrize(
+    ("files", "expected_default", "expected_ready"),
+    [
+        pytest.param(
+            {"Model-Q8_0.gguf": b"\0" * 256, "Model-Q4_K_M-00001-of-00002.gguf": b"\0" * 256},
+            "Q8_0",
+            {"Q8_0"},
+            id = "the-preferred-quant-is-short-a-shard",
+        ),
+        pytest.param(
+            {"Model-Q8_0.gguf": b"\0" * 256, "Model-Q4_K_M.gguf": b"\0" * 128},
+            "Q4_K_M",
+            {"Q4_K_M", "Q8_0"},
+            id = "both-whole-so-the-usual-preference-stands",
+        ),
+        pytest.param(
+            {"Model-Q4_K_M-00001-of-00002.gguf": b"\0" * 256},
+            "Q4_K_M",
+            set(),
+            id = "nothing-ready-so-the-default-is-a-download-target",
+        ),
+    ],
+)
+def test_the_local_default_variant_is_one_that_can_load(
+    tmp_path, files, expected_default, expected_ready
+):
+    """The picker checks only that the default fits in memory, not that it is complete."""
+    snapshot = tmp_path / "models--Org--Model" / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents = True)
+    for name, blob in files.items():
+        (snapshot / name).write_bytes(blob)
+
+    response = asyncio.run(GV.get_gguf_variants_response(str(snapshot), hf_token = None))
+
+    assert response.default_variant == expected_default
+    assert {v.quant for v in response.variants if v.downloaded} == expected_ready
+
+
+def test_variant_readiness_is_counted_in_the_snapshot_the_row_pinned(monkeypatch, tmp_path):
+    """Readiness counts only the pinned snapshot; a sibling revision's quant is unreachable by the pin."""
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    pinned, sibling = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (pinned, sibling):
+        path.mkdir(parents = True)
+    (pinned / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (sibling / "Model-Q8_0.gguf").write_bytes(b"\0" * 256)
+    os.utime(pinned, (1_000, 1_000))
+    os.utime(sibling, (2_000, 2_000))
+
+    monkeypatch.setattr(
+        "hub.utils.gguf.iter_hf_cache_snapshots",
+        lambda repo_id, root = None: [sibling, pinned],
+    )
+    monkeypatch.setattr(
+        "hub.services.models.gguf_variants.iter_hf_cache_snapshots",
+        lambda repo_id, root = None: [sibling, pinned],
+    )
+
+    scoped = asyncio.run(
+        GV.get_gguf_variants_response("Org/Quant", prefer_local_cache = True, local_path = str(pinned))
+    )
+    assert {v.quant for v in scoped.variants if v.downloaded} == {"Q4_K_M"}
+
+    other = asyncio.run(
+        GV.get_gguf_variants_response("Org/Quant", prefer_local_cache = True, local_path = str(sibling))
+    )
+    assert {v.quant for v in other.variants if v.downloaded} == {"Q8_0"}
+
+
+def test_a_later_attempts_cancel_marker_does_not_break_the_pinned_quant(monkeypatch, tmp_path):
+    """A cancel marker has no revision and belongs to the newest attempt, not the pinned one."""
+    import os
+
+    from hub.utils import download_manifest
+    from hub.utils.gguf import GgufVariantInfo
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    pinned, newer = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (pinned, newer):
+        path.mkdir(parents = True)
+    (pinned / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    os.utime(pinned, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("c" * 40, encoding = "utf-8")
+
+    _pin_cache_roots(monkeypatch, active, tmp_path)
+    monkeypatch.setattr(
+        GV,
+        "list_gguf_variants",
+        lambda repo_id, hf_token = None: (
+            [
+                GgufVariantInfo(
+                    filename = "Model-Q4_K_M.gguf",
+                    quant = "Q4_K_M",
+                    display_label = "Q4_K_M",
+                    size_bytes = 256,
+                )
+            ],
+            False,
+            [],
+        ),
+    )
+    assert download_manifest.write_cancel_marker("model", "Org/Quant", "Q4_K_M", hub_cache = active)
+
+    response = asyncio.run(GV.get_gguf_variants_response("Org/Quant", local_path = str(pinned)))
+    assert {v.quant for v in response.variants if v.downloaded} == {"Q4_K_M"}
+    assert not any(v.partial for v in response.variants)
+
+    (repo_dir / "refs" / "main").write_text("e" * 40, encoding = "utf-8")
+    unpinned = asyncio.run(GV.get_gguf_variants_response("Org/Quant"))
+    assert all(v.partial for v in unpinned.variants)
+
+
+def test_the_pins_excuse_covers_only_the_quants_it_holds(monkeypatch, tmp_path):
+    """The pinned snapshot excuses a revision-less marker only for the quant it holds whole."""
+    import os
+
+    from hub.utils import download_manifest
+    from hub.utils.gguf import GgufVariantInfo
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    pinned, newer = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (pinned, newer):
+        path.mkdir(parents = True)
+    (pinned / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (newer / "Model-Q8_0-00001-of-00002.gguf").write_bytes(b"\0" * 16)
+    os.utime(pinned, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("e" * 40, encoding = "utf-8")
+
+    _pin_cache_roots(monkeypatch, active, tmp_path)
+    monkeypatch.setattr(
+        GV,
+        "list_gguf_variants",
+        lambda repo_id, hf_token = None: (
+            [
+                GgufVariantInfo(filename = "Model-Q4_K_M.gguf", quant = "Q4_K_M", size_bytes = 256),
+                GgufVariantInfo(filename = "Model-Q8_0.gguf", quant = "Q8_0", size_bytes = 512),
+            ],
+            False,
+            [],
+        ),
+    )
+    assert download_manifest.write_cancel_marker("model", "Org/Quant", "Q8_0", hub_cache = active)
+
+    response = asyncio.run(GV.get_gguf_variants_response("Org/Quant", local_path = str(pinned)))
+    by_quant = {v.quant: v for v in response.variants}
+    assert by_quant["Q4_K_M"].downloaded is True and by_quant["Q4_K_M"].partial is False
+    assert by_quant["Q8_0"].partial is True
+
+
+def test_a_later_attempts_incomplete_blob_does_not_break_the_pinned_quant(monkeypatch, tmp_path):
+    """blobs/ is repo-wide, so a retry's .incomplete must not judge the pinned quant."""
+    import os
+
+    from hub.utils import download_registry
+    from hub.utils.download_manifest import ExpectedFile
+    from hub.utils.gguf import GgufVariantInfo
+    from hub.utils.gguf_plan import plan_from_expected_files
+
+    sha = "f" * 64
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    pinned, newer = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (pinned, newer):
+        path.mkdir(parents = True)
+    (pinned / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (newer / "Model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"\0" * 16)
+    os.utime(pinned, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+    (repo_dir / "blobs").mkdir(parents = True)
+    (repo_dir / "blobs" / f"{sha}.incomplete").write_bytes(b"\0" * 8)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("e" * 40, encoding = "utf-8")
+
+    _pin_cache_roots(monkeypatch, active, tmp_path)
+    variant = GgufVariantInfo(
+        filename = "Model-Q4_K_M.gguf",
+        quant = "Q4_K_M",
+        display_label = "Q4_K_M",
+        size_bytes = 256,
+    )
+    monkeypatch.setattr(
+        GV, "list_gguf_variants", lambda repo_id, hf_token = None: ([variant], False, [])
+    )
+    monkeypatch.setattr(
+        GV,
+        "_gguf_all_variant_requirements",
+        lambda repo_id, hf_token, siblings = None: {
+            "q4_k_m": plan_from_expected_files(
+                "Q4_K_M", [ExpectedFile(path = "Model-Q4_K_M.gguf", size = 256, sha256 = sha)]
+            )
+        },
+    )
+    monkeypatch.setattr(GV, "_variant_requirement_cache_get", lambda key: None)
+    monkeypatch.setattr(download_registry, "incomplete_blob_hashes", lambda *a, **kw: {sha})
+
+    response = asyncio.run(GV.get_gguf_variants_response("Org/Quant", local_path = str(pinned)))
+    assert {v.quant for v in response.variants if v.downloaded} == {"Q4_K_M"}
+    assert not any(v.partial for v in response.variants)
+
+    for target in (None, str(newer)):
+        other = asyncio.run(
+            GV.get_gguf_variants_response(
+                "Org/Quant", **({} if target is None else {"local_path": target})
+            )
+        )
+        assert all(v.partial for v in other.variants)
+
+
+def test_a_copy_that_loads_beats_a_bigger_one_that_does_not(monkeypatch, tmp_path):
+    """Of two caches holding one repo only one may load; prefer the loadable copy over a larger one."""
+    active, legacy = tmp_path / "active", tmp_path / "legacy"
+    torn = active / "models--Org--Quant" / "snapshots" / ("d" * 40)
+    whole = legacy / "models--Org--Quant" / "snapshots" / ("e" * 40)
+    for path in (torn, whole):
+        path.mkdir(parents = True)
+    (torn / "Model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"\0" * 4096)
+    for shard in ("00001", "00002"):
+        (whole / f"Model-Q4_K_M-{shard}-of-00002.gguf").write_bytes(b"\0" * 256)
+    for repo_dir, ref in ((torn.parent.parent, "c" * 40), (whole.parent.parent, "e" * 40)):
+        (repo_dir / "refs").mkdir(parents = True)
+        (repo_dir / "refs" / "main").write_text(ref, encoding = "utf-8")
+
+    def _repo_for(snapshot, size, repo_dir):
+        return _snapshot_repo(
+            "Org/Quant",
+            repo_dir,
+            snapshot,
+            [_file(f.name, size) for f in sorted(snapshot.iterdir())],
+        )
+
+    monkeypatch.setattr(
+        models_route,
+        "_all_hf_cache_scans",
+        lambda: [
+            SimpleNamespace(repos = [_repo_for(torn, 4096, torn.parent.parent)]),
+            SimpleNamespace(repos = [_repo_for(whole, 256, whole.parent.parent)]),
+        ],
+    )
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    row = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }["Org/Quant"]
+    assert row["cache_path"] == str(whole.parent.parent)
+    assert row["load_id"] == str(whole)
+
+
+def test_list_cached_gguf_pins_a_snapshot_when_the_default_ref_quant_is_torn(monkeypatch, tmp_path):
+    """The repo id is not enough: refs/main may name a torn split while an older revision is whole."""
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    older, newer = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (older, newer):
+        path.mkdir(parents = True)
+    for shard in ("00001", "00002"):
+        (older / f"Model-Q4_K_M-{shard}-of-00002.gguf").write_bytes(b"\0" * 256)
+    (newer / "Model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"\0" * 256)
+    os.utime(older, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("e" * 40, encoding = "utf-8")
+
+    repo = _repo(
+        "Org/Quant",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [_file("Model-Q4_K_M-00001-of-00002.gguf", 256)], snapshot_path = newer
+            ),
+            SimpleNamespace(
+                files = [
+                    _file("Model-Q4_K_M-00001-of-00002.gguf", 256),
+                    _file("Model-Q4_K_M-00002-of-00002.gguf", 256),
+                ],
+                snapshot_path = older,
+            ),
+        ],
+    )
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }
+    assert rows["Org/Quant"]["load_id"] == str(older)
+
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+    rows = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }
+    assert "load_id" not in rows["Org/Quant"]
+
+
+def test_vision_is_read_from_the_snapshot_the_row_pins(monkeypatch, tmp_path):
+    """Read vision from the pinned revision; the loader never opens a projector in another one."""
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Vision"
+    older, newer = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (older, newer):
+        path.mkdir(parents = True)
+    for shard in ("00001", "00002"):
+        (older / f"Model-Q4_K_M-{shard}-of-00002.gguf").write_bytes(b"\0" * 256)
+    (newer / "Model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"\0" * 256)
+    (newer / "mmproj-F16.gguf").write_bytes(b"\0" * 256)
+    os.utime(older, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("e" * 40, encoding = "utf-8")
+
+    repo = _repo(
+        "Org/Vision",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [
+                    _file("Model-Q4_K_M-00001-of-00002.gguf", 256),
+                    _file("mmproj-F16.gguf", 256),
+                ],
+                snapshot_path = newer,
+            ),
+            SimpleNamespace(
+                files = [
+                    _file("Model-Q4_K_M-00001-of-00002.gguf", 256),
+                    _file("Model-Q4_K_M-00002-of-00002.gguf", 256),
+                ],
+                snapshot_path = older,
+            ),
+        ],
+    )
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    def _row():
+        return {
+            c["repo_id"]: c
+            for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))[
+                "cached"
+            ]
+        }["Org/Vision"]
+
+    row = _row()
+    assert row["load_id"] == str(older)
+    assert row["has_vision"] is False
+
+    (older / "mmproj-F16.gguf").write_bytes(b"\0" * 256)
+    repo.revisions[1].files = list(repo.revisions[1].files) + [_file("mmproj-F16.gguf", 256)]
+    row = _row()
+    assert row["load_id"] == str(older)
+    assert row["has_vision"] is True
+
+
+def test_vision_is_read_from_the_snapshot_a_repo_id_load_resolves(monkeypatch, tmp_path):
+    """A row with no pin loads the snapshot the resolver returns, so vision is read from it."""
+    import os
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Vision"
+    main, other = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (main, other):
+        path.mkdir(parents = True)
+    for shard in ("00001", "00002"):
+        (main / f"Model-Q4_K_M-{shard}-of-00002.gguf").write_bytes(b"\0" * 256)
+    (other / "mmproj-F16.gguf").write_bytes(b"\0" * 256)
+    os.utime(main, (1_000, 1_000))
+    os.utime(other, (2_000, 2_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+
+    repo = _repo(
+        "Org/Vision",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("mmproj-F16.gguf", 256)], snapshot_path = other),
+            SimpleNamespace(
+                files = [
+                    _file("Model-Q4_K_M-00001-of-00002.gguf", 256),
+                    _file("Model-Q4_K_M-00002-of-00002.gguf", 256),
+                ],
+                snapshot_path = main,
+            ),
+        ],
+    )
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr(
+        "hub.utils.gguf.iter_hf_cache_snapshots", lambda repo_id, root = None: [other, main]
+    )
+
+    def _row():
+        return {
+            c["repo_id"]: c
+            for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))[
+                "cached"
+            ]
+        }["Org/Vision"]
+
+    row = _row()
+    assert "load_id" not in row
+    assert row["has_vision"] is False
+
+    (main / "mmproj-F16.gguf").write_bytes(b"\0" * 256)
+    row = _row()
+    assert row["has_vision"] is True
+
+
+def test_a_projector_at_the_snapshot_root_serves_a_quant_in_a_subdirectory(monkeypatch, tmp_path):
+    """Judge vision from the snapshot root, where the projector sits, not the quant's subdirectory."""
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Nested"
+    snapshot = repo_dir / "snapshots" / ("d" * 40)
+    (snapshot / "UD-Q4_K_XL").mkdir(parents = True)
+    for shard in ("00001", "00002"):
+        (snapshot / "UD-Q4_K_XL" / f"Model-UD-Q4_K_XL-{shard}-of-00002.gguf").write_bytes(
+            b"\0" * 256
+        )
+    (snapshot / "mmproj-F16.gguf").write_bytes(b"\0" * 256)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+
+    repo = _repo(
+        "Org/Nested",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [
+                    _file("Model-UD-Q4_K_XL-00001-of-00002.gguf", 256),
+                    _file("Model-UD-Q4_K_XL-00002-of-00002.gguf", 256),
+                    _file("mmproj-F16.gguf", 256),
+                ],
+                snapshot_path = snapshot,
+            )
+        ],
+    )
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr(
+        "hub.utils.gguf.iter_hf_cache_snapshots", lambda repo_id, root = None: [snapshot]
+    )
+
+    row = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }["Org/Nested"]
+    assert "load_id" not in row
+    assert row["has_vision"] is True
+
+
+def test_an_audio_only_projector_in_the_cache_is_not_vision(monkeypatch, tmp_path):
+    """Audio-input projectors (ultravox, Voxtral, Qwen3-ASR) do not make a model vision-capable."""
+    import struct
+
+    def _projector(path: Path, *keys: str) -> None:
+        kvs = b"".join(
+            struct.pack("<Q", len(key))
+            + key.encode()
+            + struct.pack("<I", 7)
+            + struct.pack("<?", True)
+            for key in keys
+        )
+        path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, len(keys)) + kvs)
+
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Audio"
+    snapshot = repo_dir / "snapshots" / ("d" * 40)
+    snapshot.mkdir(parents = True)
+    (snapshot / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    _projector(snapshot / "mmproj-F16.gguf", "clip.has_audio_encoder")
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+
+    repo = _snapshot_repo(
+        "Org/Audio",
+        repo_dir,
+        snapshot,
+        [
+            _file("Model-Q4_K_M.gguf", 256),
+            _file("mmproj-F16.gguf", 256),
+        ],
+    )
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr(
+        "hub.utils.gguf.iter_hf_cache_snapshots", lambda repo_id, root = None: [snapshot]
+    )
+
+    def _row():
+        return {
+            c["repo_id"]: c
+            for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))[
+                "cached"
+            ]
+        }["Org/Audio"]
+
+    assert _row()["has_vision"] is False
+
+    _projector(snapshot / "mmproj-F16.gguf", "clip.has_vision_encoder")
+    assert _row()["has_vision"] is True
+
+    _projector(snapshot / "mmproj-F16.gguf", "clip.has_audio_encoder", "clip.has_vision_encoder")
+    assert _row()["has_vision"] is True
+
+
+def test_vision_is_read_from_the_cache_root_holding_the_row(monkeypatch, tmp_path):
+    """A duplicate in another cache root is never loaded, so it cannot supply this row's projector."""
+    import os
+
+    active = tmp_path / "active"
+    legacy = tmp_path / "legacy"
+    repo_dir = active / "models--Org--Split"
+    here = repo_dir / "snapshots" / ("a" * 40)
+    there = legacy / "models--Org--Split" / "snapshots" / ("b" * 40)
+    here.mkdir(parents = True)
+    there.mkdir(parents = True)
+    for name in ("Model-Q4_K_M.gguf", "mmproj-F16.gguf"):
+        (here / name).write_bytes(b"\0" * 256)
+    (there / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    os.utime(here, (1_000, 1_000))
+    os.utime(there, (2_000, 2_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("a" * 40, encoding = "utf-8")
+
+    repo = _snapshot_repo(
+        "Org/Split",
+        repo_dir,
+        here,
+        [_file("Model-Q4_K_M.gguf", 256), _file("mmproj-F16.gguf", 256)],
+    )
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr("hub.utils.hf_cache_state.hf_cache_roots", lambda **kw: [active, legacy])
+
+    row = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }["Org/Split"]
+    assert row["has_vision"] is True
+
+
+def test_vision_is_not_invented_for_a_copy_that_ships_no_projector(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    legacy = tmp_path / "legacy"
+    repo_dir = active / "models--Org--Plain"
+    here = repo_dir / "snapshots" / ("a" * 40)
+    there = legacy / "models--Org--Plain" / "snapshots" / ("b" * 40)
+    here.mkdir(parents = True)
+    there.mkdir(parents = True)
+    (here / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    for name in ("Model-Q4_K_M.gguf", "mmproj-F16.gguf"):
+        (there / name).write_bytes(b"\0" * 256)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("a" * 40, encoding = "utf-8")
+
+    repo = _snapshot_repo("Org/Plain", repo_dir, here, [_file("Model-Q4_K_M.gguf", 256)])
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+    monkeypatch.setattr("hub.utils.hf_cache_state.hf_cache_roots", lambda **kw: [active, legacy])
+
+    row = {
+        c["repo_id"]: c
+        for c in asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))["cached"]
+    }["Org/Plain"]
+    assert row["has_vision"] is False
+
+
+def test_metadata_resolves_from_the_snapshot_holding_the_whole_quant(monkeypatch, tmp_path):
+    """Lister and load pick the whole copy; mtime alone would read a half download's metadata."""
+    import os
+
+    from hub.utils.gguf import iter_snapshots_preferring_whole
+
+    repo_dir = tmp_path / "models--Org--Quant"
+    older, newer = repo_dir / "snapshots" / ("d" * 40), repo_dir / "snapshots" / ("e" * 40)
+    for path in (older, newer):
+        path.mkdir(parents = True)
+    for shard in ("00001", "00002"):
+        (older / f"Model-Q4_K_M-{shard}-of-00002.gguf").write_bytes(b"\0" * 256)
+    (newer / "Model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"\0" * 256)
+    os.utime(older, (1_000, 1_000))
+    os.utime(newer, (2_000, 2_000))
+
+    monkeypatch.setattr(
+        "hub.utils.gguf.iter_hf_cache_snapshots", lambda repo_id, root = None: [newer, older]
+    )
+
+    assert iter_snapshots_preferring_whole("Org/Quant", "Q4_K_M") == [older, newer]
+    assert iter_snapshots_preferring_whole("Org/Quant", None) == [newer, older]
+
+
+def test_list_cached_gguf_includes_non_suffix_repo_when_cache_contains_gguf(monkeypatch, tmp_path):
+    repo = _repo(
+        "HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive",
+        [_file("Q4_K_M.gguf", 5_000), _file("README.md", 10)],
+        tmp_path / "models--HauhauCS--Gemma",
+    )
+    scan = SimpleNamespace(repos = [repo])
+
+    monkeypatch.setattr(models_route, "_all_hf_cache_scans", lambda: [scan])
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive",
+            "size_bytes": 5_000,
+            "cache_path": str(repo.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_gguf_matches_extension_case_insensitively(monkeypatch, tmp_path):
+    repo = _repo(
+        "Org/Model-Without-Suffix",
+        [_file("Q8_0.GGUF", 7_000)],
+        tmp_path / "models--Org--Model-Without-Suffix",
+    )
+    scan = SimpleNamespace(repos = [repo])
+
+    monkeypatch.setattr(models_route, "_all_hf_cache_scans", lambda: [scan])
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/Model-Without-Suffix",
+            "size_bytes": 7_000,
+            "cache_path": str(repo.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_is_hidden_model_hides_validation_probe_everywhere():
+    assert models_route._is_hidden_model("ggml-org/models")
+    assert models_route._is_hidden_model("ggml-org/models/tinyllamas/stories260K.gguf")
+    assert models_route._is_hidden_model(
+        None, "/hf/models--ggml-org--models/snapshots/abc/tinyllamas/stories260K.gguf"
+    )
+    # Windows paths must match on POSIX too; the filename check splits on both separators.
+    assert models_route._is_hidden_model(
+        r"C:\Users\u\.cache\huggingface\hub\models--ggml-org--models\snapshots\abc\tinyllamas\stories260K.gguf"
+    )
+    assert not models_route._is_hidden_model("unsloth/gemma-3-270m-it-GGUF")
+    assert not models_route._is_hidden_model("user/stories260K-finetune-GGUF")
+
+
+def test_is_hidden_model_hides_dictation_models(tmp_path):
+    assert models_route._is_hidden_model("unsloth/whisper-tiny")
+    assert models_route._is_hidden_model("unsloth/whisper-base")
+    assert models_route._is_hidden_model("unsloth/whisper-small")
+    assert models_route._is_hidden_model("unsloth/whisper-large-v3-turbo")
+    assert models_route._is_hidden_model(
+        "/hf/models--unsloth--whisper-large-v3/snapshots/abc/model.safetensors"
+    )
+    assert not models_route._is_hidden_model("user/whisper-finetune")
+    assert not models_route._is_hidden_model(
+        "C:\\cache\\models--unsloth--whisper-small-finetune\\model.safetensors"
+    )
+    custom = tmp_path / "custom-whisper"
+    custom.mkdir()
+    (custom / "config.json").write_text(
+        '{"model_type": "whisper", "architectures": ["WhisperForConditionalGeneration"]}'
+    )
+    (custom / "model.safetensors").write_bytes(b"weights")
+    assert models_route._is_hidden_model(
+        "user/custom-checkpoint",
+        str(custom / "model.safetensors"),
+    )
+    named_only = tmp_path / "whisper-finetune"
+    named_only.mkdir()
+    (named_only / "config.json").write_text('{"model_type": "llama"}')
+    assert not models_route._is_hidden_model("user/whisper-finetune", str(named_only))
+
+
+def test_list_cached_models_hides_custom_whisper_by_config(monkeypatch, tmp_path):
+    repo_path = tmp_path / "models--user--whisper-finetune"
+    snap = repo_path / "snapshots" / "abc"
+    snap.mkdir(parents = True)
+    (snap / "config.json").write_text(
+        '{"model_type": "whisper", "architectures": ["WhisperForConditionalGeneration"]}'
+    )
+    (snap / "model.safetensors").write_bytes(b"weights")
+
+    captured: list = []
+    real_hidden = models_route._is_hidden_model
+
+    def spy(*values):
+        captured.append(values)
+        return real_hidden(*values)
+
+    monkeypatch.setattr(models_route, "_is_hidden_model", spy)
+    repo = _repo(
+        "user/whisper-finetune",
+        [SimpleNamespace(file_name = "model.safetensors", size_on_disk = 10)],
+        repo_path,
+    )
+    _scanned_repos(monkeypatch, repo)
+
+    result = asyncio.run(
+        models_route.list_cached_models(current_subject = "test-user", hf_token = None)
+    )
+    assert any(str(repo_path) in values for values in captured)
+    assert result["cached"] == []
+
+
+def test_is_hidden_model_matches_repo_ids_exactly(monkeypatch):
+    """Match the custom embedder by exact repo id; substring matching hid real chat models."""
+    from core.rag import config as rag_config
+
+    monkeypatch.setattr(rag_config, "effective_embedding_model", lambda: "org/model")
+    monkeypatch.setattr(rag_config, "effective_gguf_repo", lambda: "org/model-GGUF")
+
+    assert models_route._is_hidden_model("org/model")
+    assert models_route._is_hidden_model("org/model-GGUF")
+    assert not models_route._is_hidden_model("user/model-chat")
+    assert not models_route._is_hidden_model("org/model-instruct")
+    assert not models_route._is_hidden_model("acme/remodelled-chat")
+    assert models_route._is_hidden_model("ggml-org/models")
+
+
+def test_is_hidden_model_matches_repo_derived_local_paths(monkeypatch):
+    from core.rag import config as rag_config
+
+    monkeypatch.setattr(rag_config, "effective_embedding_model", lambda: "org/model")
+    monkeypatch.setattr(rag_config, "effective_gguf_repo", lambda: "org/model-GGUF")
+
+    assert models_route._is_hidden_model(
+        "/cache/models--org--model/snapshots/abc/model.safetensors"
+    )
+    assert models_route._is_hidden_model(
+        r"C:\Users\u\.cache\huggingface\hub\models--org--model-GGUF\snapshots\abc"
+    )
+    assert models_route._is_hidden_model("/lm-studio/org/model-GGUF/model-Q8_0.gguf")
+    assert not models_route._is_hidden_model("/lm-studio/user/model-chat/model-Q8_0.gguf")
+    assert not models_route._is_hidden_model("/cache/models--org--model-instruct")
+
+
+def test_is_hidden_model_prefers_existing_relative_path(monkeypatch, tmp_path):
+    from core.rag import config as rag_config
+
+    embedder = tmp_path / "models" / "embedder"
+    embedder.mkdir(parents = True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rag_config, "effective_embedding_model", lambda: "models/embedder")
+    monkeypatch.setattr(rag_config, "effective_gguf_repo", lambda: "org/embedder-GGUF")
+
+    assert models_route._is_hidden_model(str(embedder))
+
+
+def test_is_hidden_model_keeps_stale_default_embedder_hidden(monkeypatch):
+    from core.rag import config as rag_config
+
+    monkeypatch.setattr(rag_config, "effective_embedding_model", lambda: "org/custom")
+    monkeypatch.setattr(rag_config, "effective_gguf_repo", lambda: "org/custom-GGUF")
+
+    assert models_route._is_hidden_model("unsloth/bge-small-en-v1.5")
+    assert models_route._is_hidden_model("unsloth/bge-small-en-v1.5-GGUF")
+    assert models_route._is_hidden_model("/models/bge-small-en-v1.5")
+    assert models_route._is_hidden_model("/models/bge-small-en-v1.5-F16.gguf")
+    assert models_route._is_hidden_model(r"C:\models\bge-small-en-v1.5-Q8_0.gguf")
+    assert not models_route._is_hidden_model("user/bge-small-en-v1.5-chat")
+    assert not models_route._is_hidden_model("/models/bge-small-en-v1.50")
+
+
+def test_is_hidden_model_keeps_env_default_hidden_after_override(monkeypatch):
+    from core.rag import config as rag_config
+
+    monkeypatch.delenv("RAG_EMBED_GGUF_REPO", raising = False)
+    monkeypatch.setattr(rag_config, "EMBEDDING_MODEL", "org/env-default")
+    monkeypatch.setattr(rag_config, "effective_embedding_model", lambda: "org/custom")
+    monkeypatch.setattr(rag_config, "effective_gguf_repo", lambda: "org/custom-GGUF")
+
+    assert models_route._is_hidden_model("org/env-default")
+    assert models_route._is_hidden_model("org/env-default-GGUF")
+    assert models_route._is_hidden_model("org/custom")
+    assert models_route._is_hidden_model("org/custom-GGUF")
+    assert not models_route._is_hidden_model("org/env-default-chat")
+
+
+def test_hidden_models_importable_without_heavy_model_stack():
+    """is_hidden_model must import without utils.models; the hub scanner imports it eagerly."""
+    import os
+    import subprocess
+    import textwrap
+
+    backend = Path(__file__).resolve().parents[1]
+    code = textwrap.dedent(
+        """
+        import sys
+
+        class _Blocker:
+            _blocked = (
+                "utils.models",
+                "utils.models.model_config",
+                "utils.models.checkpoints",
+            )
+
+            def find_spec(self, name, path=None, target=None):
+                if name in self._blocked:
+                    raise ImportError("blocked heavy import: " + name)
+                return None
+
+        sys.meta_path.insert(0, _Blocker())
+        from utils.hidden_models import is_hidden_model
+
+        loaded = sorted(m for m in sys.modules if m.startswith("utils.models"))
+        assert not loaded, loaded
+        assert is_hidden_model("ggml-org/models") is True
+        assert is_hidden_model("unsloth/gemma-3-270m-it-GGUF") is False
+        print("HIDDEN_MODELS_IMPORT_OK")
+        """
+    )
+    env = dict(os.environ, PYTHONPATH = str(backend))
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output = True,
+        text = True,
+        env = env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "HIDDEN_MODELS_IMPORT_OK" in proc.stdout
+
+
+def test_list_cached_gguf_hides_llama_validation_probe(monkeypatch, tmp_path):
+    probe = _repo(
+        "ggml-org/models",
+        [_file("tinyllamas/stories260K.gguf", 1_000)],
+        tmp_path / "models--ggml-org--models",
+    )
+    real = _repo(
+        "unsloth/gemma-3-270m-it-GGUF",
+        [_file("gemma-3-270m-it-UD-Q4_K_XL.gguf", 200_000)],
+        tmp_path / "models--unsloth--gemma-3-270m-it-GGUF",
+    )
+    _scanned_repos(monkeypatch, probe, real)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    repo_ids = [c["repo_id"] for c in result["cached"]]
+    assert "ggml-org/models" not in repo_ids
+    assert "unsloth/gemma-3-270m-it-GGUF" in repo_ids
+
+
+def test_list_cached_gguf_skips_repos_without_positive_gguf_size(monkeypatch, tmp_path):
+    missing = _repo(
+        "Org/ReadmeOnly",
+        [_file("README.md", 10)],
+        tmp_path / "models--Org--ReadmeOnly",
+    )
+    zero = _repo(
+        "Org/ZeroSize",
+        [_file("Q4_K_M.gguf", 0)],
+        tmp_path / "models--Org--ZeroSize",
+    )
+    scan = SimpleNamespace(repos = [missing, zero])
+
+    monkeypatch.setattr(models_route, "_all_hf_cache_scans", lambda: [scan])
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == []
+
+
+def test_list_cached_gguf_keeps_largest_duplicate_repo_across_scans(monkeypatch, tmp_path):
+    smaller = _repo(
+        "Org/Dupe",
+        [_file("Q4_K_M.gguf", 2_000)],
+        tmp_path / "models--Org--Dupe-a",
+    )
+    larger = _repo(
+        "org/dupe",
+        [_file("Q4_K_M.gguf", 5_000), _file("Q6_K.gguf", 1_000)],
+        tmp_path / "models--Org--Dupe-b",
+    )
+
+    monkeypatch.setattr(
+        models_route,
+        "_all_hf_cache_scans",
+        lambda: [
+            SimpleNamespace(repos = [smaller]),
+            SimpleNamespace(repos = [larger]),
+        ],
+    )
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "org/dupe",
+            "size_bytes": 6_000,
+            "cache_path": str(larger.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_gguf_dedupes_shared_blobs_across_revisions(monkeypatch, tmp_path):
+    shared = "blobs/shared-q4"
+    repo = _repo(
+        "Org/SharedBlobRepo",
+        [],
+        tmp_path / "models--Org--SharedBlobRepo",
+        revisions = [
+            SimpleNamespace(files = [_file("Q4_K_M.gguf", 5_000, blob_path = shared)]),
+            SimpleNamespace(files = [_file("Q4_K_M.gguf", 5_000, blob_path = shared)]),
+        ],
+    )
+
+    _scanned_repos(monkeypatch, repo)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/SharedBlobRepo",
+            "size_bytes": 5_000,
+            "cache_path": str(repo.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_models_skips_non_suffix_repo_when_gguf_files_exist(monkeypatch, tmp_path):
+    mixed = _repo(
+        "Org/MixedRepo",
+        [
+            _file("Q4_K_M.gguf", 5_000),
+            _file("model.safetensors", 10_000),
+        ],
+        tmp_path / "models--Org--MixedRepo",
+    )
+
+    _scanned_repos(monkeypatch, mixed)
+
+    result = asyncio.run(models_route.list_cached_models(current_subject = "test-user"))
+
+    assert result["cached"] == []
+
+
+def test_list_cached_models_prefers_complete_over_larger_partial(monkeypatch, tmp_path):
+    complete = _repo(
+        "Org/Dup",
+        [_file("model.safetensors", 10_000)],
+        tmp_path / "root_a" / "models--Org--Dup",
+    )
+    partial = _repo(
+        "Org/Dup",
+        [_file("model.safetensors", 15_000)],
+        tmp_path / "root_b" / "models--Org--Dup",
+    )
+
+    monkeypatch.setattr(
+        models_route,
+        "_cached_repo_partial",
+        lambda repo_id, repo_cache_dir = None, snapshot_dir = None: "root_b" in str(repo_cache_dir),
+    )
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    _scanned_repos(monkeypatch, partial, complete)
+
+    result = asyncio.run(models_route.list_cached_models(current_subject = "test-user"))
+
+    assert len(result["cached"]) == 1
+    row = result["cached"][0]
+    assert row["repo_id"] == "Org/Dup"
+    assert row.get("partial") is not True
+    assert row["size_bytes"] == 10_000
+
+
+def test_list_cached_gguf_includes_mixed_repo_with_gguf_and_safetensors(monkeypatch, tmp_path):
+    mixed = _repo(
+        "Org/MixedRepo",
+        [
+            _file("Q4_K_M.gguf", 5_000),
+            _file("model.safetensors", 10_000),
+        ],
+        tmp_path / "models--Org--MixedRepo",
+    )
+
+    _scanned_repos(monkeypatch, mixed)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/MixedRepo",
+            "size_bytes": 5_000,
+            "cache_path": str(mixed.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_gguf_handles_none_size_on_disk(monkeypatch, tmp_path):
+    """size_on_disk None must count as zero, or sum() raises and wipes the response."""
+    partial = _repo(
+        "Org/PartialDownload",
+        [_file("Q4_K_M.gguf", None), _file("Q6_K.gguf", 5_000)],
+        tmp_path / "models--Org--PartialDownload",
+    )
+
+    _scanned_repos(monkeypatch, partial)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/PartialDownload",
+            "size_bytes": 5_000,
+            "cache_path": str(partial.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_gguf_skips_malformed_repo_without_wiping_response(monkeypatch, tmp_path):
+    class _ExplodingRepo:
+        repo_id = "Org/Broken"
+        repo_type = "model"
+        repo_path = tmp_path / "models--Org--Broken"
+
+        @property
+        def revisions(self):
+            raise RuntimeError("boom")
+
+    healthy = _repo(
+        "Org/Healthy",
+        [_file("Q4_K_M.gguf", 5_000)],
+        tmp_path / "models--Org--Healthy",
+    )
+
+    _scanned_repos(monkeypatch, _ExplodingRepo(), healthy)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/Healthy",
+            "size_bytes": 5_000,
+            "cache_path": str(healthy.repo_path),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_gguf_skips_repo_with_only_mmproj_gguf(monkeypatch, tmp_path):
+    mmproj_only = _repo(
+        "Org/MmprojOnly",
+        [
+            _file("mmproj-Q8_0.gguf", 5_000),
+            _file("model.safetensors", 10_000),
+        ],
+        tmp_path / "models--Org--MmprojOnly",
+    )
+
+    _scanned_repos(monkeypatch, mmproj_only)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == []
+
+
+def test_list_cached_models_includes_repo_with_only_mmproj_gguf(monkeypatch, tmp_path):
+    mmproj_aux = _repo(
+        "Org/MmprojAux",
+        [
+            _file("mmproj-Q8_0.gguf", 5_000),
+            _file("model.safetensors", 10_000),
+        ],
+        tmp_path / "models--Org--MmprojAux",
+    )
+
+    _scanned_repos(monkeypatch, mmproj_aux)
+
+    result = asyncio.run(models_route.list_cached_models(current_subject = "test-user"))
+
+    assert result["cached"] == [{"repo_id": "Org/MmprojAux", "size_bytes": 15_000, "task": None}]
+
+
+def test_list_cached_models_tags_diffusers_pipeline_as_text_to_image(monkeypatch, tmp_path):
+    diffusion = _repo(
+        "Tongyi-MAI/Z-Image-Turbo",
+        [
+            _file("model_index.json", 1_000),
+            _file("text_encoder/model.safetensors", 9_000),
+            _file("transformer/diffusion_pytorch_model.safetensors", 9_000),
+        ],
+        tmp_path / "models--Tongyi-MAI--Z-Image-Turbo",
+    )
+    checkpoint = _repo(
+        "unsloth/Llama-3.2-1B-Instruct",
+        [_file("config.json", 1_000), _file("model.safetensors", 9_000)],
+        tmp_path / "models--unsloth--Llama-3.2-1B-Instruct",
+    )
+    snapshot = diffusion.repo_path / "snapshots" / "revision"
+    _saved_pipeline(snapshot, "ZImagePipeline")
+    (diffusion.repo_path / "refs").mkdir()
+    (diffusion.repo_path / "refs" / "main").write_text("revision")
+    diffusion.revisions[0].snapshot_path = snapshot
+
+    _scanned_repos(monkeypatch, diffusion, checkpoint)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: tmp_path)
+
+    result = asyncio.run(models_route.list_cached_models(current_subject = "test-user"))
+    by_repo = {c["repo_id"]: c["task"] for c in result["cached"]}
+    assert by_repo == {
+        "Tongyi-MAI/Z-Image-Turbo": "text-to-image",
+        "unsloth/Llama-3.2-1B-Instruct": None,
+    }
+    rows = {c["repo_id"]: c for c in result["cached"]}
+    assert rows["Tongyi-MAI/Z-Image-Turbo"]["artifact_kind"] == "diffusers_pipeline"
+    assert "load_id" not in rows["Tongyi-MAI/Z-Image-Turbo"]
+    assert rows["unsloth/Llama-3.2-1B-Instruct"].get("artifact_kind", "unknown") == "unknown"
+
+
+def test_list_cached_models_marks_companion_only_pipeline_partial(monkeypatch, tmp_path):
+    """model_index.json alone does not make a diffusers pipeline complete."""
+    companion_only = _repo(
+        "black-forest-labs/FLUX.1-dev",
+        [
+            _file("model_index.json", 1_000),
+            _file("vae/diffusion_pytorch_model.safetensors", 9_000),
+            _file("text_encoder/model.safetensors", 9_000),
+        ],
+        tmp_path / "models--black-forest-labs--FLUX.1-dev",
+    )
+    complete = _repo(
+        "Tongyi-MAI/Z-Image-Turbo",
+        [
+            _file("model_index.json", 1_000),
+            _file("text_encoder/model.safetensors", 9_000),
+            _file("transformer/diffusion_pytorch_model.safetensors", 9_000),
+        ],
+        tmp_path / "models--Tongyi-MAI--Z-Image-Turbo",
+    )
+
+    _scanned_repos(monkeypatch, companion_only, complete)
+
+    result = asyncio.run(models_route.list_cached_models(current_subject = "test-user"))
+    by_repo = {c["repo_id"]: c for c in result["cached"]}
+    assert by_repo["black-forest-labs/FLUX.1-dev"].get("partial") is True
+    assert by_repo["Tongyi-MAI/Z-Image-Turbo"].get("partial") is None
+
+
+def test_list_cached_gguf_includes_vision_repo_with_main_gguf_and_mmproj(monkeypatch, tmp_path):
+    """Size is the main weight alone: the mmproj is filtered out."""
+    vision_repo = _repo(
+        "Org/VisionGguf",
+        [
+            _file("Q4_K_M.gguf", 5_000),
+            _file("mmproj-Q8_0.gguf", 1_000),
+        ],
+        tmp_path / "models--Org--VisionGguf",
+    )
+
+    _scanned_repos(monkeypatch, vision_repo)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/VisionGguf",
+            "size_bytes": 5_000,
+            "cache_path": str(vision_repo.repo_path),
+            "has_vision": True,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def _gfile(name: str, size: int, mtime: float) -> SimpleNamespace:
+    return SimpleNamespace(
+        file_name = name,
+        size_on_disk = size,
+        blob_path = None,
+        blob_last_modified = mtime,
+    )
+
+
+def test_all_hf_cache_scans_uses_shared_inventory(monkeypatch, tmp_path):
+    from hub.utils import inventory_scan
+
+    active = SimpleNamespace(
+        repos = [_repo("Org/Active", [_file("Q4_K_M.gguf", 5_000)], tmp_path / "active")]
+    )
+
+    monkeypatch.setattr(inventory_scan, "all_hf_cache_scans", lambda: [active])
+
+    scans = models_route._all_hf_cache_scans()
+    assert scans == [active]
+
+    monkeypatch.setattr(models_route, "_all_hf_cache_scans", lambda: [active])
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+    assert result["cached"] == [
+        {
+            "repo_id": "Org/Active",
+            "size_bytes": 5_000,
+            "cache_path": str(tmp_path / "active"),
+            "has_vision": False,
+            "task": None,
+            "partial": True,
+        }
+    ]
+
+
+def test_list_cached_gguf_sorts_newest_first_grouping_by_latest_quant(monkeypatch, tmp_path):
+    older = _repo(
+        "Org/Older",
+        [_gfile("Older-Q4_K_M.gguf", 5_000, 1_000.0)],
+        tmp_path / "models--Org--Older",
+    )
+    newer = _repo(
+        "Org/Newer",
+        [
+            _gfile("Newer-Q4_K_M.gguf", 5_000, 2_000.0),
+            _gfile("Newer-Q8_0.gguf", 9_000, 3_000.0),
+        ],
+        tmp_path / "models--Org--Newer",
+    )
+
+    _scanned_repos(monkeypatch, older, newer)
+
+    result = asyncio.run(models_route.list_cached_gguf(current_subject = "test-user"))
+
+    assert [c["repo_id"] for c in result["cached"]] == ["Org/Newer", "Org/Older"]
+    assert result["cached"][0]["last_modified"] == 3_000.0
+    assert result["cached"][1]["last_modified"] == 1_000.0
+
+
+def test_list_cached_gguf_dedupe_keeps_newest_timestamp(monkeypatch, tmp_path):
+    older = _repo("org/dupe", [_gfile("dupe-Q4_K_M.gguf", 5_000, 1_000.0)], tmp_path / "a")
+    newer = _repo("org/dupe", [_gfile("dupe-Q4_K_M.gguf", 5_000, 9_000.0)], tmp_path / "b")
+    for scans in ([older, newer], [newer, older]):
+        monkeypatch.setattr(
+            models_route,
+            "_all_hf_cache_scans",
+            lambda s = scans: [SimpleNamespace(repos = [s[0]]), SimpleNamespace(repos = [s[1]])],
+        )
+        result = asyncio.run(models_route.list_cached_gguf(current_subject = "t"))
+        assert len(result["cached"]) == 1
+        assert result["cached"][0]["last_modified"] == 9_000.0
+
+
+def test_gguf_variants_mmproj_does_not_mark_quant_downloaded(monkeypatch, tmp_path):
+    """Only a real weight file marks a quant downloaded; an mmproj matching the label must not."""
+    variants = [
+        SimpleNamespace(
+            filename = "model-Q4_K_M.gguf",
+            quant = "Q4_K_M",
+            display_label = None,
+            size_bytes = 10_000,
+        ),
+        SimpleNamespace(
+            filename = "model-F16.gguf",
+            quant = "F16",
+            display_label = None,
+            size_bytes = 20_000,
+        ),
+    ]
+    monkeypatch.setattr(
+        GV,
+        "list_gguf_variants",
+        lambda repo_id, hf_token = None: (variants, True, []),
+    )
+    monkeypatch.setattr(
+        GV,
+        "_local_main_gguf_blobs_by_quant",
+        lambda _repo_id, repo_cache_dir = None, hf_token = None: {},
+    )
+
+    snap = tmp_path / "models--org--repo" / "snapshots" / "rev"
+    snap.mkdir(parents = True)
+    (snap / "model-Q4_K_M.gguf").write_bytes(b"x" * 10_000)
+    (snap / "mmproj-F16.gguf").write_bytes(b"y" * 20_000)
+    monkeypatch.setattr(GV, "iter_hf_cache_snapshots", lambda _repo_id, root = None: [snap])
+
+    result = _variants()
+
+    flags = {v.quant: v.downloaded for v in result.variants}
+    assert flags["Q4_K_M"] is True
+    assert flags["F16"] is False
+
+
+def test_gguf_variants_route_scopes_local_probe_to_selected_cache(monkeypatch, tmp_path):
+    snapshot = tmp_path / "inactive" / "models--org--repo" / "snapshots" / "rev"
+    snapshot.mkdir(parents = True)
+    calls = []
+
+    async def scoped_variants(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+        return _answer(repo_id)
+
+    context_calls = []
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", scoped_variants)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 8192,
+    )
+
+    result = _variants(prefer_local_cache = True, local_path = str(snapshot))
+
+    assert calls == [
+        (
+            "org/repo",
+            {
+                "prefer_local_cache": True,
+                "offline": False,
+                "local_path": str(snapshot),
+                "include_cache_locations": False,
+                "hf_token": None,
+            },
+        )
+    ]
+    assert context_calls == [(str(snapshot), True)]
+    assert result.context_length == 8192
+
+
+def test_gguf_variants_route_keeps_every_hub_field(monkeypatch):
+    """The Images picker sizes companions per dependency_key, so the route must keep it."""
+    from hub.schemas.inventory import EngramTableDetail, GgufVariantDetail, GgufVariantsResponse
+
+    listing = GgufVariantsResponse(
+        repo_id = "org/repo",
+        variants = [
+            GgufVariantDetail(
+                # In folders, as root files with one quant label are listed as a single row.
+                filename = f"{size}/klein-{size}-Q4_K_M.gguf",
+                quant = f"{size}/klein-{size}-Q4_K_M",
+                display_label = f"Q4_K_M · {size}",
+                size_bytes = 10,
+                download_size_bytes = 20,
+                partial = True,
+                partial_resumable = True,
+                dependency_key = f"flux.2-klein:{size}",
+            )
+            for size in ("4b", "9b")
+        ],
+        engram_tables = [EngramTableDetail(precision = "Q8_0", filename = "t", deletable = True)],
+    )
+
+    async def answer(repo_id, **kwargs):
+        return GV.VariantsAnswer(listing, None)
+
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", answer)
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: 8192
+    )
+
+    expected = listing.model_dump()
+    for row in (expected, *expected["variants"]):
+        row["context_length"] = 8192
+    assert _variants().model_dump() == expected
+
+
+def test_gguf_variants_route_reads_context_from_the_pinned_snapshot(monkeypatch, tmp_path):
+    """Read context from the pinned snapshot, or the dialog offers a length it cannot serve."""
+    snapshot = tmp_path / "active" / "models--org--repo" / "snapshots" / "rev"
+    snapshot.mkdir(parents = True)
+
+    async def scoped_variants(repo_id, **kwargs):
+        return _answer(repo_id)
+
+    context_calls = []
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", scoped_variants)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 4096,
+    )
+
+    _variants(prefer_local_cache = False, local_path = str(snapshot))
+
+    assert context_calls == [(str(snapshot.resolve()), True)]
+
+
+def test_gguf_variants_route_ignores_a_pin_naming_another_repo(monkeypatch, tmp_path):
+    other = tmp_path / "active" / "models--org--other" / "snapshots" / "rev"
+    other.mkdir(parents = True)
+
+    async def scoped_variants(repo_id, **kwargs):
+        return _answer(repo_id)
+
+    context_calls = []
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", scoped_variants)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 4096,
+    )
+
+    _variants(prefer_local_cache = False, local_path = str(other))
+
+    assert context_calls == [("org/repo", False)]
+
+
+def test_gguf_variants_route_forwards_offline(monkeypatch):
+    calls = []
+
+    async def scoped_variants(repo_id, **kwargs):
+        calls.append(kwargs)
+        return _answer(repo_id)
+
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", scoped_variants)
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: None
+    )
+
+    _variants(offline = True)
+
+    assert calls == [
+        {
+            "prefer_local_cache": False,
+            "offline": True,
+            "local_path": None,
+            "include_cache_locations": False,
+            "hf_token": None,
+        }
+    ]
+
+
+def test_native_context_read_gives_up_when_the_cache_walk_drags(monkeypatch, tmp_path):
+    visited = []
+
+    def dragging_walk(root, deadline = None):
+        for index in range(200):
+            time.sleep(0.01)
+            visited.append(index)
+            yield Path(root) / f"model-{index}.gguf"
+
+    monkeypatch.setattr(models_route, "_iter_gguf_paths", dragging_walk)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_READ_TIMEOUT_SECONDS", 0.1)
+
+    started = time.monotonic()
+    result = models_route._read_native_context_length(str(tmp_path), is_local = True)
+    elapsed = time.monotonic() - started
+
+    assert result is None
+    assert visited, "the walk never ran, so this proves nothing"
+    assert elapsed < 2
+    assert len(visited) < 200
+
+
+def test_native_context_read_budget_binds_on_a_walk_that_yields_nothing(monkeypatch, tmp_path):
+    """The budget must also be checked while the walk yields nothing."""
+    handed = []
+
+    def walk(root, deadline = None):
+        handed.append(deadline)
+        for _ in range(200):
+            time.sleep(0.005)
+            if deadline is not None and time.monotonic() >= deadline:
+                return
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(models_route, "_iter_gguf_paths", walk)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_READ_TIMEOUT_SECONDS", 0.05)
+
+    started = time.monotonic()
+    assert models_route._read_native_context_length(str(tmp_path), is_local = True) is None
+    assert handed and handed[0] is not None, "the walker was given no deadline"
+    assert time.monotonic() - started < 1
+
+
+def test_native_context_read_budget_is_checked_between_caches(monkeypatch, tmp_path):
+    walked = []
+
+    def walk(root, deadline = None):
+        walked.append(str(root))
+        time.sleep(0.2)
+        return iter(())
+
+    monkeypatch.setattr(models_route, "_iter_gguf_paths", walk)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_READ_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(models_route, "_is_valid_repo_id", lambda _r: True)
+    monkeypatch.setattr(
+        "hub.utils.hf_cache_state.iter_repo_cache_dirs",
+        lambda _kind, _repo: [tmp_path / "a", tmp_path / "b", tmp_path / "c"],
+    )
+
+    models_route._read_native_context_length("org/repo", is_local = False)
+    assert len(walked) < 3, f"every cache was walked despite the budget: {walked}"
+
+
+def test_native_context_read_budget_covers_cache_discovery(monkeypatch, tmp_path):
+    def slow_discovery(_kind, _repo):
+        time.sleep(0.4)
+        return [tmp_path / "a", tmp_path / "b", tmp_path / "c"]
+
+    def slow_walk(root, deadline = None):
+        time.sleep(0.3)
+        return iter(())
+
+    monkeypatch.setattr(models_route, "_is_valid_repo_id", lambda _r: True)
+    monkeypatch.setattr("hub.utils.hf_cache_state.iter_repo_cache_dirs", slow_discovery)
+    monkeypatch.setattr(models_route, "_iter_gguf_paths", slow_walk)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_READ_TIMEOUT_SECONDS", 0.05)
+
+    started = time.monotonic()
+    assert models_route._read_native_context_length("org/repo", is_local = False) is None
+    assert time.monotonic() - started < 0.55
+
+
+def test_gguf_variants_route_answers_when_a_header_read_never_returns(monkeypatch, tmp_path):
+    """A read that never returns cannot be interrupted, so the route must bound it."""
+    (tmp_path / "model-Q4_K_M.gguf").write_bytes(b"x")
+    release = threading.Event()
+
+    def hung_read(_path):
+        release.wait(5)
+        return 8192
+
+    monkeypatch.setattr("utils.models.gguf_metadata.read_gguf_context_length", hung_read)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_READ_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_HARD_TIMEOUT_SECONDS", 0.2)
+
+    async def scoped_variants(repo_id, **kwargs):
+        return _answer(
+            repo_id,
+            [
+                SimpleNamespace(
+                    filename = "model-Q4_K_M.gguf",
+                    quant = "Q4_K_M",
+                    size_bytes = 10,
+                    download_size_bytes = 10,
+                    downloaded = True,
+                )
+            ],
+            default_variant = "Q4_K_M",
+        )
+
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", scoped_variants)
+
+    async def drive():
+        began = time.monotonic()
+        answer = await models_route.get_gguf_variants(
+            repo_id = str(tmp_path), hf_token = None, current_subject = "test-user"
+        )
+        return answer, time.monotonic() - began
+
+    try:
+        result, elapsed = asyncio.run(drive())
+    finally:
+        release.set()
+    assert [v.quant for v in result.variants] == ["Q4_K_M"]
+    assert result.context_length is None
+    assert elapsed < 3
+
+
+def test_native_context_read_runs_on_a_daemon_thread(monkeypatch):
+    """Pool threads are joined at exit, so an abandoned hung read would block shutdown."""
+    observed = {}
+    entered = threading.Event()
+
+    def stalled(model, *, is_local):
+        observed["daemon"] = threading.current_thread().daemon
+        entered.set()
+        time.sleep(0.5)
+        return 8192
+
+    monkeypatch.setattr(models_route, "_read_native_context_length", stalled)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_HARD_TIMEOUT_SECONDS", 0.1)
+
+    async def drive():
+        return await models_route._read_native_context_length_bounded("/tmp", True)
+
+    assert asyncio.run(drive()) is None
+    assert entered.wait(3)
+    assert observed["daemon"] is True
+
+
+def _live_context_threads() -> int:
+    return sum(1 for thread in threading.enumerate() if thread.name == "native-ctx")
+
+
+def _drain_context_threads(timeout: float = 5.0) -> None:
+    end = time.monotonic() + timeout
+    while _live_context_threads() and time.monotonic() < end:
+        time.sleep(0.02)
+
+
+def test_native_context_reads_stop_starting_once_every_slot_is_stranded(monkeypatch):
+    release = threading.Event()
+
+    def stalled(model, *, is_local):
+        release.wait(5)
+        return 8192
+
+    monkeypatch.setattr(models_route, "_read_native_context_length", stalled)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_HARD_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(models_route, "_NATIVE_CONTEXT_MAX_CONCURRENT_READS", 2)
+    _drain_context_threads()
+
+    async def drive():
+        for _ in range(2):
+            assert await models_route._read_native_context_length_bounded("/tmp", True) is None
+        live_before = _live_context_threads()
+        began = time.monotonic()
+        answer = await models_route._read_native_context_length_bounded("/tmp", True)
+        return answer, time.monotonic() - began, live_before, _live_context_threads()
+
+    try:
+        answer, elapsed, before, after = asyncio.run(drive())
+        assert answer is None
+        assert elapsed < 1
+        assert before == 2
+        assert after <= before
+    finally:
+        release.set()
+
+
+def test_concurrent_native_context_reads_all_keep_their_length(monkeypatch):
+    """Reads must queue for a slot; giving up when none is free drops lengths."""
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: (time.sleep(0.002), 8192)[1],
+    )
+
+    async def drive():
+        return await asyncio.gather(
+            *[models_route._read_native_context_length_bounded("/tmp", True) for _ in range(64)]
+        )
+
+    assert asyncio.run(drive()) == [8192] * 64
+
+
+def test_offline_reads_context_from_the_copy_the_variants_came_from(monkeypatch, tmp_path):
+    """Context must come from the copy the listing read; the HF cache answers first."""
+    context_calls = []
+
+    async def scoped_variants(repo_id, **kwargs):
+        return _answer(repo_id, source = kwargs["local_path"])
+
+    monkeypatch.setattr(GV, "get_gguf_variants_answer", scoped_variants)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 4096,
+    )
+
+    _variants(offline = True, prefer_local_cache = False, local_path = str(tmp_path))
+    assert context_calls == [(str(tmp_path), True)]
+
+
+def test_native_context_read_still_reports_a_length_within_budget(monkeypatch, tmp_path):
+    gguf = tmp_path / "model-Q4_K_M.gguf"
+    gguf.write_bytes(b"x")
+
+    monkeypatch.setattr(models_route, "_iter_gguf_paths", lambda root, deadline = None: iter([gguf]))
+    monkeypatch.setattr("utils.models.gguf_metadata.read_gguf_context_length", lambda _path: 8192)
+
+    assert models_route._read_native_context_length(str(tmp_path), is_local = True) == 8192
+
+
+def test_native_context_read_skips_online_only_file(monkeypatch, tmp_path):
+    gguf = tmp_path / "model-Q4_K_M.gguf"
+    gguf.write_bytes(b"placeholder")
+    monkeypatch.setattr(models_route, "_iter_gguf_paths", lambda root, deadline = None: iter([gguf]))
+    monkeypatch.setattr(
+        "utils.paths.path_utils.file_contents_available_locally",
+        lambda path, stat_result = None: False,
+    )
+
+    def forbidden(_path):
+        raise AssertionError("online-only GGUF was opened")
+
+    monkeypatch.setattr("utils.models.gguf_metadata.read_gguf_context_length", forbidden)
+
+    assert models_route._read_native_context_length(str(tmp_path), is_local = True) is None
+
+
+def test_gguf_variants_ignore_big_endian_siblings(monkeypatch, tmp_path):
+    siblings = [
+        SimpleNamespace(rfilename = "model-Q4_K_M-be.gguf", size = 100),
+        SimpleNamespace(rfilename = "model-Q4_K_M.gguf", size = 10),
+    ]
+    monkeypatch.setattr(
+        GV,
+        "list_gguf_variants",
+        lambda repo_id, hf_token = None: (
+            [
+                SimpleNamespace(
+                    filename = "model-Q4_K_M.gguf",
+                    quant = "Q4_K_M",
+                    display_label = None,
+                    size_bytes = 10,
+                )
+            ],
+            False,
+            siblings,
+        ),
+    )
+    monkeypatch.setattr(
+        GV,
+        "_local_main_gguf_blobs_by_quant",
+        lambda _repo_id, repo_cache_dir = None, hf_token = None: {},
+    )
+
+    snap = tmp_path / "models--org--repo" / "snapshots" / "rev"
+    snap.mkdir(parents = True)
+    (snap / "model-Q4_K_M.gguf").write_bytes(b"x" * 10)
+    monkeypatch.setattr(GV, "iter_hf_cache_snapshots", lambda _repo_id, root = None: [snap])
+
+    result = _variants()
+
+    assert [(v.quant, v.filename, v.size_bytes, v.downloaded) for v in result.variants] == [
+        ("Q4_K_M", "model-Q4_K_M.gguf", 10, True)
+    ]
+
+
+def test_gguf_variants_cached_big_endian_does_not_satisfy_variant(monkeypatch, tmp_path):
+    variants = [
+        SimpleNamespace(
+            filename = "model-Q4_K_M.gguf",
+            quant = "Q4_K_M",
+            display_label = None,
+            size_bytes = 10,
+        ),
+    ]
+    monkeypatch.setattr(
+        GV,
+        "list_gguf_variants",
+        lambda repo_id, hf_token = None: (variants, False, []),
+    )
+    monkeypatch.setattr(
+        GV,
+        "_local_main_gguf_blobs_by_quant",
+        lambda _repo_id, repo_cache_dir = None, hf_token = None: {},
+    )
+
+    snap = tmp_path / "models--org--repo" / "snapshots" / "rev"
+    snap.mkdir(parents = True)
+    (snap / "model-Q4_K_M-be.gguf").write_bytes(b"x" * 10)
+    monkeypatch.setattr(GV, "iter_hf_cache_snapshots", lambda _repo_id, root = None: [snap])
+
+    result = _variants()
+
+    assert result.variants[0].downloaded is False
+
+
+def test_legacy_gguf_progress_delegates_to_shared_service(monkeypatch):
+    calls = []
+
+    async def shared(repo_id, *, variant, expected_bytes, hf_token, engram_precision):
+        calls.append((repo_id, variant, expected_bytes, hf_token, engram_precision))
+        return {"downloaded_bytes": 10, "expected_bytes": 20, "progress": 0.5}
+
+    monkeypatch.setattr(
+        "hub.services.models.downloads.get_gguf_download_progress_response",
+        shared,
+    )
+
+    result = asyncio.run(
+        models_route.get_gguf_download_progress(
+            repo_id = "org/repo",
+            variant = "Q4_K_M",
+            expected_bytes = 20,
+            engram_precision = "",
+            hf_token = "token",
+            current_subject = "test-user",
+        )
+    )
+
+    assert result["progress"] == 0.5
+    assert calls == [("org/repo", "Q4_K_M", 20, "token", "")]
+
+
+@pytest.mark.parametrize("mlx_load", [False, True])
+def test_legacy_model_progress_delegates_to_shared_service(monkeypatch, mlx_load):
+    calls = []
+
+    async def shared(repo_id, *, hf_token, mlx_load):
+        calls.append((repo_id, hf_token, mlx_load))
+        return {"downloaded_bytes": 10, "expected_bytes": 20, "progress": 0.5}
+
+    monkeypatch.setattr(
+        "hub.services.models.downloads.get_download_progress_response",
+        shared,
+    )
+
+    result = asyncio.run(
+        models_route.get_download_progress(
+            repo_id = "org/repo",
+            hf_token = "token",
+            current_subject = "test-user",
+            mlx_load = mlx_load,
+        )
+    )
+
+    assert result["progress"] == 0.5
+    assert calls == [("org/repo", "token", mlx_load)]
+
+
+def test_legacy_delete_delegates_to_shared_service(monkeypatch):
+    calls = []
+
+    async def shared(
+        repo_id,
+        variant,
+        hf_token,
+        cache_path = None,
+    ):
+        calls.append((repo_id, variant, hf_token, cache_path))
+        return {"status": "deleted", "repo_id": repo_id}
+
+    monkeypatch.setattr(
+        "hub.services.models.deletion.delete_cached_model_response",
+        shared,
+    )
+
+    result = asyncio.run(
+        models_route.delete_cached_model(
+            repo_id = "org/repo",
+            variant = None,
+            cache_path = "/data/hf/hub",
+            hf_token = "token",
+            current_subject = "test-user",
+        )
+    )
+
+    assert result == {"status": "deleted", "repo_id": "org/repo"}
+    assert calls == [("org/repo", None, "token", "/data/hf/hub")]
+
+
+def _hardware_detected(monkeypatch) -> None:
+    from utils.hardware import hardware as hw
+
+    event = threading.Event()
+    event.set()
+    monkeypatch.setattr(hw, "DETECTION_COMPLETE", event)
+
+
+def test_listing_before_detection_keeps_device_free_refusals(monkeypatch):
+    from core.inference import diffusion_engine_router as router
+    from core.inference.diffusion_families import detect_family
+    from utils.hardware import hardware as hw
+
+    monkeypatch.setattr(hw, "DETECTION_COMPLETE", threading.Event())
+    monkeypatch.setattr(
+        router, "predict_engine", lambda *a, **k: pytest.fail("listing predicted an engine")
+    )
+    krea = detect_family("", override = "krea-2")
+    moss = detect_family("", override = "moss-image")
+    buildable = _classification._family_buildable_for_listing
+
+    assert buildable(None, model_kind = "gguf") is False
+    assert buildable(moss, model_kind = "gguf") is True
+    monkeypatch.setattr(router, "family_pipeline_available", lambda fam: True)
+    assert buildable(krea, model_kind = "pipeline") is True
+    monkeypatch.setattr(router, "family_pipeline_available", lambda fam: False)
+    monkeypatch.setattr(router, "family_sd_cpp_supported", lambda fam: False)
+    assert buildable(krea, model_kind = "pipeline") is False
+    assert buildable(krea, model_kind = "gguf") is False
+    monkeypatch.setattr(router, "family_sd_cpp_supported", lambda fam: True)
+    assert buildable(krea, model_kind = "pipeline") is False
+    assert buildable(krea, model_kind = "gguf") is True
+
+
+def test_krea2_gguf_is_an_image_model_not_chat(monkeypatch):
+    for hints in (
+        (),
+        ("custom/my-mix-Q4_K_M.gguf",),
+        ("molbal/krea2-gguf", "krea2_turbo-Q4_0.gguf"),
+    ):
+        assert models_route._arch_to_task("krea2", hints) == "text-to-image"
+        assert models_route._arch_to_task("KREA2", hints) == "text-to-image"
+
+    import core.inference.diffusion_engine_router as router
+
+    _hardware_detected(monkeypatch)
+    seen = []
+
+    def buildable(fam, *, model_kind):
+        seen.append((fam.name, model_kind))
+        return fam.name != "krea-2"
+
+    monkeypatch.setattr(router, "family_buildable_here", buildable)
+    assert models_route._arch_to_task("krea2", ("custom/my-mix-Q4_K_M.gguf",)) == (
+        models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+    assert seen == [("krea-2", "gguf")]
+    assert models_route._arch_to_task("flux", ("custom/my-mix-Q4_K_M.gguf",)) == "text-to-image"
+    assert models_route._arch_to_task("qwen_image", ("org/Qwen-Image-GGUF",)) == "text-to-image"
+
+
+@pytest.mark.parametrize("arch", ["moss_image", "MOSS_IMAGE"])
+@pytest.mark.parametrize(
+    "hints",
+    [(), ("custom/renamed-Q4_K_M.gguf",), ("unsloth/MOSS-Image-SFT-GGUF",)],
+)
+@pytest.mark.parametrize("buildable", [True, False])
+def test_moss_image_gguf_inventory_uses_native_family_support(monkeypatch, arch, hints, buildable):
+    from core.inference import diffusion_engine_router as router
+
+    _hardware_detected(monkeypatch)
+    seen = []
+
+    def can_build(fam, *, model_kind):
+        seen.append((fam.name, model_kind))
+        return buildable
+
+    monkeypatch.setattr(router, "family_buildable_here", can_build)
+    expected = "text-to-image" if buildable else models_route._UNSUPPORTED_DIFFUSION_TASK
+    assert models_route._arch_to_task(arch, hints) == expected
+    assert seen == [("moss-image", "gguf")]
+
+
+def test_arch_to_task_hides_unsupported_diffusion_from_chat():
+    assert models_route._arch_to_task("flux") == "text-to-image"
+    assert models_route._arch_to_task("z_image") == "text-to-image"
+    assert models_route._arch_to_task("qwen_image") == "text-to-image"
+    # Qwen-Image-2.1 GGUFs declare their own arch in the header (#13328).
+    assert (
+        models_route._arch_to_task("qwen_image21", ("abenzerps/Qwen-Image-2.1-Uncensored-GGUF",))
+        == "text-to-image"
+    )
+    assert models_route._arch_to_task("llama") == "text-generation"
+    assert models_route._arch_to_task(None) is None
+    for arch in ("sdxl", "sd1", "sd3", "lumina2", "hidream", "cosmos", "hyvid"):
+        task = models_route._arch_to_task(arch)
+        assert task == models_route._UNSUPPORTED_DIFFUSION_TASK
+        assert task not in ("text-generation", "text-to-image")
+    assert models_route._arch_to_task("ltxv") == models_route._VIDEO_GEN_TASK
+    assert models_route._arch_to_task("ltxv") not in ("text-generation", "text-to-image")
+    assert models_route._arch_to_task("wan") == models_route._UNSUPPORTED_DIFFUSION_TASK
+    assert models_route._arch_to_task("wan") not in ("text-generation", "text-to-image")
+    assert (
+        models_route._arch_to_task("wan", ("unsloth/Wan2.2-TI2V-5B-GGUF",))
+        == models_route._VIDEO_GEN_TASK
+    )
+    assert (
+        models_route._arch_to_task("wan", (None, "Wan2.2-TI2V-5B-Q4_K_M.gguf"))
+        == models_route._VIDEO_GEN_TASK
+    )
+    assert (
+        models_route._arch_to_task("wan", ("QuantStack/Wan2.2-T2V-A14B-GGUF",))
+        == models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+    from core.inference.llama_cpp import LlamaCppBackend
+
+    classified = (
+        models_route._DIFFUSION_GGUF_ARCHS
+        | models_route._UNSUPPORTED_DIFFUSION_GGUF_ARCHS
+        | models_route._AMBIGUOUS_DIFFUSION_GGUF_ARCHS
+        | models_route._VIDEO_GGUF_ARCHS
+    )
+    missing = {a for a in LlamaCppBackend._DIFFUSION_ARCHES if a.lower() not in classified}
+    assert not missing, f"diffusion archs would still show in chat: {missing}"
+
+
+def test_local_model_task_classifies_suffix_only_gguf_from_architecture(tmp_path):
+    def gguf_string(value: str) -> bytes:
+        data = value.encode()
+        return struct.pack("<Q", len(data)) + data
+
+    model_path = tmp_path / "opaque.gguf"
+    metadata = gguf_string("general.architecture") + struct.pack("<I", 8) + gguf_string("flux")
+    model_path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 1) + metadata)
+    model = SimpleNamespace(
+        model_format = None,
+        path = str(model_path),
+        model_id = None,
+        display_name = "Opaque",
+        id = str(model_path),
+    )
+
+    assert models_route._local_model_task(model) == "text-to-image"
+
+
+def test_arch_to_task_tags_speech_archs_as_speech():
+    for arch in models_route._SPEECH_GGUF_ARCHS:
+        assert models_route._arch_to_task(arch) == models_route._SPEECH_TASK
+    from core.inference.llama_cpp import LlamaCppBackend
+    assert models_route._SPEECH_GGUF_ARCHS == set(LlamaCppBackend._SPEECH_ARCHES)
+
+
+def test_arch_to_task_tags_the_h3_gguf_bundle_as_video():
+    # Published H3 GGUFs have no general.architecture, so the repo id must resolve.
+    from core.inference.video_minimax_h3 import H3_GGUF_REPO
+
+    for repo in (H3_GGUF_REPO, "leejet/MiniMax-H3-GGUF"):
+        assert (
+            models_route._arch_to_task(None, (repo, "minimax_h3_fl2va-Q4_K_M.gguf"))
+            == models_route._VIDEO_GEN_TASK
+        )
+    assert models_route._arch_to_task(None) is None
+    assert models_route._arch_to_task(None, ("unsloth/Qwen3-GGUF", "q.gguf")) is None
+
+
+def test_arch_to_task_resolves_z_image_gguf_tagged_lumina2():
+    # Z-Image GGUFs declare arch lumina2, so the repo/file name must pick the family.
+    for repo, fname in (
+        ("unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q4_K_M.gguf"),
+        ("unsloth/Z-Image-GGUF", "z-image-Q8_0.gguf"),
+    ):
+        assert models_route._arch_to_task("lumina2", (repo, fname)) == "text-to-image"
+        assert models_route._arch_to_task("lumina2", (None, fname)) == "text-to-image"
+    assert (
+        models_route._arch_to_task("lumina2", ("someone/mystery-gguf", "model-Q4_K.gguf"))
+        == models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+
+
+def test_arch_to_task_agrees_with_the_loader_on_ambiguous_archs():
+    # Picker and loader must agree: listed rows must load, hidden ones must be refused.
+    from core.inference.diffusion import DiffusionBackend
+    from core.inference.diffusion_families import _FAMILIES
+
+    backend = DiffusionBackend.__new__(DiffusionBackend)
+    for fam in _FAMILIES:
+        repo = f"unsloth/{fam.name}-GGUF"
+        fname = f"{fam.name}-Q4_K_M.gguf"
+        task = models_route._arch_to_task("lumina2", (repo, fname))
+        try:
+            backend.validate_load_request(repo, gguf_filename = fname, model_kind = "gguf")
+            loader_accepts = True
+        except (ValueError, FileNotFoundError):
+            loader_accepts = False
+        assert (
+            task == "text-to-image"
+        ) == loader_accepts, f"{fam.name}: picker task={task} but loader accepts={loader_accepts}"
+
+
+def _clear_chat_delete_guards(monkeypatch):
+    import core.inference as core_inference
+    import routes.inference as routes_inference
+
+    monkeypatch.setattr(
+        routes_inference,
+        "get_llama_cpp_backend",
+        lambda: SimpleNamespace(
+            is_active = False,
+            is_loaded = False,
+            model_identifier = None,
+            hf_variant = None,
+        ),
+    )
+    monkeypatch.setattr(
+        core_inference,
+        "get_inference_backend",
+        lambda: SimpleNamespace(active_model_name = None),
+    )
+
+
+def _idle_video_backend():
+    return SimpleNamespace(
+        status = lambda: {"loaded": False, "repo_id": None},
+        loading_repo_ids = lambda: (),
+    )
+
+
+def _idle_diffusion_engine():
+    return SimpleNamespace(
+        status = lambda: {"loaded": False, "repo_id": None},
+        loaded_repo_ids = lambda: (),
+        loading_repo_ids = lambda: (),
+    )
+
+
+def test_delete_cached_refuses_diffusion_loaded_repo(monkeypatch):
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(
+        der,
+        "get_active_diffusion_engine",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": True, "repo_id": "org/Z-Image-GGUF"},
+            loaded_repo_ids = lambda: (),
+            loading_repo_ids = lambda: (),
+        ),
+    )
+    monkeypatch.setattr(video_mod, "get_video_backend", _idle_video_backend)
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("org/Z-Image-GGUF"))
+        assert False, "expected HTTPException refusing the delete"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "Unload the model before deleting" in e.detail
+
+
+def test_delete_cached_refuses_video_loaded_repo(monkeypatch):
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(der, "get_active_diffusion_engine", _idle_diffusion_engine)
+    monkeypatch.setattr(
+        video_mod,
+        "get_video_backend",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": True, "repo_id": "unsloth/LTX-2.3-GGUF"},
+            loading_repo_ids = lambda: (),
+        ),
+    )
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("unsloth/LTX-2.3-GGUF"))
+        assert False, "expected HTTPException refusing the delete"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "Unload the model before deleting" in e.detail
+
+
+def test_delete_cached_refuses_loaded_native_companion_repo(monkeypatch):
+    # sd.cpp re-reads companion files each generation: refuse deleting them while the GGUF is loaded.
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(
+        der,
+        "get_active_diffusion_engine",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": True, "repo_id": "unsloth/FLUX.1-dev-GGUF"},
+            loaded_repo_ids = lambda: (
+                "unsloth/FLUX.1-dev-GGUF",
+                "black-forest-labs/FLUX.1-dev",
+                "unsloth/flux-text-encoders",
+            ),
+            loading_repo_ids = lambda: (),
+        ),
+    )
+    monkeypatch.setattr(video_mod, "get_video_backend", _idle_video_backend)
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("unsloth/flux-text-encoders"))
+        assert False, "expected HTTPException refusing the in-use companion delete"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "Unload the model before deleting" in e.detail
+
+
+def test_delete_cached_rechecks_the_load_guard_after_reserving_the_scope(monkeypatch):
+    # A load can start between the first guard and begin_delete; the second read refuses it.
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(der, "get_active_diffusion_engine", _idle_diffusion_engine)
+
+    reads = {"n": 0}
+
+    def _backend():
+        def _loading_repo_ids():
+            reads["n"] += 1
+            return () if reads["n"] == 1 else ("unsloth/MiniMax-H3-GGUF",)
+
+        return SimpleNamespace(
+            status = lambda: {"loaded": False, "repo_id": None},
+            loaded_repo_ids = lambda: (),
+            loading_repo_ids = _loading_repo_ids,
+        )
+
+    monkeypatch.setattr(video_mod, "get_video_backend", _backend)
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("unsloth/MiniMax-H3-GGUF"))
+        assert False, "expected HTTPException refusing the delete admitted before the load claim"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "Video model load is using this repo" in e.detail
+    assert reads["n"] >= 2, "the guard must be re-read after the delete scope is reserved"
+
+
+def test_delete_cached_refuses_repo_a_diffusion_load_is_downloading(monkeypatch):
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(
+        der,
+        "get_active_diffusion_engine",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": False, "repo_id": None},
+            loaded_repo_ids = lambda: (),
+            loading_repo_ids = lambda: ("unsloth/Qwen-Image-2512-GGUF",),
+        ),
+    )
+    monkeypatch.setattr(video_mod, "get_video_backend", _idle_video_backend)
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("unsloth/Qwen-Image-2512-GGUF"))
+        assert False, "expected HTTPException refusing the delete mid-download"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "An Images model load is using this repo" in e.detail
+
+
+def test_delete_cached_refuses_repo_a_cancelled_diffusion_load_is_releasing(monkeypatch):
+    # Eject clears _loading but the thread keeps reading in _prefetch_files; drain list refuses.
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(
+        der,
+        "get_active_diffusion_engine",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": False, "repo_id": None},
+            loaded_repo_ids = lambda: (),
+            loading_repo_ids = lambda: (),
+            draining_repo_ids = lambda: ("unsloth/Qwen-Image-2512-GGUF",),
+        ),
+    )
+    monkeypatch.setattr(video_mod, "get_video_backend", _idle_video_backend)
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("unsloth/Qwen-Image-2512-GGUF"))
+        assert False, "expected HTTPException refusing the delete while the load unwinds"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "still releasing this repo" in e.detail
+
+
+def test_delete_cached_is_unaffected_by_a_backend_without_a_drain(monkeypatch):
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(
+        der,
+        "get_active_diffusion_engine",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": False, "repo_id": None},
+            loaded_repo_ids = lambda: (),
+            loading_repo_ids = lambda: (),
+        ),
+    )
+    monkeypatch.setattr(video_mod, "get_video_backend", _idle_video_backend)
+
+    assert deletion._diffusion_blocks_delete("unsloth/Qwen-Image-2512-GGUF") is None
+
+
+def test_delete_cached_allows_sibling_of_loaded_diffusion_repo(monkeypatch):
+    from fastapi import HTTPException
+    from hub.services.models import deletion
+    import core.inference.diffusion_engine_router as der
+    import core.inference.video as video_mod
+
+    _clear_chat_delete_guards(monkeypatch)
+    monkeypatch.setattr(
+        der,
+        "get_active_diffusion_engine",
+        lambda: SimpleNamespace(
+            status = lambda: {"loaded": True, "repo_id": "Qwen/Qwen-Image-2512"},
+            loaded_repo_ids = lambda: (),
+            loading_repo_ids = lambda: (),
+        ),
+    )
+    monkeypatch.setattr(video_mod, "get_video_backend", _idle_video_backend)
+    monkeypatch.setattr(
+        deletion,
+        "_delete_cached_model_blocking",
+        lambda repo_id, variant, hf_token, cache_path = None, **_kw: {
+            "status": "deleted",
+            "repo_id": repo_id,
+        },
+    )
+
+    result = asyncio.run(deletion.delete_cached_model_response("Qwen/Qwen-Image"))
+    assert result == {"status": "deleted", "repo_id": "Qwen/Qwen-Image"}
+
+    try:
+        asyncio.run(deletion.delete_cached_model_response("Qwen/Qwen-Image-2512"))
+        assert False, "expected HTTPException refusing delete of the loaded repo"
+    except HTTPException as e:
+        assert e.status_code == 400
+        assert "Unload the model before deleting" in e.detail
+
+
+def test_cached_repo_partial_scopes_probe_to_snapshot_dir(monkeypatch):
+    import hub.utils.inventory_scan as scan
+
+    calls = []
+
+    def _fake(
+        repo_type,
+        repo_id,
+        repo_cache_dir = None,
+        snapshot_dir = None,
+    ):
+        calls.append((repo_type, repo_id, repo_cache_dir, snapshot_dir))
+        return False
+
+    monkeypatch.setattr(scan, "is_snapshot_partial", _fake)
+    repo_dir = Path("/root_a/models--Org--Repo")
+    snapshot_dir = Path("/root_a/models--Org--Repo/snapshots/abc")
+    assert models_route._cached_repo_partial("Org/Repo", repo_dir, snapshot_dir) is False
+    assert calls == [("model", "Org/Repo", repo_dir, snapshot_dir)]
+
+    monkeypatch.setattr(scan, "is_snapshot_partial", lambda *a, **k: True)
+    assert models_route._cached_repo_partial("Org/Repo", repo_dir, snapshot_dir) is True
+
+    def _boom(*a, **k):
+        raise RuntimeError("scan glitch")
+
+    monkeypatch.setattr(scan, "is_snapshot_partial", _boom)
+    assert models_route._cached_repo_partial("Org/Repo", repo_dir, snapshot_dir) is False
+
+
+def test_repo_has_pipeline_index_requires_root_model_index(tmp_path):
+    snap = tmp_path / "snapshots" / "abc"
+    nested = SimpleNamespace(
+        file_name = "model_index.json",
+        file_path = snap / "prior" / "model_index.json",
+    )
+    repo_nested = SimpleNamespace(
+        repo_id = "unsloth/nested-index",
+        revisions = [SimpleNamespace(files = [nested], snapshot_path = snap)],
+    )
+    assert models_route._repo_has_pipeline_index(repo_nested) is False
+
+    root = SimpleNamespace(
+        file_name = "model_index.json",
+        file_path = snap / "model_index.json",
+    )
+    repo_root = SimpleNamespace(
+        repo_id = "unsloth/root-index",
+        revisions = [SimpleNamespace(files = [root], snapshot_path = snap)],
+    )
+    assert models_route._repo_has_pipeline_index(repo_root) is True
+
+
+def test_pipeline_scans_read_the_snapshot_the_loader_will_open(tmp_path):
+    # Judge the snapshot from_pretrained resolves (newest by mtime), not every revision.
+    import os
+
+    import hub.utils.inventory_scan as scan
+
+    repo_dir = tmp_path / "models--Org--Repo"
+    old_snap = repo_dir / "snapshots" / "old"
+    new_snap = repo_dir / "snapshots" / "new"
+    for d in (old_snap / "transformer", new_snap / "vae"):
+        d.mkdir(parents = True)
+    manifest = json.dumps(
+        {
+            "_class_name": "FluxPipeline",
+            "transformer": ["diffusers", "FluxTransformer2DModel"],
+            "vae": ["diffusers", "AutoencoderKL"],
+        }
+    )
+    (old_snap / "model_index.json").write_text(manifest, encoding = "utf-8")
+    (new_snap / "model_index.json").write_text(manifest, encoding = "utf-8")
+    (old_snap / "transformer" / "diffusion_pytorch_model.safetensors").write_bytes(b"\0" * 256)
+    (new_snap / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(b"\0" * 256)
+    os.utime(old_snap, (1_000_000, 1_000_000))
+    os.utime(new_snap, (2_000_000, 2_000_000))
+
+    def _rev(snap, files):
+        return SimpleNamespace(
+            snapshot_path = snap,
+            last_modified = float(snap.stat().st_mtime),
+            files = [SimpleNamespace(file_name = Path(f).name, file_path = snap / f) for f in files],
+        )
+
+    info = SimpleNamespace(
+        repo_id = "Org/Repo",
+        repo_path = repo_dir,
+        revisions = [
+            _rev(old_snap, ["model_index.json", "transformer/diffusion_pytorch_model.safetensors"]),
+            _rev(new_snap, ["model_index.json", "vae/diffusion_pytorch_model.safetensors"]),
+        ],
+    )
+    assert scan.repo_has_pipeline_index(info) is True
+    assert scan.repo_pipeline_missing_denoiser(info) is True
+
+    os.utime(old_snap, (3_000_000, 3_000_000))
+    info.revisions = [
+        _rev(old_snap, ["model_index.json", "transformer/diffusion_pytorch_model.safetensors"]),
+        _rev(new_snap, ["model_index.json", "vae/diffusion_pytorch_model.safetensors"]),
+    ]
+    assert scan.repo_pipeline_missing_denoiser(info) is False
+
+
+@pytest.mark.parametrize(
+    "extra_files, manifest_extra",
+    [
+        ({}, {"transformer_2": ["diffusers", "WanTransformer3DModel"]}),
+        (
+            {
+                "transformer/diffusion_pytorch_model.safetensors.index.json": json.dumps(
+                    {
+                        "weight_map": {
+                            "a": "diffusion_pytorch_model-00001-of-00002.safetensors",
+                            "b": "diffusion_pytorch_model-00002-of-00002.safetensors",
+                        }
+                    }
+                ).encode(),
+                "transformer/diffusion_pytorch_model-00001-of-00002.safetensors": b"\0" * 256,
+            },
+            {},
+        ),
+    ],
+    ids = ["dual-denoiser", "half-sharded"],
+)
+def test_both_cached_listings_agree_on_a_torn_pipeline(extra_files, manifest_extra, tmp_path):
+    import hub.utils.inventory_scan as scan
+
+    manifest = {
+        "_class_name": "WanPipeline",
+        "transformer": ["diffusers", "WanTransformer3DModel"],
+        "vae": ["diffusers", "AutoencoderKLWan"],
+    }
+    manifest.update(manifest_extra)
+    repo_dir = tmp_path / "models--Org--Repo"
+    snapshot = repo_dir / "snapshots" / "abc"
+    snapshot.mkdir(parents = True)
+    files = {
+        "model_index.json": json.dumps(manifest).encode(),
+        "vae/diffusion_pytorch_model.safetensors": b"\0" * 256,
+    }
+    if not extra_files:
+        files["transformer/diffusion_pytorch_model.safetensors"] = b"\0" * 256
+    files.update(extra_files)
+    for name, blob in files.items():
+        target = snapshot / name
+        target.parent.mkdir(parents = True, exist_ok = True)
+        target.write_bytes(blob)
+    info = SimpleNamespace(
+        repo_id = "Org/Repo",
+        repo_path = repo_dir,
+        revisions = [
+            SimpleNamespace(
+                snapshot_path = snapshot,
+                last_modified = float(snapshot.stat().st_mtime),
+                files = [
+                    SimpleNamespace(file_name = Path(n).name, file_path = snapshot / n) for n in files
+                ],
+            )
+        ],
+    )
+    assert scan.snapshot_pipeline_missing_denoiser(snapshot) is True
+    assert scan.repo_pipeline_missing_denoiser(info) is True
+
+
+def test_list_cached_models_flags_single_file_diffusion_repos(monkeypatch, tmp_path):
+    single = _repo(
+        "unsloth/Qwen-Image-fp8-single",
+        [_file("qwen-image-fp8.safetensors", 10_000)],
+        tmp_path / "models--unsloth--Qwen-Image-fp8-single",
+    )
+    pipeline = _repo(
+        "unsloth/Qwen-Image-pipeline",
+        [_file("model_index.json", 10), _file("transformer/model.safetensors", 10_000)],
+        tmp_path / "models--unsloth--Qwen-Image-pipeline",
+    )
+    chat = _repo(
+        "Org/ChatRepo",
+        [_file("model.safetensors", 10_000)],
+        tmp_path / "models--Org--ChatRepo",
+    )
+
+    monkeypatch.setattr(
+        models_route,
+        "_cached_repo_task",
+        lambda repo_info, selected = None: (
+            "text-to-image" if "Qwen-Image" in repo_info.repo_id else None
+        ),
+    )
+    _scanned_repos(monkeypatch, single, pipeline, chat)
+
+    result = asyncio.run(models_route.list_cached_models(current_subject = "test-user"))
+
+    rows = {r["repo_id"]: r for r in result["cached"]}
+    assert rows["unsloth/Qwen-Image-fp8-single"].get("single_file") is True
+    assert "single_file" not in rows["unsloth/Qwen-Image-pipeline"]
+    assert "single_file" not in rows["Org/ChatRepo"]
+
+
+def _pipeline_repo(repo_id: str, tmp_path: Path) -> SimpleNamespace:
+    return _repo(
+        repo_id,
+        [
+            _file("model_index.json", 1_000),
+            _file("transformer/diffusion_pytorch_model.safetensors", 5_000_000),
+        ],
+        tmp_path / f"models--{repo_id.replace('/', '--')}",
+    )
+
+
+def test_cached_repo_task_gates_an_image_pipeline_on_the_load_path_trust_rule(tmp_path):
+    """Tag only pipelines the loader's trust check accepts, or the Images pick 400s."""
+    assert models_route._cached_repo_task(_pipeline_repo("unsloth/Qwen-Image", tmp_path)) == (
+        "text-to-image"
+    )
+    assert (
+        models_route._cached_repo_task(_pipeline_repo("someone/their-sdxl-mix", tmp_path)) is None
+    )
+
+
+def test_cached_repo_task_never_offers_an_sd_cpp_companion_repo_as_a_model(tmp_path):
+    """sd-cli companion repos hold no denoiser, so never offer them as models."""
+    from core.inference.diffusion_families import sd_cpp_companion_only_repo_ids
+
+    companions = sd_cpp_companion_only_repo_ids()
+    for repo_id in (
+        "unsloth/Qwen3-4B-GGUF",
+        "unsloth/Qwen3-8B-GGUF",
+        "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF",
+        "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+    ):
+        assert repo_id.lower() in companions, repo_id
+    for repo_id in companions:
+        assert models_route._cached_repo_task(_pipeline_repo(repo_id, tmp_path)) is None, repo_id
+
+    for base in (
+        "black-forest-labs/FLUX.1-schnell",
+        "black-forest-labs/FLUX.2-dev",
+        "Qwen/Qwen-Image",
+    ):
+        assert base.lower() not in companions, base
+    assert (
+        models_route._cached_repo_task(_pipeline_repo("black-forest-labs/FLUX.1-schnell", tmp_path))
+        == "text-to-image"
+    )
+
+
+def test_a_companion_mirror_is_listed_but_flagged_so_no_picker_offers_it(monkeypatch, tmp_path):
+    """Companion rows stay listed but flagged: a None task alone looks like a loadable chat repo."""
+    import core.inference.diffusion_families as families
+
+    real = families.sd_cpp_companion_only_repo_ids
+    companion_id = "unsloth/example-vae-companion"
+    monkeypatch.setattr(
+        families, "sd_cpp_companion_only_repo_ids", lambda: real() | {companion_id.lower()}
+    )
+    companion = _repo(
+        companion_id,
+        [_file("vae/ae.safetensors", 300_000)],
+        tmp_path / "models--unsloth--example-vae-companion",
+    )
+    chat = _repo(
+        "unsloth/Qwen3-8B",
+        [_file("model.safetensors", 900_000)],
+        tmp_path / "models--unsloth--Qwen3-8B",
+    )
+    _scanned_repos(monkeypatch, companion, chat)
+
+    rows = {
+        r["repo_id"]: r
+        for r in asyncio.run(models_route.list_cached_models(current_subject = "test-user"))["cached"]
+    }
+
+    assert companion_id in rows
+    assert rows[companion_id]["companion"] is True
+    assert rows[companion_id]["task"] is None
+    assert rows["unsloth/Qwen3-8B"].get("companion") is None
+    assert rows["unsloth/Qwen3-8B"]["task"] is None
+
+
+def test_the_companion_set_never_hides_a_repo_that_is_a_real_chat_model(tmp_path):
+    from core.inference.diffusion_families import sd_cpp_companion_only_repo_ids
+
+    assert "unsloth/qwen2.5-vl-7b-instruct-gguf" in sd_cpp_companion_only_repo_ids()
+    gguf_only = _repo(
+        "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+        [_file("Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", 4_000_000)],
+        tmp_path / "models--unsloth--Qwen2.5-VL-7B-Instruct-GGUF",
+    )
+    assert not [
+        f
+        for rev in gguf_only.revisions
+        for f in rev.files
+        if f.file_name.endswith((".safetensors", ".bin"))
+    ]
+
+
+def test_cached_repo_task_hides_an_untrusted_video_repo_instead_of_listing_it_under_images(
+    monkeypatch, tmp_path
+):
+    """A video pipeline failing the trust rule must not fall to the image fallback."""
+    import core.inference.video as video_mod
+
+    repo = _pipeline_repo("someone/their-ltx-fork", tmp_path)
+    monkeypatch.setattr(
+        "core.inference.video_families.detect_video_family",
+        lambda repo_id: object(),
+    )
+    monkeypatch.setattr(video_mod, "_is_trusted_video_repo", lambda repo_id: False)
+    assert models_route._cached_repo_task(repo) is None
+
+    monkeypatch.setattr(video_mod, "_is_trusted_video_repo", lambda repo_id: True)
+    assert models_route._cached_repo_task(repo) == models_route._VIDEO_GEN_TASK
+
+
+def test_hub_cached_rows_carry_the_task_the_pickers_filter_on(monkeypatch, tmp_path):
+    """Hub inventory rows need a task, or the Images and Video pickers drop them."""
+    from hub.schemas.inventory import CachedGgufRepo, CachedModelRepo
+    from hub.services.models import cache_inventory, catalog_classification
+
+    assert "task" in CachedGgufRepo.model_fields
+    assert "task" in CachedModelRepo.model_fields
+
+    repo = _pipeline_repo("unsloth/Qwen-Image", tmp_path)
+    monkeypatch.setattr(
+        catalog_classification,
+        "_cached_repo_task",
+        lambda repo_info, selected = None: "text-to-image",
+    )
+    assert cache_inventory._cached_row_task(repo, gguf = False) == "text-to-image"
+    monkeypatch.setattr(
+        catalog_classification,
+        "_repo_gguf_task",
+        lambda repo_info, selected = None: "text-generation",
+    )
+    assert cache_inventory._cached_row_task(repo, gguf = True) == "text-generation"
+
+
+def test_hub_cached_gguf_task_uses_the_selected_snapshot(monkeypatch, tmp_path):
+    from hub.services.models import cache_inventory, catalog_classification
+
+    selected = tmp_path / "models--org--model" / "snapshots" / "selected"
+    repo = SimpleNamespace(
+        repo_id = "org/model",
+        repo_type = "model",
+        repo_path = selected.parents[1],
+        revisions = [],
+    )
+    observed = []
+
+    monkeypatch.setattr(cache_inventory, "_repo_gguf_size_bytes", lambda _repo: 10)
+    monkeypatch.setattr(cache_inventory, "_repo_gguf_last_modified", lambda _repo: 1.0)
+    monkeypatch.setattr(cache_inventory, "_cached_model_snapshot_path", lambda _path: None)
+    monkeypatch.setattr(
+        cache_inventory,
+        "_repo_gguf_payload_snapshots",
+        lambda _repo: (selected, frozenset({str(selected)})),
+    )
+    monkeypatch.setattr(cache_inventory, "_gguf_variant_state_summary", lambda *a, **k: (False, 0))
+    monkeypatch.setattr(cache_inventory, "_is_hidden_infra_repo", lambda *values: False)
+    monkeypatch.setattr(
+        cache_inventory.hf_cache_scan, "is_gguf_repo_partial", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        cache_inventory.download_manifest, "build_variant_state_index", lambda *a, **k: None
+    )
+    monkeypatch.setattr(cache_inventory, "_cache_inventory_fields", lambda *a, **k: {})
+
+    def classify(repo_info, snapshot = None):
+        observed.append((repo_info, snapshot))
+        return "text-generation"
+
+    monkeypatch.setattr(catalog_classification, "_repo_gguf_task", classify)
+
+    rows = cache_inventory._scan_cached_gguf(
+        cache_scans = [SimpleNamespace(repos = [repo])],
+        active_hub_cache = tmp_path,
+    )
+
+    assert rows[0]["task"] == "text-generation"
+    assert observed == [(repo, selected)]
+
+
+def test_hub_cached_row_task_never_hides_a_row_when_classification_fails(monkeypatch, tmp_path):
+    from hub.services.models import cache_inventory
+
+    def _boom(repo_info, selected = None):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr("routes.models._cached_repo_task", _boom, raising = True)
+    assert cache_inventory._cached_row_task(_pipeline_repo("a/b", tmp_path), gguf = False) is None
+
+
+def test_hub_local_rows_are_tagged_with_their_task():
+    import inspect
+
+    from hub.schemas.inventory import LocalModelInfo
+    from hub.services.models import local_inventory
+
+    assert "task" in LocalModelInfo.model_fields
+    src = inspect.getsource(local_inventory.list_local_models_response)
+    assert "_local_model_classification" in src
+    compact = "".join(src.split())
+    assert '"task":task' in compact
+    assert '"audio_type":audio_type' in compact
+
+    from hub.services.models import catalog_classification
+
+    classifier_src = inspect.getsource(catalog_classification._local_model_audio_type)
+    assert "native_audio_type_from_local_path" in classifier_src
+
+
+def test_pipeline_class_guard_fires_before_any_download():
+    import pytest
+
+    from core.inference.diffusion_families import assert_pipeline_class_available
+
+    stub = types.SimpleNamespace(__version__ = "0.35.2")
+    real = sys.modules.get("diffusers")
+    sys.modules["diffusers"] = stub
+    try:
+        with pytest.raises(ValueError) as excinfo:
+            assert_pipeline_class_available("ZImagePipeline", "z-image")
+    finally:
+        if real is not None:
+            sys.modules["diffusers"] = real
+        else:
+            del sys.modules["diffusers"]
+    msg = str(excinfo.value)
+    assert "z-image" in msg and "ZImagePipeline" in msg
+    assert "0.36.0" in msg and "0.35.2" in msg
+    assert "3.10" not in msg
+
+    sys.modules["diffusers"] = stub
+    try:
+        with pytest.raises(ValueError) as excinfo:
+            assert_pipeline_class_available("Krea2Pipeline", "krea-2")
+    finally:
+        if real is not None:
+            sys.modules["diffusers"] = real
+        else:
+            del sys.modules["diffusers"]
+    krea = str(excinfo.value)
+    assert "0.39.0" in krea and "3.10" in krea
+
+
+def _skip_below_the_pinned_diffusers():
+    try:
+        import diffusers
+    except ImportError:
+        return
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    pin_file = Path(__file__).resolve().parents[1] / "requirements" / "diffusers-pin.txt"
+    for line in pin_file.read_text(encoding = "utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        req = Requirement(line)
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        pinned = min(Version(spec.version) for spec in req.specifier)
+        installed = Version(diffusers.__version__)
+        if installed.release < pinned.release:
+            pytest.skip(f"diffusers {installed} is older than the pinned {pinned}")
+        return
+
+
+def test_pipeline_class_guard_passes_every_shipped_family():
+    import pytest
+
+    pytest.importorskip("diffusers")
+    _skip_below_the_pinned_diffusers()
+
+    from core.inference.diffusion_families import _FAMILIES, assert_pipeline_class_available
+
+    for fam in _FAMILIES:
+        assert_pipeline_class_available(fam.pipeline_class, fam.name)
+
+
+def test_pipeline_class_guard_is_silent_when_diffusers_is_absent(monkeypatch):
+    # ModuleNotFoundError would escape as a 500; routes map only ValueError to 400.
+    import builtins
+
+    from core.inference.diffusion_families import assert_pipeline_class_available
+
+    monkeypatch.delitem(sys.modules, "diffusers", raising = False)
+    real_import = builtins.__import__
+
+    def _blocked(name, *args, **kwargs):
+        if name == "diffusers" or name.startswith("diffusers."):
+            raise ImportError("No module named 'diffusers'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked)
+    assert assert_pipeline_class_available("ZImagePipeline", "z-image") is None
+
+
+def test_pipeline_class_guard_is_silent_when_a_lazy_submodule_cannot_import(monkeypatch):
+    import types
+
+    from core.inference.diffusion_families import assert_pipeline_class_available
+
+    class _LazyModule(types.ModuleType):
+        __version__ = "0.40.0"
+
+        def __getattr__(self, name):
+            raise RuntimeError(f"Failed to import diffusers.pipelines.{name.lower()}")
+
+    monkeypatch.setitem(sys.modules, "diffusers", _LazyModule("diffusers"))
+    assert assert_pipeline_class_available("ZImagePipeline", "z-image") is None
+
+
+def test_cached_pipeline_needs_a_detectable_image_family(monkeypatch):
+    monkeypatch.setattr(
+        _classification, "_repo_has_pipeline_index", lambda info, selected = None: True
+    )
+
+    def _task(repo_id):
+        return models_route._cached_repo_task(SimpleNamespace(repo_id = repo_id, repo_path = "/x"))
+
+    assert _task("unsloth/Z-Image-Turbo") == "text-to-image"
+    assert _task("unsloth/FLUX.1-dev") == "text-to-image"
+    assert _task("unsloth/some-unsupported-pipeline") is None
+    assert _task("someone/random-diffusers-pipeline") is None
+
+
+def test_cached_repo_task_agrees_with_the_image_loader(monkeypatch):
+    from core.inference.diffusion import DiffusionBackend
+
+    monkeypatch.setattr(
+        _classification, "_repo_has_pipeline_index", lambda info, selected = None: True
+    )
+    backend = DiffusionBackend.__new__(DiffusionBackend)
+    for repo_id in (
+        "unsloth/Z-Image-Turbo",
+        "unsloth/FLUX.1-dev",
+        "unsloth/some-unsupported-pipeline",
+        "unsloth/stable-audio-open-1.0",
+    ):
+        task = models_route._cached_repo_task(SimpleNamespace(repo_id = repo_id, repo_path = "/x"))
+        try:
+            backend.validate_load_request(repo_id)
+            loader_accepts = True
+        except (ValueError, FileNotFoundError, RuntimeError):
+            loader_accepts = False
+        assert (
+            task == "text-to-image"
+        ) == loader_accepts, f"{repo_id}: picker task={task} but loader accepts={loader_accepts}"
+
+
+def test_cached_picker_hides_a_family_this_diffusers_cannot_build(monkeypatch):
+    import types
+
+    import routes.models as models_module
+    from core.inference.diffusion_families import detect_family, family_pipeline_available
+
+    fam = detect_family("unsloth/Z-Image-Turbo")
+    assert fam is not None
+    assert family_pipeline_available(fam) is True
+
+    monkeypatch.setattr(models_module, "_repo_is_diffusers", lambda info, selected = None: True)
+    monkeypatch.setattr("core.inference.diffusion._is_trusted_diffusion_repo", lambda repo_id: True)
+    info = types.SimpleNamespace(repo_id = "unsloth/Z-Image-Turbo")
+    assert models_module._cached_repo_task(info) == "text-to-image"
+
+    monkeypatch.setattr(
+        "core.inference.diffusion_families.family_pipeline_available", lambda f: False
+    )
+    assert models_module._cached_repo_task(info) is None
+
+
+def test_family_pipeline_available_fails_open_without_diffusers(monkeypatch):
+    import sys
+
+    from core.inference.diffusion_families import detect_family, family_pipeline_available
+
+    monkeypatch.setitem(sys.modules, "diffusers", None)
+    assert family_pipeline_available(detect_family("unsloth/Z-Image-Turbo")) is True
+    assert family_pipeline_available(None) is False
+
+
+def _pretend_old_diffusers(monkeypatch, *, engine):
+    import core.inference.diffusion_engine_router as router
+
+    monkeypatch.setitem(sys.modules, "diffusers", types.SimpleNamespace(__version__ = "0.36.0"))
+    monkeypatch.setattr(router, "predict_engine", lambda fam, **kwargs: engine)
+    _hardware_detected(monkeypatch)
+
+
+def test_gguf_picker_hides_a_family_no_engine_here_can_build(monkeypatch):
+    from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS
+
+    _pretend_old_diffusers(monkeypatch, engine = ENGINE_DIFFUSERS)
+
+    assert (
+        models_route._arch_to_task("flux2", ("unsloth/FLUX.2-klein-4B-GGUF",))
+        == models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+    assert (
+        models_route._arch_to_task("lumina2", ("unsloth/Z-Image-Turbo-GGUF",))
+        == models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+    assert models_route._arch_to_task("flux2", ("unsloth/FLUX.2-klein-4B-GGUF",)) not in (
+        "text-generation",
+        "text-to-image",
+    )
+
+
+def test_gguf_picker_keeps_a_family_the_native_engine_serves(monkeypatch):
+    # sd.cpp loads the GGUF without diffusers, so the row must stay on CPU/MPS/native hosts.
+    from core.inference.sd_cpp_engine import ENGINE_SD_CPP
+
+    _pretend_old_diffusers(monkeypatch, engine = ENGINE_SD_CPP)
+
+    assert models_route._arch_to_task("flux2", ("unsloth/FLUX.2-klein-4B-GGUF",)) == "text-to-image"
+    assert models_route._arch_to_task("lumina2", ("unsloth/Z-Image-Turbo-GGUF",)) == "text-to-image"
+
+
+def test_the_loader_demands_the_diffusers_class_only_when_diffusers_loads_it(monkeypatch):
+    import pytest
+
+    from core.inference.diffusion import DiffusionBackend
+    from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS, ENGINE_SD_CPP
+
+    backend = DiffusionBackend.__new__(DiffusionBackend)
+
+    _pretend_old_diffusers(monkeypatch, engine = ENGINE_SD_CPP)
+    fam = backend.validate_load_request(
+        "unsloth/FLUX.2-klein-4B-GGUF",
+        gguf_filename = "flux2-klein-4b-Q4_0.gguf",
+        model_kind = "gguf",
+    )
+    assert fam.name == "flux.2-klein"
+
+    _pretend_old_diffusers(monkeypatch, engine = ENGINE_DIFFUSERS)
+    with pytest.raises(ValueError) as excinfo:
+        backend.validate_load_request(
+            "unsloth/FLUX.2-klein-4B-GGUF",
+            gguf_filename = "flux2-klein-4b-Q4_0.gguf",
+            model_kind = "gguf",
+        )
+    # /images/download-plan catches only ValueError and FileNotFoundError; RuntimeError 500s.
+    assert "Flux2KleinPipeline" in str(excinfo.value)
+
+
+def test_the_video_picker_hides_a_family_this_diffusers_cannot_build(monkeypatch):
+    monkeypatch.setattr(_classification, "_repo_is_diffusers", lambda info, selected = None: True)
+    info = SimpleNamespace(repo_id = "Lightricks/LTX-2", repo_path = "/x")
+    assert models_route._arch_to_task("ltxv") == models_route._VIDEO_GEN_TASK
+    assert models_route._cached_repo_task(info) == models_route._VIDEO_GEN_TASK
+
+    monkeypatch.setitem(sys.modules, "diffusers", types.SimpleNamespace(__version__ = "0.36.0"))
+    assert models_route._arch_to_task("ltxv") == models_route._UNSUPPORTED_DIFFUSION_TASK
+    assert models_route._cached_repo_task(info) is None
+
+
+def test_every_shipped_video_family_resolves_on_this_diffusers():
+    from core.inference.diffusion_families import family_pipeline_available
+    from core.inference.video_families import _FAMILIES as _VIDEO_FAMILIES
+
+    _skip_below_the_pinned_diffusers()
+    for fam in _VIDEO_FAMILIES:
+        assert family_pipeline_available(
+            fam
+        ), f"{fam.name}: {fam.pipeline_class} is not in diffusers"
+
+
+def test_the_gguf_picker_and_the_image_loader_agree_on_an_old_diffusers(monkeypatch):
+    from core.inference.diffusion import DiffusionBackend
+    from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS, ENGINE_SD_CPP
+
+    backend = DiffusionBackend.__new__(DiffusionBackend)
+    picks = (
+        ("flux2", "unsloth/FLUX.2-klein-4B-GGUF", "flux2-klein-4b-Q4_0.gguf"),
+        ("lumina2", "unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q8_0.gguf"),
+    )
+    for engine in (ENGINE_DIFFUSERS, ENGINE_SD_CPP):
+        _pretend_old_diffusers(monkeypatch, engine = engine)
+        for arch, repo_id, filename in picks:
+            task = models_route._arch_to_task(arch, (repo_id, filename))
+            try:
+                backend.validate_load_request(repo_id, gguf_filename = filename, model_kind = "gguf")
+                loader_accepts = True
+            except (ValueError, FileNotFoundError, RuntimeError):
+                loader_accepts = False
+            assert (
+                (task == "text-to-image") == loader_accepts
+            ), f"{repo_id} on {engine}: picker task={task} but loader accepts={loader_accepts}"
+
+
+def test_a_cancelled_siblings_resume_survives_the_local_listing(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    snapshot = repo_dir / "snapshots" / ("d" * 40)
+    snapshot.mkdir(parents = True)
+    (snapshot / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+
+    _pin_cache_roots(monkeypatch, active, tmp_path)
+
+    def _no_remote(*args, **kwargs):
+        raise AssertionError("remote listing attempted")
+
+    monkeypatch.setattr(GV, "list_gguf_variants", _no_remote)
+
+    only_complete = asyncio.run(GV.get_gguf_variants_response("Org/Quant", prefer_local_cache = True))
+    assert [(v.quant, v.downloaded) for v in only_complete.variants] == [("Q4_K_M", True)]
+
+    from hub.utils import download_manifest
+
+    assert download_manifest.write_cancel_marker("model", "Org/Quant", "Q8_0", hub_cache = active)
+
+    response = asyncio.run(GV.get_gguf_variants_response("Org/Quant", prefer_local_cache = True))
+    assert {v.quant for v in response.variants if v.downloaded} == {"Q4_K_M"}
+    assert {v.quant for v in response.variants if v.partial} == {"Q8_0"}
+
+
+def test_a_cancelled_sibling_survives_a_failed_remote_listing(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    snapshot = repo_dir / "snapshots" / ("d" * 40)
+    snapshot.mkdir(parents = True)
+    (snapshot / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+
+    _pin_cache_roots(monkeypatch, active, tmp_path)
+
+    def _unreachable(*args, **kwargs):
+        raise RuntimeError("hub unreachable")
+
+    monkeypatch.setattr(GV, "list_gguf_variants", _unreachable)
+
+    from hub.utils import download_manifest
+
+    assert download_manifest.write_cancel_marker("model", "Org/Quant", "Q8_0", hub_cache = active)
+
+    response = asyncio.run(GV.get_gguf_variants_response("Org/Quant"))
+    assert {v.quant for v in response.variants if v.downloaded} == {"Q4_K_M"}
+    assert {v.quant for v in response.variants if v.partial} == {"Q8_0"}
+
+
+def test_a_cancelled_siblings_marker_shows_on_the_repo_row(monkeypatch, tmp_path):
+    """Such a sibling changes no bytes or mtime, so the row needs its own cancel signal."""
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Quant"
+    snapshot = repo_dir / "snapshots" / ("d" * 40)
+    snapshot.mkdir(parents = True)
+    (snapshot / "Model-Q4_K_M.gguf").write_bytes(b"\0" * 256)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("d" * 40, encoding = "utf-8")
+
+    _pin_cache_roots(monkeypatch, active, tmp_path)
+
+    from hub.services.models import cache_inventory
+    from hub.utils import download_manifest, inventory_scan
+
+    def _row():
+        inventory_scan.invalidate_hf_cache_scans()
+        cache_inventory.invalidate_hf_cache_scans()
+        rows = cache_inventory._scan_cached_gguf()
+        return next(r for r in rows if r["repo_id"] == "Org/Quant")
+
+    before = _row()
+    assert before["has_variant_state"] is False
+
+    assert download_manifest.write_cancel_marker("model", "Org/Quant", "Q8_0", hub_cache = active)
+
+    after = _row()
+    assert after["size_bytes"] == before["size_bytes"]
+    assert after["last_modified"] == before["last_modified"]
+    assert after["partial"] is False
+    assert after["has_variant_state"] is True
+
+
+def test_identical_variant_scans_in_flight_run_once(monkeypatch):
+    scans = []
+    release = threading.Event()
+
+    def slow_scan(path):
+        scans.append(path)
+        release.wait(5)
+        return ([], False)
+
+    monkeypatch.setattr(GV, "is_local_path", lambda _p: True)
+    monkeypatch.setattr(GV, "list_local_gguf_variants", slow_scan)
+
+    async def drive():
+        pending = [
+            asyncio.ensure_future(GV.get_gguf_variants_response("/models/x")) for _ in range(8)
+        ]
+        await asyncio.sleep(0.1)
+        release.set()
+        return await asyncio.gather(*pending)
+
+    try:
+        results = asyncio.run(drive())
+    finally:
+        release.set()
+
+    assert len(results) == 8
+    assert len(scans) == 1, f"the scan ran {len(scans)} times"
+
+
+def test_variant_scans_for_different_requests_do_not_share(monkeypatch):
+    scans = []
+
+    def scan(path):
+        scans.append(path)
+        return ([], False)
+
+    monkeypatch.setattr(GV, "is_local_path", lambda _p: True)
+    monkeypatch.setattr(GV, "list_local_gguf_variants", scan)
+
+    async def drive():
+        await GV.get_gguf_variants_response("/models/a")
+        await GV.get_gguf_variants_response("/models/b")
+        await GV.get_gguf_variants_response("/models/a", offline = True)
+        await GV.get_gguf_variants_response("/models/a", local_path = "/other")
+
+    asyncio.run(drive())
+    assert len(scans) == 4
+
+
+def test_a_failed_variant_scan_is_not_pinned(monkeypatch):
+    """Failures must reach every waiter and never be cached, or one bad scan sticks."""
+    attempts = []
+
+    def failing_scan(path):
+        attempts.append(path)
+        raise OSError("mount went away")
+
+    monkeypatch.setattr(GV, "is_local_path", lambda _p: True)
+    monkeypatch.setattr(GV, "list_local_gguf_variants", failing_scan)
+
+    async def drive():
+        for _ in range(3):
+            with pytest.raises(Exception):
+                await GV.get_gguf_variants_response("/models/x")
+
+    asyncio.run(drive())
+    assert len(attempts) == 3, "a failure was reused instead of retried"
+
+
+def test_one_caller_giving_up_leaves_the_scan_for_the_others(monkeypatch):
+    release = threading.Event()
+    scans = []
+
+    def slow_scan(path):
+        scans.append(path)
+        release.wait(5)
+        return ([], False)
+
+    monkeypatch.setattr(GV, "is_local_path", lambda _p: True)
+    monkeypatch.setattr(GV, "list_local_gguf_variants", slow_scan)
+
+    async def drive():
+        staying = asyncio.ensure_future(GV.get_gguf_variants_response("/models/x"))
+        leaving = asyncio.ensure_future(GV.get_gguf_variants_response("/models/x"))
+        await asyncio.sleep(0.1)
+        leaving.cancel()
+        release.set()
+        return await staying
+
+    try:
+        answer = asyncio.run(drive())
+    finally:
+        release.set()
+
+    assert answer.repo_id == "/models/x"
+    assert len(scans) == 1
+
+
+def test_offline_context_follows_the_hf_cache_when_it_answers(monkeypatch, tmp_path):
+    cache_snapshot = tmp_path / "hub" / "models--org--repo" / "snapshots" / "rev"
+    cache_snapshot.mkdir(parents = True)
+    context_calls = []
+
+    monkeypatch.setattr(
+        GV,
+        "select_gguf_cache_snapshot",
+        lambda repo_id, root = None: (
+            [
+                SimpleNamespace(
+                    filename = "m-Q4_K_M.gguf",
+                    quant = "Q4_K_M",
+                    display_label = None,
+                    size_bytes = 10,
+                )
+            ],
+            False,
+            {"q4_k_m"},
+            cache_snapshot,
+        ),
+    )
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 4096,
+    )
+
+    asyncio.run(
+        models_route.get_gguf_variants(
+            repo_id = "org/repo",
+            offline = True,
+            local_path = str(tmp_path),
+            hf_token = None,
+            current_subject = "test-user",
+        )
+    )
+    assert context_calls == [(str(cache_snapshot), True)]
+
+
+def test_offline_context_follows_the_cache_the_variants_were_read_from(monkeypatch, tmp_path):
+    legacy_repo = tmp_path / "legacy" / "hub" / "models--org--repo"
+    legacy_snapshot = legacy_repo / "snapshots" / "rev"
+    legacy_snapshot.mkdir(parents = True)
+    context_calls = []
+
+    monkeypatch.setattr(
+        GV,
+        "select_gguf_cache_snapshot",
+        lambda repo_id, root = None: (
+            [
+                SimpleNamespace(
+                    filename = "m-Q4_K_M.gguf",
+                    quant = "Q4_K_M",
+                    display_label = None,
+                    size_bytes = 10,
+                )
+            ],
+            False,
+            {"q4_k_m"},
+            legacy_snapshot,
+        ),
+    )
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 4096,
+    )
+
+    _variants(offline = True, local_path = str(legacy_repo))
+    assert context_calls == [(str(legacy_snapshot), True)]
+
+
+def test_failed_hub_context_follows_the_cache_the_variants_were_read_from(monkeypatch, tmp_path):
+    legacy_repo = tmp_path / "legacy" / "hub" / "models--org--repo"
+    legacy_snapshot = legacy_repo / "snapshots" / "rev"
+    legacy_snapshot.mkdir(parents = True)
+    context_calls = []
+
+    def _unreachable(*args, **kwargs):
+        raise RuntimeError("hub unreachable")
+
+    monkeypatch.setattr(GV, "list_gguf_variants", _unreachable)
+    monkeypatch.setattr(
+        GV,
+        "select_gguf_cache_snapshot",
+        lambda repo_id, root = None: (
+            [
+                SimpleNamespace(
+                    filename = "m-Q4_K_M.gguf",
+                    quant = "Q4_K_M",
+                    display_label = None,
+                    size_bytes = 10,
+                )
+            ],
+            False,
+            {"q4_k_m"},
+            legacy_snapshot,
+        ),
+    )
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((model, is_local)) or 4096,
+    )
+
+    _variants(local_path = str(legacy_repo))
+    assert context_calls == [(str(legacy_snapshot), True)]
+
+
+def test_switching_cache_storage_does_not_join_a_stuck_scan(monkeypatch, tmp_path):
+    """Coalescing key must include the cache root, or a new cache waits on a wedged scan."""
+    import storage.studio_db as studio_db
+    import utils.hf_cache_settings as hf_cache_settings
+
+    wedged = threading.Event()
+    cache_home = [tmp_path / "wedgedvol"]
+    scanned = []
+
+    monkeypatch.setattr(hf_cache_settings, "_EXPLICIT_CACHE_ENV", {})
+    monkeypatch.setattr(
+        studio_db,
+        "get_app_setting",
+        lambda key, default = None: (
+            str(cache_home[0]) if key == hf_cache_settings.CACHE_HOME_SETTING_KEY else default
+        ),
+    )
+
+    def scan(repo_id, root = None):
+        scanned.append(str(root))
+        if "wedgedvol" in str(root):
+            wedged.wait(5)
+        return None
+
+    monkeypatch.setattr(GV, "select_gguf_cache_snapshot", scan)
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+    monkeypatch.setattr(GV, "list_local_gguf_variants", lambda _p: ([], False))
+    monkeypatch.setattr(GV, "_snapshot_scope_for_request", lambda *a, **k: None)
+
+    async def drive():
+        stuck = asyncio.ensure_future(GV.get_gguf_variants_answer("org/repo", offline = True))
+        await asyncio.sleep(0.2)
+        cache_home[0] = tmp_path / "healthyvol"
+        second = asyncio.ensure_future(GV.get_gguf_variants_answer("org/repo", offline = True))
+        done, _ = await asyncio.wait({second}, timeout = 1.5)
+        # Unwedge the old scan or asyncio.run's executor shutdown joins its thread and stalls.
+        wedged.set()
+        for task in (stuck, second):
+            task.cancel()
+        return bool(done)
+
+    try:
+        answered = asyncio.run(drive())
+    finally:
+        wedged.set()
+
+    assert any("wedgedvol" in root for root in scanned), scanned
+    assert answered, "the new request waited on the scan stuck against the old cache"
+    assert any("healthyvol" in root for root in scanned), scanned
+
+
+def test_gguf_variants_route_carries_local_resolution(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "models" / "qwen").mkdir(parents = True)
+    (tmp_path / "models" / "qwen" / "q-Q4_K_M.gguf").write_bytes(b"GGUF")
+
+    result = asyncio.run(
+        models_route.get_gguf_variants(
+            repo_id = "models/qwen", hf_token = None, current_subject = "test-user"
+        )
+    )
+    assert result.resolved_locally is True
+    assert result.dependencies_resolved is False
+    assert [v.quant for v in result.variants] == ["Q4_K_M"]
+
+
+def _write_cached_gguf(
+    hub_cache: Path,
+    repo_id: str,
+    filename: str,
+    mtime: float | None = None,
+    revision: str = "rev",
+    size: int = 36,
+) -> Path:
+    import os
+
+    repo_dir = hub_cache / ("models--" + repo_id.replace("/", "--"))
+    snapshot = repo_dir / "snapshots" / revision
+    snapshot.mkdir(parents = True, exist_ok = True)
+    (snapshot / filename).write_bytes(b"GGUF" + b"\0" * (size - 4))
+    if mtime is not None:
+        os.utime(snapshot, (mtime, mtime))
+    return repo_dir
+
+
+def _pin_caches(monkeypatch, active: Path, roots: list[Path]) -> None:
+    import utils.hf_cache_settings as hf_cache_settings
+    from hub.utils import hf_cache_state
+
+    monkeypatch.setattr(
+        hf_cache_settings,
+        "get_hf_cache_paths",
+        lambda: SimpleNamespace(
+            hf_home = active.parent,
+            hub_cache = active,
+            xet_cache = active.parent / "xet",
+            source = "test",
+        ),
+    )
+    monkeypatch.setattr(hf_cache_state, "hf_cache_roots", lambda **kw: list(roots))
+
+
+def _unreachable_hub(monkeypatch) -> None:
+    import huggingface_hub
+    def _boom(self, *args, **kwargs):
+        raise OSError("hub unreachable")
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "model_info", _boom)
+
+
+def test_failed_hub_lists_the_selected_cache_not_another_one(monkeypatch, tmp_path):
+    active = tmp_path / "active" / "hub"
+    selected = tmp_path / "selected" / "hub"
+    active.mkdir(parents = True)
+    selected.mkdir(parents = True)
+    _write_cached_gguf(active, "org/repo", "m-Q4_K_M.gguf", mtime = 2_000_000_000)
+    selected_repo = _write_cached_gguf(selected, "org/repo", "m-Q8_0.gguf", mtime = 1_000_000_000)
+
+    _pin_caches(monkeypatch, active, [active, selected])
+    _unreachable_hub(monkeypatch)
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+
+    context_calls = []
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((str(model), is_local)) or 4096,
+    )
+
+    response = _variants(local_path = str(selected_repo))
+    assert sorted(v.quant for v in response.variants) == ["Q8_0"]
+    assert context_calls == [(str(selected_repo / "snapshots" / "rev"), True)]
+
+
+def test_an_unreadable_cache_root_is_skipped_not_fatal(tmp_path):
+    from hub.utils.gguf import iter_hf_cache_snapshots, list_gguf_variants_from_hf_cache
+
+    blocked_root = tmp_path / "blocked" / "hub"
+    readable_root = tmp_path / "readable" / "hub"
+    blocked_root.mkdir(parents = True)
+    readable_root.mkdir(parents = True)
+    blocked_repo = _write_cached_gguf(blocked_root, "org/repo", "m-Q4_K_M.gguf")
+    _write_cached_gguf(readable_root, "org/repo", "m-Q8_0.gguf")
+
+    blocked_repo.chmod(0o000)
+    try:
+        try:
+            (blocked_repo / "snapshots").is_dir()
+        except OSError:
+            pass
+        else:
+            pytest.skip("filesystem does not enforce the permission (root?)")
+
+        assert list(iter_hf_cache_snapshots("org/repo", root = blocked_root)) == []
+        assert list_gguf_variants_from_hf_cache("org/repo", root = blocked_root) is None
+
+        readable = list(iter_hf_cache_snapshots("org/repo", root = readable_root))
+        assert len(readable) == 1
+        listed = list_gguf_variants_from_hf_cache("org/repo", root = readable_root)
+        assert listed is not None
+        assert [v.quant for v in listed[0]] == ["Q8_0"]
+    finally:
+        blocked_repo.chmod(0o755)
+
+
+def test_another_caches_quant_is_offered_as_a_download_not_as_downloaded(monkeypatch, tmp_path):
+    pinned_root = tmp_path / "pinned" / "hub"
+    other_root = tmp_path / "other" / "hub"
+    pinned_root.mkdir(parents = True)
+    other_root.mkdir(parents = True)
+    pinned_repo = pinned_root / "models--org--repo"
+    (pinned_repo / "snapshots" / "rev").mkdir(parents = True)
+    _write_cached_gguf(other_root, "org/repo", "m-Q8_0.gguf")
+
+    _pin_caches(monkeypatch, pinned_root, [pinned_root, other_root])
+    _unreachable_hub(monkeypatch)
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: None
+    )
+
+    response = _variants(local_path = str(pinned_repo))
+    assert [v.quant for v in response.variants] == ["Q8_0"]
+    assert [v.downloaded for v in response.variants] == [False]
+
+
+def test_context_follows_the_answering_revision_not_a_sibling(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir(parents = True)
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+
+    _pin_caches(monkeypatch, hub_cache, [hub_cache])
+    _unreachable_hub(monkeypatch)
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+
+    context_calls = []
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((str(model), is_local)) or 4096,
+    )
+
+    response = _variants(local_path = str(repo_dir))
+    assert [v.quant for v in response.variants] == ["Q8_0"]
+    assert context_calls == [(str(repo_dir / "snapshots" / "newer"), True)]
+
+
+def _point_ref_at(repo_dir: Path, revision: str) -> None:
+    refs = repo_dir / "refs"
+    refs.mkdir(parents = True, exist_ok = True)
+    (refs / "main").write_text(revision)
+
+
+def _cached_repo_variants(
+    monkeypatch,
+    hub_cache,
+    repo_dir,
+    *,
+    local_path = None,
+    active = None,
+    prefer_local_cache = True,
+):
+    _pin_caches(monkeypatch, active or hub_cache, [active, hub_cache] if active else [hub_cache])
+    _unreachable_hub(monkeypatch)
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: None
+    )
+    return asyncio.run(
+        models_route.get_gguf_variants(
+            repo_id = "org/repo",
+            prefer_local_cache = prefer_local_cache,
+            local_path = str(local_path or repo_dir),
+            hf_token = None,
+            current_subject = "test-user",
+        )
+    )
+
+
+def test_a_quant_only_an_older_revision_holds_is_still_listed(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    assert [v.quant for v in response.variants] == ["Q8_0", "Q4_K_M"]
+    assert all(v.downloaded for v in response.variants)
+
+
+def test_merged_unlabelled_quants_are_told_apart(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "foo.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "bar.gguf", mtime = 2_000_000_000, revision = "newer")
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    assert sorted(v.quant for v in response.variants) == ["bar", "foo"]
+    labels = [v.display_label for v in response.variants]
+    assert labels == ["GGUF \u00b7 bar.gguf", "GGUF \u00b7 foo.gguf"]
+
+
+def test_a_quant_cached_twice_is_listed_once(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M.gguf",
+        mtime = 1_000_000_000,
+        revision = "older",
+        size = 128,
+    )
+    _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M.gguf",
+        mtime = 2_000_000_000,
+        revision = "newer",
+        size = 64,
+    )
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    assert [v.quant for v in response.variants] == ["Q4_K_M"]
+    assert response.variants[0].size_bytes == 64
+
+
+def test_a_sibling_revisions_torn_quant_is_listed_but_not_ready(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M-00001-of-00002.gguf",
+        mtime = 1_000_000_000,
+        revision = "older",
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    by_quant = {v.quant: v for v in response.variants}
+    assert set(by_quant) == {"Q8_0", "Q4_K_M"}
+    assert by_quant["Q8_0"].downloaded is True
+    assert by_quant["Q4_K_M"].downloaded is False
+
+
+def test_a_whole_sibling_copy_replaces_a_torn_one(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+    _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M-00001-of-00002.gguf",
+        mtime = 2_000_000_000,
+        revision = "newer",
+    )
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    by_quant = {v.quant: v for v in response.variants}
+    assert by_quant["Q4_K_M"].downloaded is True
+    assert by_quant["Q4_K_M"].filename == "m-Q4_K_M.gguf"
+
+
+def test_a_projector_alone_in_a_sibling_does_not_claim_vision(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer"
+    )
+    _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M-00001-of-00002.gguf",
+        mtime = 2_000_000_000,
+        revision = "newer",
+    )
+    _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M-00001-of-00002.gguf",
+        mtime = 1_000_000_000,
+        revision = "older",
+    )
+    _write_cached_gguf(
+        hub_cache, "org/repo", "mmproj-F16.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    assert response.has_vision is False
+
+
+def test_a_merged_rows_projector_still_flags_vision(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer"
+    )
+    _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(
+        hub_cache, "org/repo", "mmproj-F16.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    assert [v.quant for v in response.variants] == ["Q8_0", "Q4_K_M"]
+    assert response.has_vision is True
+
+
+def test_a_replaced_row_does_not_keep_its_donors_vision(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 3_000_000_000, revision = "newest"
+    )
+    _write_cached_gguf(
+        hub_cache,
+        "org/repo",
+        "m-Q4_K_M-00001-of-00002.gguf",
+        mtime = 2_000_000_000,
+        revision = "middle",
+    )
+    _write_cached_gguf(
+        hub_cache, "org/repo", "mmproj-F16.gguf", mtime = 2_000_000_000, revision = "middle"
+    )
+    _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "oldest"
+    )
+    _point_ref_at(repo_dir, "newest")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir)
+
+    by_quant = {v.quant: v for v in response.variants}
+    assert by_quant["Q4_K_M"].downloaded is True
+    assert response.has_vision is False
+
+
+def test_the_unreachable_hub_fallback_also_unions(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, hub_cache, repo_dir, prefer_local_cache = False)
+
+    assert [v.quant for v in response.variants] == ["Q8_0", "Q4_K_M"]
+
+
+def test_a_repo_outside_the_active_cache_gains_no_siblings(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    other = tmp_path / "other"
+    active.mkdir()
+    other.mkdir()
+    repo_dir = _write_cached_gguf(
+        other, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(other, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(monkeypatch, other, repo_dir, active = active)
+
+    assert [v.quant for v in response.variants] == ["Q8_0"]
+
+
+def test_a_row_pinned_to_one_revision_gains_no_siblings(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir()
+    repo_dir = _write_cached_gguf(
+        hub_cache, "org/repo", "m-Q4_K_M.gguf", mtime = 1_000_000_000, revision = "older"
+    )
+    _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf", mtime = 2_000_000_000, revision = "newer")
+    _point_ref_at(repo_dir, "newer")
+
+    response = _cached_repo_variants(
+        monkeypatch, hub_cache, repo_dir, local_path = repo_dir / "snapshots" / "newer"
+    )
+
+    assert [v.quant for v in response.variants] == ["Q8_0"]
+
+
+def test_a_case_variant_repo_dir_still_names_its_snapshot(monkeypatch, tmp_path):
+    hub_cache = tmp_path / "hub"
+    hub_cache.mkdir(parents = True)
+    repo_dir = _write_cached_gguf(hub_cache, "org/repo", "m-Q8_0.gguf")
+
+    _pin_caches(monkeypatch, hub_cache, [hub_cache])
+    _unreachable_hub(monkeypatch)
+    monkeypatch.setattr(GV, "list_partial_gguf_variants_from_state", lambda *a, **k: None)
+
+    context_calls = []
+    monkeypatch.setattr(
+        models_route,
+        "_read_native_context_length",
+        lambda model, *, is_local: context_calls.append((str(model), is_local)) or 4096,
+    )
+
+    response = asyncio.run(
+        models_route.get_gguf_variants(
+            repo_id = "org/Repo",
+            hf_token = None,
+            current_subject = "test-user",
+        )
+    )
+    assert [v.quant for v in response.variants] == ["Q8_0"]
+    assert context_calls == [(str(repo_dir / "snapshots" / "rev"), True)]
+
+
+def test_a_download_scope_is_not_listed_as_a_quant(monkeypatch, tmp_path):
+    repo_dir = tmp_path / "models--org--repo"
+    (repo_dir / "snapshots" / "rev").mkdir(parents = True)
+
+    monkeypatch.setattr(
+        GV,
+        "select_gguf_cache_snapshot",
+        lambda repo_id, root = None: (
+            [
+                SimpleNamespace(
+                    filename = "m-Q4_K_S.gguf",
+                    quant = "Q4_K_S",
+                    display_label = None,
+                    size_bytes = 10,
+                )
+            ],
+            False,
+            {"q4_k_s"},
+            repo_dir / "snapshots" / "rev",
+        ),
+    )
+    monkeypatch.setattr(
+        GV,
+        "list_partial_gguf_variants_from_state",
+        lambda *a, **k: (
+            [
+                SimpleNamespace(
+                    filename = "m-Q4_K_S.gguf",
+                    quant = "@diffusion",
+                    display_label = None,
+                    size_bytes = 10,
+                    download_size_bytes = 10,
+                ),
+                SimpleNamespace(
+                    filename = "m-Q6_K.gguf",
+                    quant = "Q6_K",
+                    display_label = None,
+                    size_bytes = 20,
+                    download_size_bytes = 20,
+                ),
+            ],
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: None
+    )
+
+    response = _variants(offline = True, local_path = str(repo_dir))
+    quants = [v.quant for v in response.variants]
+    assert "@diffusion" not in quants
+    assert quants == ["Q4_K_S", "Q6_K"]
+    filenames = [v.filename for v in response.variants]
+    assert len(filenames) == len(set(filenames))
+
+
+def test_a_scope_alone_in_state_is_not_an_answer(monkeypatch, tmp_path):
+    """A scope alone must make the state fallback decline, or it rebuilds a never-on-disk file."""
+    repo_dir = tmp_path / "models--org--repo"
+    (repo_dir / "snapshots" / "rev").mkdir(parents = True)
+
+    monkeypatch.setattr(GV, "select_gguf_cache_snapshot", lambda repo_id, root = None: None)
+    monkeypatch.setattr(
+        GV,
+        "list_partial_gguf_variants_from_state",
+        lambda *a, **k: (
+            [
+                SimpleNamespace(
+                    filename = "@diffusion.gguf",
+                    quant = "@diffusion",
+                    display_label = None,
+                    size_bytes = 0,
+                    download_size_bytes = 0,
+                )
+            ],
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: None
+    )
+
+    response = _variants(offline = True, local_path = str(repo_dir))
+    assert response.variants == []
+
+
+def test_a_cancelled_quant_beside_a_scope_still_answers_from_state(monkeypatch, tmp_path):
+    repo_dir = tmp_path / "models--org--repo"
+    (repo_dir / "snapshots" / "rev").mkdir(parents = True)
+
+    monkeypatch.setattr(GV, "select_gguf_cache_snapshot", lambda repo_id, root = None: None)
+    monkeypatch.setattr(
+        GV,
+        "list_partial_gguf_variants_from_state",
+        lambda *a, **k: (
+            [
+                SimpleNamespace(
+                    filename = "m-Q6_K.gguf",
+                    quant = "Q6_K",
+                    display_label = None,
+                    size_bytes = 20,
+                    download_size_bytes = 20,
+                ),
+                SimpleNamespace(
+                    filename = "@diffusion.gguf",
+                    quant = "@diffusion",
+                    display_label = None,
+                    size_bytes = 0,
+                    download_size_bytes = 0,
+                ),
+            ],
+            False,
+        ),
+    )
+    monkeypatch.setattr(
+        models_route, "_read_native_context_length", lambda model, *, is_local: None
+    )
+
+    response = _variants(offline = True, local_path = str(repo_dir))
+    assert [(v.quant, v.partial) for v in response.variants] == [("Q6_K", True)]
+
+
+def test_a_standalone_h3_denoiser_gguf_is_recognised_by_its_filename():
+    """H3 GGUFs carry no metadata keys, so the filename prefix identifies them."""
+    for name in (
+        "minimax_h3_fl2va-Q4_K_M.gguf",
+        "minimax_h3_ref2va-Q8_0.gguf",
+        "/home/me/models/h3/minimax_h3_fl2va-Q4_K_M.gguf",
+    ):
+        assert models_route._arch_to_task(None, (name,)) == models_route._VIDEO_GEN_TASK, name
+
+    for name in ("qwen3vl-Q8_0.gguf", "minimax_h3_notes.txt", "llama-Q4_K_M.gguf"):
+        assert models_route._arch_to_task(None, (name,)) is None, name
+
+
+def _arch_gguf(path: Path, architecture: str) -> Path:
+    import struct
+
+    def string(value: str) -> bytes:
+        data = value.encode()
+        return struct.pack("<Q", len(data)) + data
+
+    path.parent.mkdir(parents = True, exist_ok = True)
+    metadata = string("general.architecture") + struct.pack("<I", 8) + string(architecture)
+    path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, 1) + metadata)
+    return path
+
+
+def _both_walk_orders(root: Path, monkeypatch, classify):
+    paths = sorted(root.rglob("*.gguf"))
+    answers = []
+    for order in (paths, list(reversed(paths))):
+        monkeypatch.setattr(
+            _classification, "_iter_gguf_paths", lambda _root, deadline = None, _o = order: iter(_o)
+        )
+        answers.append(classify())
+    return answers
+
+
+def test_a_mixed_gguf_repo_classifies_the_same_in_either_walk_order(tmp_path, monkeypatch):
+    repo_dir = tmp_path / "models--BlackStone-Yu--Z-Image-Turbo-GGUF"
+    _arch_gguf(repo_dir / "Qwen3-4B-UD-Q6_K_XL.gguf", "qwen3")
+    _arch_gguf(repo_dir / "z_image_turbo-Q6_K.gguf", "lumina2")
+    repo_info = SimpleNamespace(repo_id = "BlackStone-Yu/Z-Image-Turbo-GGUF", repo_path = str(repo_dir))
+
+    answers = _both_walk_orders(
+        repo_dir, monkeypatch, lambda: models_route._repo_gguf_task(repo_info)
+    )
+    assert answers == ["text-to-image", "text-to-image"], answers
+
+
+@pytest.mark.parametrize("active_copy", [False, True], ids = ["pinned", "bare-repo-id"])
+def test_cached_gguf_task_comes_from_the_snapshot_the_row_loads(monkeypatch, tmp_path, active_copy):
+    active = tmp_path / "active"
+    cache_root = active if active_copy else tmp_path / "legacy"
+    repo_dir = cache_root / "models--Org--Mixed-History-GGUF"
+    historical = repo_dir / "snapshots" / "historical"
+    selected = repo_dir / "snapshots" / "selected"
+    diffusion = _arch_gguf(historical / "flux1-dev-Q4_K_M.gguf", "flux")
+    text = _arch_gguf(selected / "model-Q4_K_M.gguf", "llama")
+    os.utime(historical, (1_000_000, 1_000_000))
+    os.utime(selected, (2_000_000, 2_000_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("selected")
+
+    repo_info = _repo(
+        "Org/Mixed-History-GGUF",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [_file(diffusion.name, diffusion.stat().st_size)],
+                snapshot_path = historical,
+            ),
+            SimpleNamespace(
+                files = [_file(text.name, text.stat().st_size)],
+                snapshot_path = selected,
+            ),
+        ],
+    )
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    assert models_route._repo_gguf_task(repo_info) == "text-to-image"
+    [row] = models_route.cached_gguf_rows([SimpleNamespace(repos = [repo_info])])
+
+    assert row["task"] == "text-generation"
+    if active_copy:
+        assert "load_id" not in row
+    else:
+        assert row["load_id"] == str(selected)
+
+
+@pytest.mark.parametrize("variant", ["SFT", "Base"])
+def test_cached_moss_gguf_is_listed_for_images(monkeypatch, tmp_path, variant):
+    from core.inference import diffusion_engine_router as router
+    from hub.services.models import cache_inventory
+
+    monkeypatch.setattr(router, "family_buildable_here", lambda fam, **kw: fam.name == "moss-image")
+    active = tmp_path / "hub"
+    repo_id = f"unsloth/MOSS-Image-{variant}-GGUF"
+    repo_dir = active / ("models--" + repo_id.replace("/", "--"))
+    snapshot = repo_dir / "snapshots" / "main-rev"
+    model = _arch_gguf(snapshot / f"MOSS-Image-{variant}-UD-Q4_K_XL.gguf", "moss_image")
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("main-rev")
+    repo = _snapshot_repo(repo_id, repo_dir, snapshot, [_file(model.name, model.stat().st_size)])
+    [row] = cache_inventory._scan_cached_gguf(
+        cache_scans = [SimpleNamespace(repos = [repo])], active_hub_cache = active
+    )
+    assert row["repo_id"] == repo_id
+    assert row["task"] == "text-to-image"
+    assert row["partial"] is False
+
+
+@pytest.mark.parametrize(
+    ("arch", "family"), [("moss_image", "moss-image"), ("krea2", "krea-2"), ("llama", None)]
+)
+def test_renamed_local_gguf_loads_as_the_family_its_arch_names(tmp_path, arch, family):
+    from core.inference.diffusion_families import detect_family_for_pick
+
+    model = _arch_gguf(tmp_path / "custom" / "renamed-Q4_K_M.gguf", arch)
+    assert getattr(detect_family_for_pick(str(model)), "name", None) == family
+    assert getattr(detect_family_for_pick(str(model.parent), model.name), "name", None) == family
+
+
+_KLEIN, _WAN = "flux-2-klein-4b-Q4_K_M.gguf", "Wan2.2-TI2V-5B-Q4_K_M.gguf"
+_IMAGE, _VIDEO = "text-to-image", "text-to-video"
+_EXPERTS = [(f"Wan2.2-T2V-A14B-{noise}Noise-Q4_K_M.gguf", "wan") for noise in ("High", "Low")]
+_SPLIT = [(f"flux-2-klein-4b-Q8_0-0000{i}-of-00002.gguf", "flux") for i in (1, 2)]
+
+
+@pytest.mark.parametrize(
+    "place, recursive",
+    [("models/unet/GGUF", False), ("diffusion_models/GGUF", False), ("a/b/mix", True)],
+)
+@pytest.mark.parametrize(
+    "files, want",
+    [
+        ([(_KLEIN, "flux"), (_WAN, "wan")], {_KLEIN: _IMAGE, _WAN: _VIDEO}),
+        (
+            [(_KLEIN, "flux"), ("z-image-turbo-Q8_0.gguf", "lumina2")],
+            {_KLEIN: _IMAGE, "z-image-turbo-Q8_0.gguf": _IMAGE},
+        ),
+        ([*_SPLIT, (_WAN, "wan")], {_SPLIT[0][0]: _IMAGE, _WAN: _VIDEO}),
+        # One model stays one row: two sizes, a split file, its encoder or VAE, two experts.
+        ([(_KLEIN, "flux"), ("flux-2-klein-4b-Q8_0.gguf", "flux")], {"": _IMAGE}),
+        (_SPLIT, {"": _IMAGE}),
+        (
+            [(_KLEIN, "flux"), ("Qwen3-4B-Q4_K_M.gguf", "qwen3"), ("flux2-vae.gguf", "pig")],
+            {"": _IMAGE},
+        ),
+        (_EXPERTS, {"": _VIDEO}),
+    ],
+)
+def test_a_folder_with_files_of_two_models_lists_each(
+    tmp_path, monkeypatch, place, recursive, files, want
+):
+    import asyncio
+
+    from hub.services.models import local_inventory as inventory
+
+    root = tmp_path / "my-models"
+    folder = root / place
+    if not recursive:
+        (folder.parent.parent / "vae").mkdir(parents = True)
+    for name, arch in files:
+        _arch_gguf(folder / name, arch)
+    added = [{"id": 1, "path": str(root), "recursive": recursive}]
+    monkeypatch.setattr(inventory, "list_scan_folders", lambda: added)
+    hub, none = tmp_path / "hub", tmp_path / "none"
+    hub.mkdir()
+    sources = inventory._LocalInventorySources(hub, none, none, (), (), (), (), ())
+    response = asyncio.run(inventory.list_local_models_response(str(hub), sources = sources))
+    assert {
+        "" if Path(row.path) == folder else Path(row.path).name: row.task for row in response.models
+    } == want
+
+
+def _loose_checkpoint(path: Path, *keys: str) -> None:
+    header = json.dumps(
+        {
+            key: {"dtype": "F32", "shape": [1], "data_offsets": [i * 4, i * 4 + 4]}
+            for i, key in enumerate(keys)
+        }
+    ).encode()
+    path.parent.mkdir(parents = True, exist_ok = True)
+    path.write_bytes(struct.pack("<Q", len(header)) + header + bytes(4 * len(keys)))
+
+
+_LLAMA, _ST_KLEIN, _ST_Z = (
+    "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+    "flux-2-klein-4b.safetensors",
+    "z_image_turbo.safetensors",
+)
+_DIT, _VAE = "double_blocks.0.img_attn.qkv.weight", "decoder.conv_in.weight"
+_LORA = "lora_unet_double_blocks_0.lora_down.weight"
+
+
+@pytest.mark.parametrize(
+    "place, recursive", [("mix", False), ("publisher/mix", False), ("a/b/mix", True)]
+)
+@pytest.mark.parametrize(
+    "files, want",
+    [
+        ({_ST_KLEIN: _DIT, _ST_Z: _DIT}, {_ST_KLEIN: _IMAGE, _ST_Z: _IMAGE}),
+        ({_ST_KLEIN: _DIT, _WAN: "wan"}, {_ST_KLEIN: _IMAGE, "": _VIDEO}),
+        (
+            {_ST_KLEIN: _DIT, _ST_Z: _DIT, "flux2-vae.safetensors": _VAE},
+            {_ST_KLEIN: _IMAGE, _ST_Z: _IMAGE},
+        ),
+        (
+            {_ST_KLEIN: _DIT, _ST_Z: _DIT, "style.safetensors": _LORA},
+            {_ST_KLEIN: _IMAGE, _ST_Z: _IMAGE},
+        ),
+        ({_ST_KLEIN: _DIT}, {"": _IMAGE}),
+        ({"flux2-vae.safetensors": _VAE, "style.safetensors": _LORA}, {}),
+    ],
+)
+def test_a_subfolder_lists_each_of_its_safetensors_models(
+    tmp_path, monkeypatch, place, recursive, files, want
+):
+    folder = tmp_path / "my-models" / place
+    for name, kind in files.items():
+        if name.endswith(".gguf"):
+            _arch_gguf(folder / name, kind)
+        else:
+            _loose_checkpoint(folder / name, kind)
+    assert _listed_from(tmp_path, monkeypatch, folder, recursive) == want
+
+
+@pytest.mark.parametrize(
+    "beside, arch, own_row",
+    [
+        (_LLAMA, "llama", True),
+        ("Qwen3-14B-Q4_K_M.gguf", "qwen3", True),
+        ("Qwen3-4B-Q4_K_M.gguf", "qwen3", False),
+        ("gemma-3-12b-it-qat-UD-Q4_K_XL.gguf", "gemma3", False),
+        ("umt5-xxl-encoder-Q8_0.gguf", "t5encoder", False),
+        ("flux2-vae.gguf", "pig", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "media, media_arch, task", [(_KLEIN, "flux", _IMAGE), (_WAN, "wan", _VIDEO)]
+)
+def test_a_chat_model_beside_one_media_model_has_its_own_row(
+    tmp_path, monkeypatch, beside, arch, own_row, media, media_arch, task
+):
+    folder = tmp_path / "my-models" / "a" / "b" / "mix"
+    _arch_gguf(folder / media, media_arch)
+    _arch_gguf(folder / beside, arch)
+    want = {media: task, beside: "text-generation"} if own_row else {"": task}
+    assert _listed_from(tmp_path, monkeypatch, folder, True) == want
+
+
+@pytest.mark.parametrize(
+    "files, want",
+    [
+        ({_ST_KLEIN: _DIT, _ST_Z: _DIT}, {_ST_KLEIN: _IMAGE, _ST_Z: _IMAGE}),
+        ({_ST_KLEIN: _DIT, _WAN: "wan"}, {_ST_KLEIN: _IMAGE, "": _VIDEO}),
+        ({_ST_KLEIN: _DIT}, {"": _IMAGE}),
+        ({_KLEIN: "flux", _WAN: "wan"}, {_KLEIN: _IMAGE, _WAN: _VIDEO}),
+        ({_KLEIN: "flux", _LLAMA: "llama"}, {_KLEIN: _IMAGE, _LLAMA: "text-generation"}),
+        ({_KLEIN: "flux", "Qwen3-4B-Q4_K_M.gguf": "qwen3"}, {"": _IMAGE}),
+        ({_LLAMA: "llama", "Qwen3-14B-Q4_K_M.gguf": "qwen3"}, {"": "text-generation"}),
+    ],
+)
+def test_a_subfolder_of_the_models_directory_lists_each_model(tmp_path, monkeypatch, files, want):
+    folder = tmp_path / "models" / "mix"
+    for name, kind in files.items():
+        (_arch_gguf if name.endswith(".gguf") else _loose_checkpoint)(folder / name, kind)
+    assert _listed_from(tmp_path, monkeypatch, folder, False, tmp_path / "models") == want
+
+
+def test_deleting_one_of_two_safetensors_models_keeps_the_other(tmp_path, monkeypatch):
+    from hub.services.models import local_inventory as inventory, local_model_actions
+
+    folder = tmp_path / "models" / "mix"
+    for name in (_ST_KLEIN, _ST_Z):
+        _loose_checkpoint(folder / name, _DIT)
+    listed = _listed_from(tmp_path, monkeypatch, folder, False, tmp_path / "models")
+    assert set(listed) == {_ST_KLEIN, _ST_Z}
+    none = tmp_path / "none"
+    sources = inventory._LocalInventorySources(tmp_path / "hub", none, none, (), (), (), (), ())
+    monkeypatch.setattr(inventory, "_local_inventory_sources", lambda: sources)
+    monkeypatch.setattr(
+        local_model_actions.account_access, "require_installation_owner", lambda: None
+    )
+    asyncio.run(local_model_actions.delete_local_model_response(str(folder / _ST_KLEIN)))
+    assert [path.name for path in folder.iterdir()] == [_ST_Z]
+
+
+def _listed_from(
+    tmp_path,
+    monkeypatch,
+    folder,
+    recursive,
+    models_dir = None,
+) -> dict:
+    from hub.services.models import local_inventory as inventory
+
+    added = (
+        []
+        if models_dir
+        else [{"id": 1, "path": str(tmp_path / "my-models"), "recursive": recursive}]
+    )
+    monkeypatch.setattr(inventory, "list_scan_folders", lambda: added)
+    if models_dir:
+        monkeypatch.setattr(inventory, "_resolve_allowed_models_dir", lambda *_a: models_dir)
+    hub, none = tmp_path / "hub", tmp_path / "none"
+    hub.mkdir()
+    sources = inventory._LocalInventorySources(hub, none, none, (), (), (), (), ())
+    response = asyncio.run(
+        inventory.list_local_models_response(str(models_dir or hub), sources = sources)
+    )
+    return {
+        "" if Path(row.path) == folder else Path(row.path).name: row.task for row in response.models
+    }
+
+
+def test_a_folder_of_several_models_stays_one_row_where_its_files_cannot_all_be_listed(
+    tmp_path, monkeypatch
+):
+    from hub.services.models import local_inventory as inventory
+
+    folder = tmp_path / "models" / "unet" / "GGUF"
+    (tmp_path / "models" / "vae").mkdir(parents = True)
+    for name, arch in ((_KLEIN, "flux"), (_WAN, "wan")):
+        _arch_gguf(folder / name, arch)
+    monkeypatch.setattr(inventory, "_MAX_MODELS_PER_CUSTOM_FOLDER", 4)
+    rows = inventory._scan_custom_folder(tmp_path)
+    assert folder in {Path(row.path) for row in rows}
+    monkeypatch.setattr(inventory, "_MAX_MODELS_PER_CUSTOM_FOLDER", 200)
+    rows = inventory._scan_custom_folder(tmp_path)
+    assert {Path(row.path).name for row in rows} == {_KLEIN, _WAN}
+
+
+def test_a_mixed_folder_whose_subfolders_pass_the_cap_stays_one_row(tmp_path, monkeypatch):
+    from hub.services.models import local_inventory as inventory
+
+    folder = tmp_path / "publisher" / "mix"
+    for name, arch in ((_KLEIN, "flux"), (_WAN, "wan")):
+        _arch_gguf(folder / name, arch)
+    for i in range(4):
+        _arch_gguf(folder / f"sub{i}" / f"model{i}-Q4_K_M.gguf", "flux")
+    monkeypatch.setattr(inventory, "_MAX_MODELS_PER_CUSTOM_FOLDER", 5)
+    assert [Path(row.path) for row in inventory._scan_custom_folder(tmp_path)] == [folder]
+
+
+def test_a_mixed_folder_past_the_entry_limit_stays_one_row(tmp_path, monkeypatch):
+    from hub.services.models import local_inventory as inventory
+
+    folder = tmp_path / "publisher" / "mix"
+    for name, arch in ((_KLEIN, "flux"), (_WAN, "wan"), ("z-image-turbo-Q8_0.gguf", "lumina2")):
+        _arch_gguf(folder / name, arch)
+    monkeypatch.setattr(inventory, "_MAX_CUSTOM_FOLDER_ENTRIES", 2)
+    assert [Path(row.path) for row in inventory._scan_custom_folder(tmp_path)] == [folder]
+
+
+@pytest.mark.parametrize("native", ["lm_dirs", "omlx_dirs"])
+@pytest.mark.parametrize(
+    "files",
+    [
+        [(_KLEIN, "flux"), (_WAN, "wan")],
+        [("Qwen3-4B-Q4_K_M.gguf", "qwen3"), ("gemma-3-4b-it-Q4_K_M.gguf", "gemma3")],
+    ],
+)
+def test_an_lm_studio_folder_added_by_hand_lists_a_mixed_repo_once(
+    tmp_path, monkeypatch, native, files
+):
+    import asyncio
+
+    from hub.services.models import local_inventory as inventory
+
+    root, hub, none = tmp_path / "models", tmp_path / "hub", tmp_path / "none"
+    hub.mkdir()
+    for name, arch in files:
+        _arch_gguf(root / "publisher" / "repo" / name, arch)
+    added = [{"id": 1, "path": str(root), "recursive": False}]
+    monkeypatch.setattr(inventory, "list_scan_folders", lambda: added)
+    sources = inventory._LocalInventorySources(hub, none, none, (), (), (), (), ())
+    sources = sources._replace(**{native: (root,)})
+    response = asyncio.run(inventory.list_local_models_response(str(hub), sources = sources))
+    assert [Path(row.path) for row in response.models] == [root / "publisher" / "repo"]
+
+
+def test_a_mixed_local_gguf_folder_classifies_the_same_in_either_walk_order(tmp_path, monkeypatch):
+    """An encoder answering first tags the folder text-generation, hiding it from Images."""
+    folder = tmp_path / "AI Models" / "flux-bundle"
+    _arch_gguf(folder / "t5xxl-Q8_0.gguf", "t5encoder")
+    _arch_gguf(folder / "flux1-dev-Q4_K_M.gguf", "flux")
+    model = SimpleNamespace(
+        path = str(folder),
+        id = str(folder),
+        model_id = None,
+        display_name = "flux-bundle",
+        model_format = "gguf",
+    )
+
+    answers = _both_walk_orders(folder, monkeypatch, lambda: models_route._local_model_task(model))
+    assert answers == ["text-to-image", "text-to-image"], answers
+
+
+def test_a_pure_text_gguf_folder_is_never_promoted_to_a_media_task(tmp_path, monkeypatch):
+    """Preferring media must not promote a text-only repo, or chat models land in Images (#8406)."""
+    repo_dir = tmp_path / "models--unsloth--DeepSeek-V4-Flash-0731-GGUF"
+    _arch_gguf(repo_dir / "DeepSeek-V4-Flash-0731-UD-Q4_K_XL.gguf", "deepseek4")
+    _arch_gguf(repo_dir / "dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf", "deepseek4")
+    repo_info = SimpleNamespace(
+        repo_id = "unsloth/DeepSeek-V4-Flash-0731-GGUF", repo_path = str(repo_dir)
+    )
+
+    answers = _both_walk_orders(
+        repo_dir, monkeypatch, lambda: models_route._repo_gguf_task(repo_info)
+    )
+    assert answers == ["text-generation", "text-generation"], answers
+
+
+def _saved_pipeline(root: Path, class_name: str) -> Path:
+    root.mkdir(parents = True, exist_ok = True)
+    manifest = {"_class_name": class_name, "transformer": ["diffusers", "Transformer2DModel"]}
+    (root / "model_index.json").write_text(json.dumps(manifest))
+    for component in ("transformer", "vae", "text_encoder"):
+        (root / component).mkdir(parents = True, exist_ok = True)
+        (root / component / "config.json").write_text("{}")
+        (root / component / "diffusion_pytorch_model.safetensors").write_bytes(b"w" * 2048)
+    return root
+
+
+def test_a_moved_image_pipeline_is_classified_from_its_saved_pipeline_class(tmp_path):
+    """Classified from model_index.json: a commit-hash snapshot name carries no family."""
+    snapshot = _saved_pipeline(
+        tmp_path / "N-AI-Models" / "0f3d1a2b4c5d6e7f8091a2b3c4d5e6f708192a3b", "FluxPipeline"
+    )
+    model = SimpleNamespace(
+        path = str(snapshot),
+        id = str(snapshot),
+        model_id = None,
+        display_name = snapshot.name,
+        model_format = None,
+    )
+    assert models_route._local_model_task(model) == "text-to-image"
+
+
+def test_a_moved_pipeline_that_names_no_known_family_is_still_not_tagged(tmp_path):
+    """Leave unknown families untagged: the Images load evicts chat before its 400."""
+    snapshot = _saved_pipeline(
+        tmp_path / "N-AI-Models" / "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d", "SomeOtherPipeline"
+    )
+    model = SimpleNamespace(
+        path = str(snapshot),
+        id = str(snapshot),
+        model_id = None,
+        display_name = snapshot.name,
+        model_format = None,
+    )
+    assert models_route._local_model_task(model) is None
+
+
+def test_a_moved_image_pipeline_the_picker_shows_is_one_the_loader_accepts(tmp_path):
+    from core.inference.diffusion import DiffusionBackend
+
+    backend = DiffusionBackend.__new__(DiffusionBackend)
+    cases = {
+        "0f3d1a2b4c5d6e7f8091a2b3c4d5e6f708192a3b": "FluxPipeline",
+        "my-image-model": "QwenImagePipeline",
+        "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d": "SomeOtherPipeline",
+    }
+    for name, class_name in cases.items():
+        snapshot = _saved_pipeline(tmp_path / "N-AI-Models" / name, class_name)
+        model = SimpleNamespace(
+            path = str(snapshot),
+            id = str(snapshot),
+            model_id = None,
+            display_name = snapshot.name,
+            model_format = None,
+        )
+        task = models_route._local_model_task(model)
+        try:
+            backend.validate_load_request(model.id)
+            loader_accepts = True
+        except (ValueError, FileNotFoundError, RuntimeError):
+            loader_accepts = False
+        assert (
+            task == "text-to-image"
+        ) == loader_accepts, f"{name}: picker task={task} but loader accepts={loader_accepts}"
+    layered = _saved_pipeline(tmp_path / "N-AI-Models" / "qwen-image-layered", "QwenImagePipeline")
+    layered_model = SimpleNamespace(
+        path = str(layered),
+        id = str(layered),
+        model_id = None,
+        display_name = layered.name,
+        model_format = None,
+    )
+    assert models_route._local_model_task(layered_model) is None
+    with pytest.raises(ValueError):
+        backend.validate_load_request(layered_model.id)
+
+
+def test_family_needles_recover_the_repo_id_from_the_hf_cache_directory(tmp_path):
+    snapshot = (
+        tmp_path
+        / "N-AI-Models"
+        / "models--black-forest-labs--FLUX.1-dev"
+        / "snapshots"
+        / "0f3d1a2b4c5d6e7f8091a2b3c4d5e6f708192a3b"
+    )
+    snapshot.mkdir(parents = True)
+    model = SimpleNamespace(
+        path = str(snapshot),
+        id = str(snapshot),
+        model_id = None,
+        display_name = snapshot.name,
+        model_format = None,
+    )
+    assert "black-forest-labs/FLUX.1-dev" in models_route._local_family_needles(model)
+
+    plain = tmp_path / "flux" / "my-checkpoint"
+    plain.mkdir(parents = True)
+    plain_model = SimpleNamespace(
+        path = str(plain),
+        id = str(plain),
+        model_id = None,
+        display_name = plain.name,
+        model_format = None,
+    )
+    assert set(models_route._local_family_needles(plain_model)) == {"my-checkpoint"}
+
+
+def test_only_the_first_shard_of_a_split_gguf_is_read_to_classify_a_repo(tmp_path, monkeypatch):
+    """llama.cpp puts the KV block only in shard 1, so later shards are not read."""
+    repo_dir = tmp_path / "models--unsloth--Big-GGUF"
+    _arch_gguf(repo_dir / "Big-Q4_K_M-00001-of-00003.gguf", "llama")
+    for index in ("00002", "00003"):
+        (repo_dir / f"Big-Q4_K_M-{index}-of-00003.gguf").write_bytes(b"not a gguf header")
+
+    read: list[str] = []
+    from hub.services.models import catalog_classification
+
+    real = catalog_classification._gguf_architecture
+    monkeypatch.setattr(
+        catalog_classification,
+        "_gguf_architecture",
+        lambda path: (read.append(Path(path).name), real(path))[1],
+    )
+    monkeypatch.setattr(
+        catalog_classification,
+        "_iter_gguf_paths",
+        lambda _root, deadline = None: iter(sorted(repo_dir.rglob("*.gguf"), reverse = True)),
+    )
+    repo_info = SimpleNamespace(repo_id = "unsloth/Big-GGUF", repo_path = str(repo_dir))
+
+    assert models_route._repo_gguf_task(repo_info) == "text-generation"
+    assert read == ["Big-Q4_K_M-00001-of-00003.gguf"], read
+
+
+def test_a_gguf_folder_walk_stops_on_its_budget_instead_of_holding_the_listing(tmp_path):
+    folder = tmp_path / "bundle"
+    _arch_gguf(folder / "model-Q4_K_M.gguf", "qwen3")
+
+    assert models_route._gguf_folder_task(folder, ("someone/model",)) == "text-generation"
+    spent = models_route._gguf_folder_task(
+        folder, ("someone/model",), deadline = time.monotonic() - 1
+    )
+    assert spent is None
+
+
+def test_a_slow_walk_cannot_hand_back_the_encoder_this_function_exists_to_avoid(
+    tmp_path, monkeypatch
+):
+    """Header reads need their own budget after the walk, or a slow walk answers text-generation."""
+    folder = tmp_path / "flux-bundle"
+    _arch_gguf(folder / "t5xxl-Q8_0.gguf", "t5encoder")
+    _arch_gguf(folder / "flux1-dev-Q4_K_M.gguf", "flux")
+    ordered = sorted(folder.rglob("*.gguf"))
+
+    def _slow_walk(_root, deadline = None):
+        time.sleep(models_route._TASK_CLASSIFY_WALK_SECONDS + 0.05)
+        return iter(ordered)
+
+    monkeypatch.setattr(_classification, "_iter_gguf_paths", _slow_walk)
+    assert models_route._gguf_folder_task(folder, ("someone/flux-bundle",)) == "text-to-image"
+
+
+def test_the_classify_order_is_the_same_wherever_the_folder_lives(tmp_path):
+    key = models_route._task_classify_sort_key
+    assert key(Path("/srv/models/Repo"), Path("/srv/models/Repo/a/b.gguf")) == key(
+        Path("/mnt/elsewhere/Repo"), Path("/mnt/elsewhere/Repo/a/b.gguf")
+    )
+    assert key(Path("/srv/Repo"), Path("/srv/Repo/sub/z_image-Q4.gguf"))[0] == "sub/z_image-q4.gguf"
+
+    first = tmp_path / "here" / "bundle"
+    second = tmp_path / "somewhere" / "else" / "deeper" / "bundle"
+    for folder in (first, second):
+        _arch_gguf(folder / "Qwen3-4B-UD-Q6_K_XL.gguf", "qwen3")
+        _arch_gguf(folder / "z_image_turbo-Q6_K.gguf", "lumina2")
+    hints = ("BlackStone-Yu/Z-Image-Turbo-GGUF",)
+    assert models_route._gguf_folder_task(first, hints) == models_route._gguf_folder_task(
+        second, hints
+    )
+
+
+def test_a_runnable_media_checkpoint_outranks_a_speech_gguf(tmp_path):
+    folder = tmp_path / "mixed-speech"
+    _arch_gguf(folder / "csm-1b-Q4_0.gguf", "llama-csm")
+    _arch_gguf(folder / "flux1-dev-Q4_K_M.gguf", "flux")
+    assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) == "text-to-image"
+
+    speech = tmp_path / "speech-only"
+    _arch_gguf(speech / "csm-1b-Q4_0.gguf", "llama-csm")
+    assert (
+        models_route._gguf_folder_task(speech, ("someone/csm-GGUF",)) == models_route._SPEECH_TASK
+    )
+
+
+def test_a_runnable_chat_checkpoint_outranks_a_speech_gguf(tmp_path):
+    """Speech ranks last: it must not hide a runnable chat GGUF beside it."""
+    folder = tmp_path / "mixed-chat-speech"
+    _arch_gguf(folder / "csm-1b-Q4_0.gguf", "llama-csm")
+    _arch_gguf(folder / "qwen3-8b-Q4_K_M.gguf", "llama")
+    assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) == "text-generation"
+
+    diffusion = tmp_path / "mixed-diffusion-speech"
+    _arch_gguf(diffusion / "csm-1b-Q4_0.gguf", "llama-csm")
+    _arch_gguf(diffusion / "sd3-Q4_0.gguf", "sd3")
+    assert (
+        models_route._gguf_folder_task(diffusion, ("someone/sd3-GGUF",))
+        == models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+
+
+def test_a_truncated_classification_never_answers_speech(tmp_path, monkeypatch):
+    folder = tmp_path / "mixed-chat-speech"
+    _arch_gguf(folder / "csm-1b-Q4_0.gguf", "llama-csm")
+    _arch_gguf(folder / "qwen3-8b-Q4_K_M.gguf", "llama")
+    assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) == "text-generation"
+
+    monkeypatch.setattr(_classification, "_TASK_CLASSIFY_READ_SECONDS", -1.0)
+    assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) is None
+    monkeypatch.undo()
+
+    def truncating(root, deadline = None):
+        yield folder / "csm-1b-Q4_0.gguf"
+        while deadline is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(_classification, "_iter_gguf_paths", truncating)
+    assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) is None
+    monkeypatch.undo()
+
+    capped = tmp_path / "capped"
+    for index in range(_classification._MAX_TASK_CLASSIFY_GGUFS + 4):
+        _arch_gguf(capped / f"aaa-{index:03d}-csm.gguf", "llama-csm")
+    _arch_gguf(capped / "zzz-qwen3-Q4_K_M.gguf", "llama")
+    assert models_route._gguf_folder_task(capped, ("someone/capped-GGUF",)) is None
+
+    speech = tmp_path / "speech-only"
+    _arch_gguf(speech / "csm-1b-Q4_0.gguf", "llama-csm")
+    assert (
+        models_route._gguf_folder_task(speech, ("someone/csm-GGUF",)) == models_route._SPEECH_TASK
+    )
+
+
+def test_a_folder_trimmed_exactly_back_to_the_cap_never_answers_speech(tmp_path):
+    """A trim landing exactly on the cap looks complete, so speech must not be answered."""
+    cap = _classification._MAX_TASK_CLASSIFY_GGUFS
+    for total in (2 * cap + 1, 3 * cap + 2):
+        folder = tmp_path / f"trimmed-{total}"
+        for index in range(total - 1):
+            _arch_gguf(folder / f"aaa-{index:04d}-csm.gguf", "llama-csm")
+        _arch_gguf(folder / "zzz-qwen3-Q4_K_M.gguf", "llama")
+        assert models_route._gguf_folder_task(folder, ("someone/trimmed-GGUF",)) is None, total
+
+
+def test_a_sibling_whose_header_will_not_read_keeps_speech_off_the_folder(tmp_path):
+    """An unreadable candidate might be the runnable one, so the folder is not complete."""
+    for label, write_sibling in (
+        ("truncated", lambda p: p.write_bytes(b"GGUF\x03\x00\x00\x00")),
+        ("empty", lambda p: p.write_bytes(b"")),
+        ("not-a-gguf", lambda p: p.write_bytes(b"just some bytes, no magic at all")),
+    ):
+        folder = tmp_path / f"unreadable-{label}"
+        _arch_gguf(folder / "aaa-csm.gguf", "llama-csm")
+        sibling = folder / "zzz-qwen3-Q4_K_M.gguf"
+        sibling.parent.mkdir(parents = True, exist_ok = True)
+        write_sibling(sibling)
+        assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) is None, label
+
+    readable = tmp_path / "readable"
+    _arch_gguf(readable / "aaa-csm.gguf", "llama-csm")
+    _arch_gguf(readable / "zzz-qwen3-Q4_K_M.gguf", "llama")
+    assert models_route._gguf_folder_task(readable, ("someone/mixed-GGUF",)) == "text-generation"
+
+    speech_only = tmp_path / "speech-only"
+    _arch_gguf(speech_only / "aaa-csm.gguf", "llama-csm")
+    _arch_gguf(speech_only / "bbb-csm.gguf", "llama-csm")
+    assert models_route._gguf_folder_task(speech_only, ("someone/csm-GGUF",)) == "text-to-speech"
+
+
+def test_speech_gguf_classification_preserves_decoder_provenance(tmp_path):
+    hints = ("unsloth/csm-1b-GGUF", "csm-1b-Q4_0.gguf", "sesame-csm", "text-to-speech")
+    assert models_route._arch_to_task("llama-csm") == models_route._SPEECH_TASK
+    for arch in (None, "", "llama", "qwen3", "flux"):
+        assert models_route._arch_to_task(arch, name_hints = hints) != models_route._SPEECH_TASK
+    assert models_route._arch_to_task("llama", name_hints = ("unsloth/orpheus-3b-0.1-ft-GGUF",)) == (
+        models_route._SPEECH_TASK
+    )
+    assert _classification._arch_to_audio_type("llama-csm", hints) == "csm"
+    assert (
+        _classification._arch_to_audio_type("llama", ("unsloth/orpheus-3b-0.1-ft-GGUF",)) == "snac"
+    )
+    snapshot = tmp_path / "snapshot"
+    _arch_gguf(snapshot / "orpheus-3b-q4.gguf", "llama")
+    repo = SimpleNamespace(repo_id = "community/orpheus-3b-GGUF", repo_path = snapshot)
+    assert _classification._repo_gguf_audio_type(repo, snapshot) == "snac"
+
+
+def test_a_buildable_denoiser_outranks_an_arch_the_backend_cannot_assemble(tmp_path):
+    """_UNSUPPORTED_DIFFUSION_TASK hides a row from the chat, Images and Video pickers."""
+    folder = tmp_path / "mixed"
+    _arch_gguf(folder / "aura-flow-Q4_0.gguf", "aura")
+    _arch_gguf(folder / "flux1-dev-Q4_K_M.gguf", "flux")
+    assert models_route._gguf_folder_task(folder, ("someone/mixed-GGUF",)) == "text-to-image"
+
+    video = tmp_path / "mixed-video"
+    _arch_gguf(video / "a-hidream-Q4_0.gguf", "hidream")
+    _arch_gguf(video / "z-ltx-video-Q4_0.gguf", "ltxv")
+    assert models_route._gguf_folder_task(video, ("someone/ltx-GGUF",)) == "text-to-video"
+
+    unbuildable = tmp_path / "unbuildable"
+    _arch_gguf(unbuildable / "sdxl-Q4_0.gguf", "sdxl")
+    _arch_gguf(unbuildable / "text-encoder-Q8_0.gguf", "t5encoder")
+    assert (
+        models_route._gguf_folder_task(unbuildable, ("someone/sdxl-GGUF",))
+        == models_route._UNSUPPORTED_DIFFUSION_TASK
+    )
+
+
+def test_a_pipeline_index_this_listing_cannot_read_leaves_the_model_untagged(tmp_path):
+    """Tag only when detection succeeds; a failed Images load evicts the chat model first."""
+    from core.inference.diffusion_families import pipeline_class_from_index
+
+    def read(directory):
+        return pipeline_class_from_index(str(directory))
+
+    bomb = tmp_path / "bomb"
+    bomb.mkdir()
+    (bomb / "model_index.json").write_text('{"a":' * 100_000, encoding = "utf-8")
+    assert read(bomb) is None
+
+    bom = tmp_path / "bom"
+    bom.mkdir()
+    (bom / "model_index.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"_class_name": "QwenImagePipeline"}).encode("utf-8")
+    )
+    assert read(bom) == "QwenImagePipeline"
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "model_index.json").write_text(
+        json.dumps({"_class_name": "FluxPipeline", "_name_or_path": "café"}),
+        encoding = "utf-8",
+    )
+    assert read(plain) == "FluxPipeline"
+
+
+def test_a_remote_code_pipeline_class_is_not_read_out_of_its_list_form(tmp_path):
+    from core.inference.diffusion_families import pipeline_class_from_index
+
+    root = tmp_path / "9f3c1a2b"
+    root.mkdir()
+    (root / "model_index.json").write_text(
+        json.dumps({"_class_name": ["my_custom_flux", "FluxPipeline"]}), encoding = "utf-8"
+    )
+    assert pipeline_class_from_index(str(root)) is None
+
+    (root / "model_index.json").write_text(
+        json.dumps({"_class_name": "FluxPipeline"}), encoding = "utf-8"
+    )
+    assert pipeline_class_from_index(str(root)) == "FluxPipeline"
+
+
+def test_a_trailing_shard_check_that_cannot_read_the_pattern_keeps_every_file(monkeypatch):
+    """Runs inside _gguf_folder_task's blanket except; a raise would unclassify every folder."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _no_model_config(name, *args, **kwargs):
+        if name == "utils.models.model_config":
+            raise ImportError("moved")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_model_config)
+    assert models_route._is_trailing_split_shard("Big-Q4_K_M-00002-of-00003.gguf") is False
+
+
+def test_a_pipelines_component_dirs_do_not_inherit_the_repo_id(tmp_path):
+    snapshot = tmp_path / "hub" / "models--black-forest-labs--FLUX.1-dev" / "snapshots" / ("a" * 40)
+    _saved_pipeline(snapshot, "FluxPipeline")
+
+    def _row(directory):
+        return SimpleNamespace(
+            path = str(directory),
+            id = str(directory),
+            model_id = None,
+            display_name = directory.name,
+            model_format = "diffusers",
+        )
+
+    assert "black-forest-labs/FLUX.1-dev" in models_route._local_family_needles(_row(snapshot))
+    assert models_route._local_model_task(_row(snapshot)) == "text-to-image"
+
+    for component in ("transformer", "vae", "text_encoder"):
+        row = _row(snapshot / component)
+        assert "black-forest-labs/FLUX.1-dev" not in models_route._local_family_needles(row)
+        assert models_route._local_is_diffusers(row) is False
+        assert models_route._local_model_task(row) is None
+
+    assert _hf_cache_snapshot_repo_id_ok(snapshot)
+
+
+def _hf_cache_snapshot_repo_id_ok(snapshot) -> bool:
+    decode = models_route._hf_cache_snapshot_repo_id
+    return (
+        decode(str(snapshot) + "/") == "black-forest-labs/FLUX.1-dev"
+        and decode(str(snapshot).replace("/", "\\")) == "black-forest-labs/FLUX.1-dev"
+        and decode(str(snapshot / "vae")) is None
+        and decode(None) is None
+        and decode("/plain/folder/model") is None
+    )
+
+
+def test_a_pipeline_index_outranks_a_family_keyword_in_an_ancestor_directory(tmp_path):
+    """A pipeline's model_index.json outranks family keywords in ancestor directory names."""
+    from core.inference import diffusion_families as families
+
+    checkpoint = tmp_path / "flux.1" / "checkpoint"
+    checkpoint.mkdir(parents = True)
+    (checkpoint / "model_index.json").write_text(
+        json.dumps({"_class_name": "QwenImagePipeline", "_diffusers_version": "0.39.0"})
+    )
+    path = str(checkpoint)
+
+    from_index = families.detect_family_by_pipeline_index(path)
+    assert from_index is not None
+    assert families.detect_family_for_pick(path) is from_index
+    assert families.detect_family(path, None) is not from_index
+
+
+def test_reading_the_index_first_leaves_remote_picks_and_overrides_alone(tmp_path):
+    from core.inference import diffusion_families as families
+
+    for repo_id in ("black-forest-labs/FLUX.1-dev", "Qwen/Qwen-Image"):
+        assert families.detect_family_for_pick(repo_id) is families.detect_family(repo_id, None)
+
+    checkpoint = tmp_path / "flux.1" / "checkpoint"
+    checkpoint.mkdir(parents = True)
+    (checkpoint / "model_index.json").write_text(json.dumps({"_class_name": "QwenImagePipeline"}))
+    assert families.detect_family_for_pick(str(checkpoint), override = "flux.1") is (
+        families.detect_family(str(checkpoint), "flux.1")
+    )
+    assert families.detect_family_for_pick(
+        str(tmp_path / "anon"), gguf_filename = "flux1-dev-Q4_K_M.gguf"
+    ) is families.detect_family("x/flux1-dev-Q4_K_M.gguf", None)
+
+
+def test_a_saved_inpaint_pipeline_is_not_tagged_as_its_base_family():
+    """An inpaint pipeline must not be tagged as its base family; it loads the wrong one."""
+    from core.inference import diffusion_families as families
+
+    for base in ("FluxPipeline", "QwenImagePipeline", "StableDiffusionXLPipeline"):
+        assert families.detect_family_by_pipeline_class(base) is not None, base
+
+    for variant in (
+        "StableDiffusionXLInpaintPipeline",
+        "StableDiffusionXLImg2ImgPipeline",
+        "FluxInpaintPipeline",
+        "FluxImg2ImgPipeline",
+    ):
+        assert families.detect_family_by_pipeline_class(variant) is None, variant
+
+
+def _listing_families():
+    from core.inference.diffusion_families import detect_family, family_probe_class
+    from core.inference.video_families import detect_video_family
+
+    z_image = detect_family("unsloth/Z-Image-Turbo")
+    h3 = detect_video_family("MiniMaxAI/MiniMax-H3")
+    assert z_image is not None and h3 is not None
+    assert family_probe_class(h3) == "MiniMaxH3Transformer3DModel"
+    return z_image, h3
+
+
+def test_the_listing_probe_reads_the_installed_version_instead_of_importing_diffusers(monkeypatch):
+    import importlib.metadata
+
+    from core.inference.diffusion_families import family_pipeline_available
+
+    z_image, h3 = _listing_families()
+    installed = ["0.39.0"]
+    monkeypatch.delitem(sys.modules, "diffusers", raising = False)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed[0])
+
+    assert family_pipeline_available(z_image) is True
+    assert (
+        family_pipeline_available(h3) is False
+    )  # 0.40.0 is the first release with its transformer
+    assert "diffusers" not in sys.modules, "the listing probe imported diffusers"
+
+    installed[0] = "0.40.0.dev0"
+    assert family_pipeline_available(h3) is True
+
+    installed[0] = "0.35.2"
+    assert family_pipeline_available(z_image) is False
+    assert "diffusers" not in sys.modules
+
+
+def test_the_listing_probe_fails_open_when_the_version_is_unknowable(monkeypatch):
+    import importlib.metadata
+
+    from core.inference.diffusion_families import family_pipeline_available
+
+    z_image, h3 = _listing_families()
+    monkeypatch.delitem(sys.modules, "diffusers", raising = False)
+
+    def _not_installed(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", _not_installed)
+    assert family_pipeline_available(z_image) is True
+    assert family_pipeline_available(h3) is True
+
+    # A None entry blocks importing diffusers.
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.30.0")
+    monkeypatch.setitem(sys.modules, "diffusers", None)
+    assert family_pipeline_available(z_image) is True
+    assert family_pipeline_available(h3) is True
+
+
+def test_the_listing_probe_still_judges_a_conventional_module_by_its_attributes(monkeypatch):
+    import importlib.metadata
+
+    from core.inference.diffusion_families import family_pipeline_available
+
+    z_image, h3 = _listing_families()
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0.40.0")
+    stub = types.ModuleType("diffusers")
+    stub.__version__ = "0.40.0"
+    monkeypatch.setitem(sys.modules, "diffusers", stub)
+
+    assert family_pipeline_available(z_image) is False
+    assert family_pipeline_available(h3) is False
+
+    stub.ZImagePipeline = object
+    assert family_pipeline_available(z_image) is True
+    assert family_pipeline_available(h3) is False
+
+    from core.inference.diffusion_families import detect_family
+
+    sdxl = detect_family("stabilityai/stable-diffusion-xl-base-1.0")
+    assert sdxl is not None
+    assert family_pipeline_available(sdxl) is False
+    stub.StableDiffusionXLPipeline = object
+    assert family_pipeline_available(sdxl) is True
+
+
+def test_the_listing_probe_never_touches_a_lazy_modules_attributes(monkeypatch):
+    """Attribute reads on a lazy module would trigger imports."""
+    from core.inference.diffusion_families import family_pipeline_available
+
+    z_image, _h3 = _listing_families()
+
+    class _Lazy(types.ModuleType):
+        def __init__(self, version: str) -> None:
+            super().__init__("diffusers")
+            self.__version__ = version
+            self.resolved: list[str] = []
+
+        def __getattr__(self, item):
+            self.resolved.append(item)
+            raise AttributeError(item)
+
+    lazy = _Lazy("0.40.0")
+    monkeypatch.setitem(sys.modules, "diffusers", lazy)
+    assert family_pipeline_available(z_image) is True
+    assert lazy.resolved == [], lazy.resolved
+
+    lazy = _Lazy("0.35.2")
+    monkeypatch.setitem(sys.modules, "diffusers", lazy)
+    assert family_pipeline_available(z_image) is False
+    assert lazy.resolved == [], lazy.resolved
+
+
+def test_the_load_path_stays_the_authority_on_a_nonstandard_build(monkeypatch):
+    import pytest
+
+    from core.inference.diffusion_families import (
+        assert_pipeline_class_available,
+        family_pipeline_available,
+    )
+
+    z_image, _h3 = _listing_families()
+
+    class _LazyMissingTheClass(types.ModuleType):
+        def __getattr__(self, item):
+            raise AttributeError(item)
+
+    nonstandard = _LazyMissingTheClass("diffusers")
+    nonstandard.__version__ = "0.40.0"
+    monkeypatch.setitem(sys.modules, "diffusers", nonstandard)
+
+    assert family_pipeline_available(z_image) is True
+    with pytest.raises(ValueError, match = "ZImagePipeline"):
+        assert_pipeline_class_available("ZImagePipeline", "z-image")
+
+
+def test_the_listing_probe_does_not_read_a_module_that_is_still_importing(monkeypatch):
+    import importlib.metadata
+    import importlib.util
+
+    from core.inference.diffusion_families import family_pipeline_available
+
+    z_image, h3 = _listing_families()
+
+    partial = types.ModuleType("diffusers")
+    spec = importlib.util.spec_from_loader("diffusers", loader = None)
+    spec._initializing = True
+    partial.__spec__ = spec
+    monkeypatch.setitem(sys.modules, "diffusers", partial)
+
+    installed = ["0.40.0"]
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed[0])
+
+    assert family_pipeline_available(z_image) is True
+    assert family_pipeline_available(h3) is True
+
+    installed[0] = "0.35.2"
+    assert family_pipeline_available(z_image) is False
+
+    spec._initializing = False
+    installed[0] = "0.40.0"
+    assert family_pipeline_available(z_image) is False
+    partial.ZImagePipeline = object
+    assert family_pipeline_available(z_image) is True
+
+
+def test_the_listing_probe_reads_a_vendor_or_prerelease_version(monkeypatch):
+    """A local or pre-release suffix names the release the build was cut from."""
+    import importlib.metadata
+
+    from core.inference.diffusion_families import detect_family, family_pipeline_available
+
+    z_image, h3 = _listing_families()
+    sdxl = detect_family("stabilityai/stable-diffusion-xl-base-1.0")
+    assert sdxl is not None
+    installed = ["0.40.0+dfsg"]
+    monkeypatch.delitem(sys.modules, "diffusers", raising = False)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed[0])
+
+    assert family_pipeline_available(sdxl) is True
+    assert family_pipeline_available(h3) is True
+    assert family_pipeline_available(z_image) is True
+
+    for version in ("0.40.0rc1", "0.40.0.dev0", "0.40.1+local"):
+        installed[0] = version
+        assert family_pipeline_available(h3) is True, version
+
+    installed[0] = "0.39.0+dfsg"
+    assert family_pipeline_available(h3) is False
+    assert family_pipeline_available(z_image) is True
+
+    installed[0] = "unknown"
+    assert family_pipeline_available(h3) is True
+    assert "diffusers" not in sys.modules, "the listing probe imported diffusers"
+
+
+def test_every_listing_probe_class_has_a_version_gate():
+    """An unlisted class reads as available, so every probed class needs an entry."""
+    from core.inference.diffusion_families import (
+        _FAMILIES,
+        _PIPELINE_MIN_DIFFUSERS,
+        family_probe_class,
+        in_tree_pipeline,
+    )
+    from core.inference.video_families import _FAMILIES as _VIDEO_FAMILIES
+
+    predates_every_release = {"StableDiffusionXLPipeline"}
+    probed = {family_probe_class(fam) for fam in (*_FAMILIES, *_VIDEO_FAMILIES)}
+    # In-tree pipelines are no diffusers class; in_tree_pipeline_refusal gates them instead.
+    ungated = sorted(
+        name
+        for name in probed
+        if name and name not in _PIPELINE_MIN_DIFFUSERS and not in_tree_pipeline(name)
+    )
+    assert set(ungated) <= predates_every_release, ungated
+
+
+def test_the_listing_probe_hides_a_class_the_installed_diffusers_predates(monkeypatch):
+    import importlib.metadata
+
+    from core.inference.diffusion_families import family_pipeline_available, family_probe_class
+    from core.inference.video_families import detect_video_family
+
+    wan = detect_video_family("Wan-AI/Wan2.2-TI2V-5B-Diffusers")
+    assert wan is not None and family_probe_class(wan) == "WanPipeline"
+
+    installed = ["0.32.0"]
+    monkeypatch.delitem(sys.modules, "diffusers", raising = False)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: installed[0])
+
+    assert family_pipeline_available(wan) is False  # WanPipeline arrived in 0.33.0
+    installed[0] = "0.33.0"
+    assert family_pipeline_available(wan) is True
+    assert "diffusers" not in sys.modules, "the listing probe imported diffusers"
+
+
+def test_cached_model_rows_pins_snapshot_load_id_for_inactive_cache(monkeypatch, tmp_path):
+    """An inactive-cache copy must keep its snapshot path; a bare id resolves via the active cache."""
+    active = tmp_path / "active"
+    active.mkdir()
+    snapshot = tmp_path / "legacy" / "models--Org--Away" / "snapshots" / "rev"
+    snapshot.mkdir(parents = True)
+    away = _snapshot_repo(
+        "Org/Away",
+        tmp_path / "legacy" / "models--Org--Away",
+        snapshot,
+        [_file("model.safetensors", 5_000)],
+    )
+    here_snapshot = active / "models--Org--Here" / "snapshots" / "rev"
+    here_snapshot.mkdir(parents = True)
+    here = _snapshot_repo(
+        "Org/Here",
+        active / "models--Org--Here",
+        here_snapshot,
+        [_file("model.safetensors", 6_000)],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, away, here)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Away"]["load_id"] == str(snapshot)
+    assert "load_id" not in rows["Org/Here"]
+
+
+def test_cached_model_rows_flags_adapter_repos(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    adapter_snap = active / "models--Org--Lora" / "snapshots" / "rev"
+    adapter_snap.mkdir(parents = True)
+    (adapter_snap / "adapter_config.json").write_text("{}")
+    adapter = _snapshot_repo(
+        "Org/Lora",
+        active / "models--Org--Lora",
+        adapter_snap,
+        [_file("adapter_model.safetensors", 4_000)],
+    )
+    merged_snap = active / "models--Org--Merged" / "snapshots" / "rev"
+    merged_snap.mkdir(parents = True)
+    (merged_snap / "config.json").write_text("{}")
+    merged = _snapshot_repo(
+        "Org/Merged",
+        active / "models--Org--Merged",
+        merged_snap,
+        [_file("model.safetensors", 9_000)],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, adapter, merged)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Lora"]["model_format"] == "adapter"
+    assert "model_format" not in rows["Org/Merged"]
+
+
+def test_cached_model_rows_marks_encoder_only_repos_unchattable(monkeypatch, tmp_path):
+    """Embedding repos have task None like chat repos, so the row must flag them unchattable."""
+    active = tmp_path / "active"
+
+    def _cached(
+        repo_id,
+        config,
+        *,
+        modules_json = False,
+    ):
+        owner, name = repo_id.split("/")
+        snap = active / f"models--{owner}--{name}" / "snapshots" / "rev"
+        snap.mkdir(parents = True)
+        (snap / "config.json").write_text(json.dumps(config))
+        if modules_json:
+            (snap / "modules.json").write_text("[]")
+        return _snapshot_repo(
+            repo_id,
+            active / f"models--{owner}--{name}",
+            snap,
+            [_file("model.safetensors", 9_000)],
+        )
+
+    embedder = _cached(
+        "sentence-transformers/all-MiniLM-L6-v2",
+        {"model_type": "bert", "architectures": ["BertModel"]},
+        modules_json = True,
+    )
+    clip = _cached(
+        "openai/clip-vit-base-patch32",
+        {"model_type": "clip", "architectures": ["CLIPModel"]},
+    )
+    chat = _cached(
+        "unsloth/Qwen3-0.6B",
+        {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]},
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, embedder, clip, chat)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["sentence-transformers/all-MiniLM-L6-v2"]["can_chat"] is False
+    assert rows["openai/clip-vit-base-patch32"]["can_chat"] is False
+    assert "can_chat" not in rows["unsloth/Qwen3-0.6B"]
+
+
+def test_cached_model_rows_pins_the_snapshot_that_holds_the_weights(monkeypatch, tmp_path):
+    """Pin the snapshot holding weights; a newer metadata-only commit fails to load offline."""
+    active = tmp_path / "active"
+    active.mkdir()
+    repo_dir = tmp_path / "legacy" / "models--Org--Chatty"
+
+    complete = repo_dir / "snapshots" / "complete"
+    complete.mkdir(parents = True)
+    (complete / "config.json").write_text("{}")
+    (complete / "model.safetensors").write_bytes(b"\0" * 64)
+
+    metadata_only = repo_dir / "snapshots" / "metadata"
+    metadata_only.mkdir(parents = True)
+    (metadata_only / "config.json").write_text("{}")
+    (metadata_only / "tokenizer.json").write_text("{}")
+
+    os.utime(complete, (1_000_000, 1_000_000))
+    os.utime(metadata_only, (2_000_000, 2_000_000))
+
+    repo = _repo(
+        "Org/Chatty",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("model.safetensors", 5_000)], snapshot_path = complete),
+            SimpleNamespace(files = [_file("config.json", 100)], snapshot_path = metadata_only),
+        ],
+    )
+
+    _stub_repo_scan(monkeypatch, repo, active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Chatty"]["load_id"] == str(complete)
+    assert rows["Org/Chatty"]["load_id"] != str(metadata_only)
+
+
+def test_repo_model_can_chat_still_reads_a_metadata_only_snapshot(tmp_path):
+    """Config.json lives in the metadata-only commit, which the load id skips."""
+    repo_dir = tmp_path / "models--Org--Embedder"
+
+    weights_only = repo_dir / "snapshots" / "weights"
+    weights_only.mkdir(parents = True)
+    (weights_only / "model.safetensors").write_bytes(b"\0" * 64)
+
+    metadata_only = repo_dir / "snapshots" / "metadata"
+    metadata_only.mkdir(parents = True)
+    (metadata_only / "config.json").write_text(
+        json.dumps({"model_type": "bert", "architectures": ["BertModel"]})
+    )
+
+    os.utime(weights_only, (2_000_000, 2_000_000))
+    os.utime(metadata_only, (1_000_000, 1_000_000))
+
+    repo = _repo(
+        "Org/Embedder",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [], snapshot_path = weights_only),
+            SimpleNamespace(files = [], snapshot_path = metadata_only),
+        ],
+    )
+
+    assert models_route._repo_model_can_chat(repo) is False
+
+
+def test_cached_model_rows_skips_a_weights_only_snapshot(monkeypatch, tmp_path):
+    """A weights-only snapshot must not be pinned; without config.json the load fails on model_type."""
+    active = tmp_path / "active"
+    active.mkdir()
+    repo_dir = tmp_path / "legacy" / "models--Org--Chatty"
+
+    complete = repo_dir / "snapshots" / "complete"
+    complete.mkdir(parents = True)
+    (complete / "config.json").write_text("{}")
+    (complete / "model.safetensors").write_bytes(b"\0" * 64)
+
+    weights_only = repo_dir / "snapshots" / "weights"
+    weights_only.mkdir(parents = True)
+    (weights_only / "model.safetensors").write_bytes(b"\0" * 64)
+    (weights_only / "model.safetensors.index.json").write_text("{}")
+
+    os.utime(complete, (1_000_000, 1_000_000))
+    os.utime(weights_only, (2_000_000, 2_000_000))
+
+    repo = _repo(
+        "Org/Chatty",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("model.safetensors", 5_000)], snapshot_path = complete),
+            SimpleNamespace(files = [_file("model.safetensors", 5_000)], snapshot_path = weights_only),
+        ],
+    )
+
+    _stub_repo_scan(monkeypatch, repo, active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Chatty"]["load_id"] == str(complete)
+
+
+@pytest.mark.parametrize(
+    "ref_files",
+    [
+        {"config.json": b"{}"},
+        {
+            "config.json": b"{}",
+            "model-00001-of-00002.safetensors": b"\0" * 64,
+        },
+    ],
+    ids = ["metadata-only", "torn-shards"],
+)
+def test_cached_model_rows_pins_when_the_active_ref_cannot_serve_a_load(
+    monkeypatch, tmp_path, ref_files
+):
+    """Keep a bare id only while refs/main serves a complete snapshot; a half-fetched one must pin."""
+    active = tmp_path / "active"
+    active.mkdir()
+    repo_dir = active / "models--Org--Chatty"
+
+    complete = repo_dir / "snapshots" / "complete"
+    complete.mkdir(parents = True)
+    (complete / "config.json").write_text("{}")
+    (complete / "model.safetensors").write_bytes(b"\0" * 64)
+
+    broken_ref = repo_dir / "snapshots" / "broken"
+    broken_ref.mkdir(parents = True)
+    for filename, payload in ref_files.items():
+        (broken_ref / filename).write_bytes(payload)
+
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("broken")
+    (repo_dir / "blobs").mkdir(parents = True)
+    (repo_dir / "blobs" / "unfinished.incomplete").write_bytes(b"")
+
+    os.utime(complete, (1_000_000, 1_000_000))
+    os.utime(broken_ref, (2_000_000, 2_000_000))
+
+    repo = _repo(
+        "Org/Chatty",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("model.safetensors", 5_000)], snapshot_path = complete),
+            SimpleNamespace(
+                files = [_file(filename, len(payload)) for filename, payload in ref_files.items()],
+                snapshot_path = broken_ref,
+            ),
+        ],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active.resolve())
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Chatty"]["load_id"] == str(complete)
+    assert "partial" not in rows["Org/Chatty"]
+
+
+def test_cached_model_rows_scope_pipeline_partialness_to_the_pinned_snapshot(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    active.mkdir()
+    repo_dir = active / "models--Org--Pipeline"
+    complete = repo_dir / "snapshots" / "complete"
+    broken = repo_dir / "snapshots" / "broken"
+
+    manifest = {
+        "_class_name": "FluxPipeline",
+        "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"],
+        "text_encoder": ["transformers", "CLIPTextModel"],
+        "tokenizer": ["transformers", "CLIPTokenizer"],
+        "transformer": ["diffusers", "FluxTransformer2DModel"],
+        "vae": ["diffusers", "AutoencoderKL"],
+    }
+
+    def write_pipeline(snapshot, *, with_transformer):
+        files = {
+            "model_index.json": json.dumps(manifest).encode(),
+            "scheduler/scheduler_config.json": b"{}",
+            "text_encoder/config.json": b"{}",
+            "text_encoder/model.safetensors": b"\0" * 64,
+            "tokenizer/tokenizer_config.json": b"{}",
+            "tokenizer/tokenizer.json": b"{}",
+            "vae/config.json": b"{}",
+            "vae/diffusion_pytorch_model.safetensors": b"\0" * 64,
+        }
+        if with_transformer:
+            files["transformer/config.json"] = b"{}"
+            files["transformer/diffusion_pytorch_model.safetensors"] = b"\0" * 64
+        for name, payload in files.items():
+            target = snapshot / name
+            target.parent.mkdir(parents = True, exist_ok = True)
+            target.write_bytes(payload)
+        return files
+
+    complete_files = write_pipeline(complete, with_transformer = True)
+    broken_files = write_pipeline(broken, with_transformer = False)
+    os.utime(complete, (1_000_000, 1_000_000))
+    os.utime(broken, (2_000_000, 2_000_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("broken")
+
+    repo = _repo(
+        "Org/Pipeline",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [_file(name, len(payload)) for name, payload in complete_files.items()],
+                snapshot_path = complete,
+            ),
+            SimpleNamespace(
+                files = [_file(name, len(payload)) for name, payload in broken_files.items()],
+                snapshot_path = broken,
+            ),
+        ],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active.resolve())
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Pipeline"]["load_id"] == str(complete)
+    assert "partial" not in rows["Org/Pipeline"]
+
+
+def test_active_cache_repo_with_a_serving_ref_keeps_its_bare_id(tmp_path):
+    """The pin is for refs that cannot serve; a healthy active-cache repo keeps its id."""
+    active = tmp_path / "active"
+    active.mkdir()
+
+    def _build(name, ref, snaps):
+        repo_dir = active / f"models--Org--{name}"
+        revisions = []
+        for commit, files in snaps.items():
+            snap = repo_dir / "snapshots" / commit
+            snap.mkdir(parents = True)
+            for fname in files:
+                (snap / fname).write_text("{}")
+            revisions.append(SimpleNamespace(snapshot_path = snap, files = []))
+        (repo_dir / "refs").mkdir(parents = True)
+        (repo_dir / "refs" / "main").write_text(ref)
+        return SimpleNamespace(repo_id = f"Org/{name}", repo_path = repo_dir, revisions = revisions)
+
+    healthy = _build("Healthy", "good", {"good": ["config.json", "model.safetensors"]})
+    assert models_route._repo_model_load_id(healthy, active.resolve()) is None
+
+    nothing_better = _build("Bare", "meta", {"meta": ["config.json"]})
+    assert models_route._repo_model_load_id(nothing_better, active.resolve()) is None
+
+
+def test_cached_model_rows_ignores_a_training_args_bin_when_pinning(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    active.mkdir()
+    repo_dir = tmp_path / "legacy" / "models--Org--Tuned"
+
+    complete = repo_dir / "snapshots" / "complete"
+    complete.mkdir(parents = True)
+    (complete / "config.json").write_text("{}")
+    (complete / "model.safetensors").write_bytes(b"\0" * 64)
+
+    decoy = repo_dir / "snapshots" / "decoy"
+    decoy.mkdir(parents = True)
+    (decoy / "config.json").write_text("{}")
+    (decoy / "training_args.bin").write_bytes(b"\0" * 64)
+
+    os.utime(complete, (1_000_000, 1_000_000))
+    os.utime(decoy, (2_000_000, 2_000_000))
+
+    repo = _repo(
+        "Org/Tuned",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("model.safetensors", 5_000)], snapshot_path = complete),
+            SimpleNamespace(files = [_file("training_args.bin", 64)], snapshot_path = decoy),
+        ],
+    )
+
+    _stub_repo_scan(monkeypatch, repo, active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Tuned"]["load_id"] == str(complete)
+    assert models_route._snapshot_can_serve_a_load(decoy) is False
+    (decoy / "pytorch_model.bin").write_bytes(b"\0" * 64)
+    assert models_route._snapshot_can_serve_a_load(decoy) is True
+
+
+def test_cached_model_rows_classifies_the_selected_revision_not_the_history(monkeypatch, tmp_path):
+    """Classify the selected revision; push_to_hub_merged reuses the repo id across revisions."""
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Tuned"
+
+    adapter = repo_dir / "snapshots" / "lorarev"
+    adapter.mkdir(parents = True)
+    (adapter / "adapter_config.json").write_text("{}")
+    (adapter / "adapter_model.safetensors").write_bytes(b"\0" * 512)
+
+    merged = repo_dir / "snapshots" / "mergedrev"
+    merged.mkdir(parents = True)
+    (merged / "config.json").write_text("{}")
+    (merged / "model.safetensors").write_bytes(b"\0" * 9_000)
+
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("mergedrev")
+    os.utime(adapter, (1_000_000, 1_000_000))
+    os.utime(merged, (2_000_000, 2_000_000))
+
+    repo = _repo(
+        "Org/Tuned",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("adapter_model.safetensors", 512)], snapshot_path = adapter),
+            SimpleNamespace(files = [_file("model.safetensors", 9_000)], snapshot_path = merged),
+        ],
+    )
+
+    _stub_repo_scan(monkeypatch, repo, active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert "model_format" not in rows["Org/Tuned"]
+    assert models_route._repo_model_selection(repo, active.resolve())[0] == merged
+
+
+def test_cached_model_rows_judge_chat_capability_on_the_selected_revision(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Repurposed"
+    old = repo_dir / "snapshots" / "aaaold"
+    old.mkdir(parents = True)
+    (old / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    (old / "model.safetensors").write_bytes(b"\0" * 32)
+    new = repo_dir / "snapshots" / "bbbnew"
+    new.mkdir(parents = True)
+    (new / "config.json").write_text(
+        json.dumps({"model_type": "bert", "architectures": ["BertModel"]})
+    )
+    os.utime(old, (1_000_000, 1_000_000))
+    os.utime(new, (2_000_000, 2_000_000))
+    repo = _repo(
+        "Org/Repurposed",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(files = [_file("model.safetensors", 9_000)], snapshot_path = old),
+            SimpleNamespace(files = [_file("config.json", 12)], snapshot_path = new),
+        ],
+    )
+
+    _stub_repo_scan(monkeypatch, repo, active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert models_route._repo_model_selection(repo, active.resolve())[0] == old
+    assert rows["Org/Repurposed"].get("can_chat") is not False
+
+
+def test_cached_model_rows_judge_diffusers_on_the_selected_revision(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Repurposed"
+    causal = repo_dir / "snapshots" / "causal"
+    causal.mkdir(parents = True)
+    (causal / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]})
+    )
+    (causal / "model.safetensors").write_bytes(b"\0" * 64)
+    pipeline = repo_dir / "snapshots" / "pipeline"
+    (pipeline / "vae").mkdir(parents = True)
+    manifest = json.dumps(
+        {
+            "_class_name": "FluxPipeline",
+            "transformer": ["diffusers", "FluxTransformer2DModel"],
+            "vae": ["diffusers", "AutoencoderKL"],
+        }
+    )
+    (pipeline / "model_index.json").write_text(manifest)
+    (pipeline / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(b"\0" * 64)
+    os.utime(causal, (1_000_000, 1_000_000))
+    os.utime(pipeline, (2_000_000, 2_000_000))
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("pipeline")
+    repo = _repo(
+        "Org/Repurposed",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [_file("config.json", 64), _file("model.safetensors", 64)],
+                snapshot_path = causal,
+            ),
+            SimpleNamespace(
+                files = [
+                    _file("model_index.json", len(manifest)),
+                    _file("vae/diffusion_pytorch_model.safetensors", 64),
+                ],
+                snapshot_path = pipeline,
+            ),
+        ],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    row = {item["repo_id"]: item for item in models_route.cached_model_rows()}["Org/Repurposed"]
+
+    assert row["load_id"] == str(causal)
+    assert row.get("task") is None
+    assert row.get("diffusers") is not True
+    assert "single_file" not in row
+
+
+def test_cached_model_rows_flag_a_selected_modular_pipeline_as_diffusers(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = active / "models--Org--Custom-Pipeline"
+    snapshot = repo_dir / "snapshots" / "rev"
+    (snapshot / "transformer").mkdir(parents = True)
+    manifest = json.dumps(
+        {
+            "_class_name": "ModularPipeline",
+            "transformer": ["diffusers", "FluxTransformer2DModel"],
+        }
+    )
+    (snapshot / "modular_model_index.json").write_text(manifest)
+    (snapshot / "transformer" / "config.json").write_text("{}")
+    (snapshot / "transformer" / "diffusion_pytorch_model.safetensors").write_bytes(b"\0" * 64)
+    (repo_dir / "refs").mkdir(parents = True)
+    (repo_dir / "refs" / "main").write_text("rev")
+    repo = _repo(
+        "Org/Custom-Pipeline",
+        [],
+        repo_dir,
+        revisions = [
+            SimpleNamespace(
+                files = [
+                    _file("modular_model_index.json", len(manifest)),
+                    _file("transformer/config.json", 2),
+                    _file("transformer/diffusion_pytorch_model.safetensors", 64),
+                ],
+                snapshot_path = snapshot,
+            )
+        ],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    row = {item["repo_id"]: item for item in models_route.cached_model_rows()}[
+        "Org/Custom-Pipeline"
+    ]
+
+    assert row.get("task") is None
+    assert row["diffusers"] is True
+    assert row["artifact_kind"] == "diffusers_modular_pipeline"
+    assert row["load_id"] == str(snapshot)
+    response = models_route.CachedModelsResponse(cached = [row])
+    assert response.cached[0].artifact_kind == "diffusers_modular_pipeline"
+
+
+def test_cached_model_rows_flag_a_diffusion_repo_this_backend_cannot_load(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    repo_dir = active / "models--someuser--my-sdxl-finetune"
+    snap = repo_dir / "snapshots" / "rev"
+    (snap / "unet").mkdir(parents = True)
+    (snap / "model_index.json").write_text(json.dumps({"_class_name": "StableDiffusionXLPipeline"}))
+    (snap / "unet" / "diffusion_pytorch_model.safetensors").write_bytes(b"\0" * 32)
+    repo = _snapshot_repo(
+        "someuser/my-sdxl-finetune",
+        repo_dir,
+        snap,
+        [_file("unet/diffusion_pytorch_model.safetensors", 9_000)],
+    )
+
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    _scanned_repos(monkeypatch, repo)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+    row = rows["someuser/my-sdxl-finetune"]
+
+    assert row["diffusers"] is True
+    assert row.get("task") is None
+
+
+def test_cached_model_rows_pins_a_commit_pinned_repo_with_no_default_ref(monkeypatch, tmp_path):
+    """A commit-pinned fetch writes no refs/main, so pin the row on the absent ref, not its contents."""
+    active = tmp_path / "active"
+    active.mkdir()
+    repo_dir = active / "models--Org--Pinned"
+
+    commit = "a" * 40
+    complete = repo_dir / "snapshots" / commit
+    complete.mkdir(parents = True)
+    (complete / "config.json").write_text("{}")
+    (complete / "model.safetensors").write_bytes(b"\0" * 64)
+
+    repo = _snapshot_repo("Org/Pinned", repo_dir, complete, [_file("model.safetensors", 5_000)])
+
+    _stub_repo_scan(monkeypatch, repo, active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Pinned"].get("load_id") == str(complete)
+
+
+def test_cached_model_rows_keeps_a_recovered_repo_that_can_serve_a_load(monkeypatch, tmp_path):
+    active = tmp_path / "active"
+    active.mkdir()
+
+    def _recovered(name, files):
+        repo_dir = active / f"models--Org--{name}"
+        snapshot = repo_dir / "snapshots" / ("b" * 40)
+        snapshot.mkdir(parents = True)
+        for filename, blob in files.items():
+            (snapshot / filename).write_bytes(blob)
+        (repo_dir / "refs").mkdir(parents = True)
+        (repo_dir / "refs" / "main").write_text("d" * 40)
+        return snapshot, _repo(
+            f"Org/{name}",
+            [],
+            repo_dir,
+            revisions = [
+                SimpleNamespace(files = [_file("model.safetensors", 5_000)], snapshot_path = snapshot),
+            ],
+        )
+
+    complete_snapshot, complete = _recovered(
+        "Whole", {"config.json": b"{}", "model.safetensors": b"\0" * 64}
+    )
+    _, metadata_only = _recovered("Half", {"config.json": b"{}"})
+
+    monkeypatch.setattr(models_route, "_cached_repo_task", lambda repo_info, selected = None: None)
+    monkeypatch.setattr(models_route, "_cached_repo_partial", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        models_route, "_recovered_repo_is_unusable_by_repo_id", lambda repo_info: True
+    )
+    _scanned_repos(monkeypatch, complete, metadata_only)
+    monkeypatch.setattr(models_route, "_resolve_hf_cache_dir", lambda: active)
+
+    rows = {row["repo_id"]: row for row in models_route.cached_model_rows()}
+
+    assert rows["Org/Whole"]["load_id"] == str(complete_snapshot)
+    assert "Org/Half" not in rows
+
+
+# ggml-org/sesame-csm-1b-GGUF ships its Mimi vocoder with a sentence as the architecture.
+_VOCODER_ARCH = "this model cannot be used as LLM, use it via --model-vocoder in TTS examples"
+
+
+def test_every_published_csm_spelling_classifies_as_speech():
+    """Each CSM GGUF publisher spells the arch differently; all must classify as speech."""
+    for arch in ("llama-csm", "csm", "csm-tts", "mimi", "LLAMA-CSM", " csm-tts "):
+        assert models_route._arch_to_task(arch) == models_route._SPEECH_TASK, arch
+    for arch in (_VOCODER_ARCH, "cannot be used as LLM"):
+        assert models_route._arch_to_task(arch) == models_route._SPEECH_TASK, arch
+    for arch in ("llama", "qwen3", "csmith", "mimic", "flux"):
+        assert models_route._arch_to_task(arch) != models_route._SPEECH_TASK, arch
+
+
+def test_the_real_sesame_bundle_is_classified_as_speech(tmp_path):
+    """The Mimi file's sentence-shaped architecture must not answer text-generation and outrank the CSM files."""
+    bundle = tmp_path / "sesame-csm-1b-GGUF"
+    _arch_gguf(bundle / "kyutai-mimi.gguf", _VOCODER_ARCH)
+    _arch_gguf(bundle / "sesame-csm-backbone.gguf", "llama-csm")
+    _arch_gguf(bundle / "sesame-csm-decoder.gguf", "llama-csm")
+    assert models_route._gguf_folder_task(bundle, ("ggml-org/sesame-csm-1b-GGUF",)) == (
+        models_route._SPEECH_TASK
+    )
+
+    for repo, files in (
+        ("cartesia/sesame-csm-1b-gguf", {"q8.gguf": "csm"}),
+        ("cstr/csm-1b-GGUF", {"csm-1b-q8_0.gguf": "csm-tts"}),
+        ("johnbenac/sesame-csm-1b-GGUF-encoder", {"kyutai-mimi.gguf": "mimi"}),
+    ):
+        folder = tmp_path / repo.replace("/", "__")
+        for name, arch in files.items():
+            _arch_gguf(folder / name, arch)
+        assert models_route._gguf_folder_task(folder, (repo,)) == models_route._SPEECH_TASK, repo
+
+
+def test_a_speech_arch_is_the_same_answer_in_every_layer():
+    from core.inference.diffusion_compat import _SPEECH_GGUF_ARCHS as compat_archs
+    from core.inference.llama_cpp import LlamaCppBackend
+    from utils.gguf_archs import SPEECH_GGUF_ARCHS
+
+    assert models_route._SPEECH_GGUF_ARCHS is SPEECH_GGUF_ARCHS
+    assert compat_archs is SPEECH_GGUF_ARCHS
+    assert LlamaCppBackend._SPEECH_ARCHES is SPEECH_GGUF_ARCHS
+
+
+# Names once importable from routes.models; external code may still import them.
+MOVED_OUT_OF_ROUTES_MODELS = (
+    "SPEECH_GGUF_ARCHS",
+    "_H3_DENOISER_GGUF_PREFIXES",
+    "_LOADABLE_MEDIA_GGUF_TASKS",
+    "_MAX_TASK_CLASSIFY_GGUFS",
+    "_PLACEHOLDER_DIFFUSION_GGUF_ARCHS",
+    "_TASK_CLASSIFY_READ_SECONDS",
+    "_default_ref_offers_no_whole_quant",
+    "_gguf_family_buildable",
+    "_is_h3_bundle_gguf_hint",
+    "_video_family_buildable",
+    "is_speech_gguf_architecture",
+)
+
+
+@pytest.mark.parametrize("name", MOVED_OUT_OF_ROUTES_MODELS)
+def test_a_name_that_moved_out_of_routes_models_still_resolves_there(name):
+    """Without this, a probe importing a lost name silently returns True."""
+    assert hasattr(models_route, name)
+
+
+def test_the_video_page_probe_resolves_the_helper_it_imports():
+    from routes.models import _video_family_buildable
+    assert callable(_video_family_buildable)

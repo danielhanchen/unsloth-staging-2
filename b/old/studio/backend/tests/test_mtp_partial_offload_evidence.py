@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+import pytest  # noqa: E402
+
+from test_llama_cpp_placement import _hybrid_mtp_backend, _launch  # noqa: E402
+
+from core.inference.llama_cpp import LlamaCppBackend  # noqa: E402
+
+
+def test_auto_keeps_mtp_when_the_gpu_selector_raises():
+    """A failed GPU selection resets use_fit to True unpriced, which is not partial-offload evidence."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False)
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("probe wedged")
+
+        backend._select_gpus = _boom
+        backend._select_gpus_split_aware = _boom
+
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+        )
+
+    cmd = result["cmd"]
+    spec = cmd[cmd.index("--spec-type") + 1] if "--spec-type" in cmd else None
+    assert spec != "none", (
+        "Auto stood MTP down off the exception fallback's --fit on, "
+        f"fallback reason {backend.spec_fallback_reason!r}"
+    )
+
+
+def test_auto_keeps_mtp_when_the_planner_proved_full_offload():
+    """A user's appended --fit on must not overturn the planner's full-offload proof."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False)
+
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = ["--fit", "on"],
+        )
+
+    cmd = result["cmd"]
+    spec = cmd[cmd.index("--spec-type") + 1] if "--spec-type" in cmd else None
+    assert spec != "none", (
+        "Auto stood MTP down despite the planner proving full offload, "
+        f"fallback reason {backend.spec_fallback_reason!r}"
+    )
+
+
+def test_a_concrete_partial_layer_count_still_stands_mtp_down():
+    with tempfile.TemporaryDirectory() as td:
+        tmp_path = Path(td)
+        backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False)
+
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = ["--gpu-layers", "42"],
+        )
+
+    cmd = result["cmd"]
+    assert cmd[cmd.index("--spec-type") + 1] == "none"
+    assert backend.spec_fallback_reason == "mtp_partial_offload"
+
+
+PLATFORMS = [
+    ("linux", "linux"),
+    ("wsl", "linux"),
+    ("windows", "win32"),
+    ("mac", "darwin"),
+]
+
+# (id, probe result, vulkan build?, device pin)
+ACCELERATORS = [
+    ("nvidia", [(0, 12 * 1024, 24 * 1024)], False, None),
+    ("amd", [(0, 12 * 1024, 24 * 1024)], False, None),
+    ("vulkan", [(0, 12 * 1024, 24 * 1024)], True, "Vulkan0"),
+    ("cpu_only", [], False, None),
+]
+
+
+def _spec_of(cmd):
+    return cmd[cmd.index("--spec-type") + 1] if "--spec-type" in cmd else None
+
+
+def _mtp_is_engaged(cmd):
+    return _spec_of(cmd) in ("draft-mtp", "mtp")
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+@pytest.mark.parametrize(
+    "acc_id,memory,vulkan,device",
+    ACCELERATORS,
+    ids = [a[0] for a in ACCELERATORS],
+)
+def test_partial_layer_count_stands_mtp_down_everywhere(
+    tmp_path, plat_id, plat, acc_id, memory, vulkan, device
+):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False, memory = memory)
+    backend._is_vulkan_backend = lambda _binary = None: vulkan
+    extra = ["--gpu-layers", "42"]
+    if device:
+        extra = ["--device", device, *extra]
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = extra,
+        )
+
+    cmd = result["cmd"]
+    if acc_id == "cpu_only" and not device:
+        assert not _mtp_is_engaged(cmd) or _spec_of(cmd) != "none"
+    else:
+        assert _spec_of(cmd) == "none", f"{plat_id}/{acc_id} did not stand MTP down"
+        assert backend.spec_fallback_reason == "mtp_partial_offload"
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+@pytest.mark.parametrize(
+    "acc_id,memory,vulkan,device",
+    ACCELERATORS,
+    ids = [a[0] for a in ACCELERATORS],
+)
+def test_full_offload_keeps_mtp_everywhere(tmp_path, plat_id, plat, acc_id, memory, vulkan, device):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False, memory = memory)
+    backend._is_vulkan_backend = lambda _binary = None: vulkan
+    extra = ["--device", device] if device else None
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = extra,
+        )
+
+    cmd = result["cmd"]
+    assert _spec_of(cmd) != "none", (
+        f"{plat_id}/{acc_id} stood MTP down on a proven FULL offload "
+        f"(reason {backend.spec_fallback_reason!r})"
+    )
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+@pytest.mark.parametrize(
+    "acc_id,memory,vulkan,device",
+    ACCELERATORS,
+    ids = [a[0] for a in ACCELERATORS],
+)
+def test_cpu_only_layer_count_keeps_mtp_everywhere(
+    tmp_path, plat_id, plat, acc_id, memory, vulkan, device
+):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False, memory = memory)
+    backend._is_vulkan_backend = lambda _binary = None: vulkan
+    extra = ["--gpu-layers", "0"]
+    if device:
+        extra = ["--device", device, *extra]
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = extra,
+        )
+
+    assert _spec_of(result["cmd"]) != "none", f"{plat_id}/{acc_id} stood down on -ngl 0"
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+@pytest.mark.parametrize(
+    "acc_id,memory,vulkan,device",
+    ACCELERATORS,
+    ids = [a[0] for a in ACCELERATORS],
+)
+def test_over_full_layer_count_keeps_mtp_everywhere(
+    tmp_path, plat_id, plat, acc_id, memory, vulkan, device
+):
+    """999 is full offload plus the output layer, never partial."""
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = False, memory = memory)
+    backend._is_vulkan_backend = lambda _binary = None: vulkan
+    extra = ["--gpu-layers", "999"]
+    if device:
+        extra = ["--device", device, *extra]
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = extra,
+        )
+
+    assert _spec_of(result["cmd"]) != "none", f"{plat_id}/{acc_id} stood down on -ngl 999"
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+def test_explicit_mtp_survives_partial_offload_everywhere(tmp_path, plat_id, plat):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True)
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "mtp",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = ["--gpu-layers", "42"],
+        )
+
+    assert _spec_of(result["cmd"]) != "none", f"{plat_id} overrode an explicit MTP choice"
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+def test_a_metal_mac_style_empty_probe_keeps_mtp(tmp_path, plat_id, plat):
+    """An empty GPU probe (Metal Mac) is not evidence; --fit on there is just the default."""
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True, memory = [])
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+        )
+
+    assert (
+        _spec_of(result["cmd"]) != "none"
+    ), f"{plat_id} stood MTP down with no GPU evidence and no planner verdict"
+
+
+@pytest.mark.parametrize("plat_id,plat", PLATFORMS, ids = [p[0] for p in PLATFORMS])
+def test_an_empty_probe_with_a_hand_pinned_device_keeps_mtp(tmp_path, plat_id, plat):
+    """A hand-pinned device proves a GPU exists, not a partial fit."""
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True, memory = [])
+    device = "Metal0" if plat == "darwin" else "Vulkan0"
+
+    with patch.object(sys, "platform", plat):
+        result = _launch(
+            backend,
+            gguf,
+            speculative_type = "auto",
+            n_ctx = 4096,
+            n_parallel = 4,
+            extra_args = ["--device", device],
+        )
+
+    assert _spec_of(result["cmd"]) != "none", (
+        f"{plat_id} stood MTP down off a device pin with no planner verdict "
+        f"(reason {backend.spec_fallback_reason!r})"
+    )
+
+
+def test_a_build_without_mtp_reports_the_binary_not_the_placement(tmp_path):
+    """--spec-type enum without none: report the binary, not a placement policy."""
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True)
+    backend.probe_server_capabilities = lambda _binary = None: {
+        "supports_ngram_mod": False,
+        "spec_draft_n_max_flag": None,
+    }
+
+    result = _launch(
+        backend,
+        gguf,
+        speculative_type = "auto",
+        n_ctx = 4096,
+        n_parallel = 4,
+        extra_args = ["--gpu-layers", "42"],
+    )
+
+    assert backend.spec_fallback_reason != "mtp_partial_offload"
+
+
+def test_an_old_gguf_without_ssm_group_count_is_priced_as_before(tmp_path):
+    b = LlamaCppBackend()
+    for k, v in {
+        "_n_layers": 65,
+        "_nextn_predict_layers": 1,
+        "_n_kv_heads": 4,
+        "_n_heads": 24,
+        "_embedding_length": 5120,
+        "_kv_key_length": 256,
+        "_kv_value_length": 256,
+        "_full_attention_interval": 4,
+        "_ssm_inner_size": 6144,
+        "_ssm_state_size": 128,
+        "_ssm_group_count": None,
+        "_ssm_conv_kernel": None,
+    }.items():
+        setattr(b, k, v)
+
+    assert b._mamba_recurrent_state_bytes() == 0
+    assert b._mamba_recurrent_state_bytes(n_parallel = 4, n_rs_seq = 2) == 0
+    assert b._estimate_kv_cache_bytes(4096, "f16") == 16 * 4096 * 4 * (256 + 256) * 2
+
+
+def test_a_gguf_without_nextn_is_untouched_by_the_layer_change(tmp_path):
+    b = LlamaCppBackend()
+    for k, v in {
+        "_n_layers": 28,
+        "_n_kv_heads": 8,
+        "_n_heads": 16,
+        "_embedding_length": 1024,
+        "_kv_key_length": 128,
+        "_kv_value_length": 128,
+    }.items():
+        setattr(b, k, v)
+
+    assert b._estimate_kv_cache_bytes(4096, "f16") == 28 * 4096 * 8 * (128 + 128) * 2
+
+
+@pytest.mark.parametrize("n_parallel", [1, 2, 4, 8])
+@pytest.mark.parametrize("n_rs_seq", [0, 1, 2, 3, 16])
+def test_recurrent_state_scales_linearly_in_slots_and_depth(n_parallel, n_rs_seq):
+    """llama-memory-recurrent.cpp:99 allocates n_seq_max * (1 + n_rs_seq) rows."""
+    b = LlamaCppBackend()
+    for k, v in {
+        "_n_layers": 65,
+        "_nextn_predict_layers": 1,
+        "_full_attention_interval": 4,
+        "_ssm_inner_size": 6144,
+        "_ssm_state_size": 128,
+        "_ssm_group_count": 16,
+        "_ssm_conv_kernel": 4,
+    }.items():
+        setattr(b, k, v)
+
+    base = b._mamba_recurrent_state_bytes(n_parallel = 1, n_rs_seq = 0)
+    assert b._mamba_recurrent_state_bytes(n_parallel, n_rs_seq) == base * n_parallel * (
+        1 + n_rs_seq
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "_n_layers",
+        "_ssm_inner_size",
+        "_ssm_state_size",
+        "_ssm_group_count",
+        "_ssm_conv_kernel",
+        "_full_attention_interval",
+    ],
+)
+def test_any_missing_recurrent_dimension_fails_closed(field):
+    b = LlamaCppBackend()
+    for k, v in {
+        "_n_layers": 65,
+        "_nextn_predict_layers": 1,
+        "_full_attention_interval": 4,
+        "_ssm_inner_size": 6144,
+        "_ssm_state_size": 128,
+        "_ssm_group_count": 16,
+        "_ssm_conv_kernel": 4,
+    }.items():
+        setattr(b, k, v)
+    setattr(b, field, None)
+
+    assert b._mamba_recurrent_state_bytes(n_parallel = 4, n_rs_seq = 2) == 0
+
+
+def test_zero_full_attention_interval_does_not_divide_by_zero():
+    b = LlamaCppBackend()
+    for k, v in {
+        "_n_layers": 65,
+        "_nextn_predict_layers": 1,
+        "_full_attention_interval": 0,
+        "_ssm_inner_size": 6144,
+        "_ssm_state_size": 128,
+        "_ssm_group_count": 16,
+        "_ssm_conv_kernel": 4,
+    }.items():
+        setattr(b, k, v)
+
+    assert b._mamba_recurrent_state_bytes(n_parallel = 4) == 0
+
+
+def test_the_reported_regression_is_still_fixed(tmp_path):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True)
+
+    result = _launch(
+        backend,
+        gguf,
+        speculative_type = "auto",
+        n_ctx = 4096,
+        n_parallel = 4,
+    )
+
+    cmd = result["cmd"]
+    assert cmd[cmd.index("--fit") + 1] == "on"
+    assert _spec_of(cmd) == "none"
+    assert "draft-mtp" not in cmd
+    assert backend.spec_fallback_reason == "mtp_partial_offload"
+
+
+def test_the_stand_down_survives_a_64k_context(tmp_path):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True)
+
+    result = _launch(
+        backend,
+        gguf,
+        speculative_type = "auto",
+        n_ctx = 65536,
+        n_parallel = 4,
+    )
+
+    assert _spec_of(result["cmd"]) == "none"
+    assert backend.spec_fallback_reason == "mtp_partial_offload"
+
+
+@pytest.mark.parametrize("n_parallel", [1, 2, 4, 8])
+def test_the_verdict_does_not_depend_on_slot_count(tmp_path, n_parallel):
+    backend, gguf = _hybrid_mtp_backend(tmp_path, partial_offload = True)
+
+    result = _launch(
+        backend,
+        gguf,
+        speculative_type = "auto",
+        n_ctx = 4096,
+        n_parallel = n_parallel,
+    )
+
+    assert _spec_of(result["cmd"]) == "none"
+
+
+def test_nextn_larger_than_block_count_does_not_go_negative():
+    b = LlamaCppBackend()
+    for k, v in {
+        "_n_layers": 4,
+        "_nextn_predict_layers": 99,
+        "_full_attention_interval": 4,
+        "_ssm_inner_size": 6144,
+        "_ssm_state_size": 128,
+        "_ssm_group_count": 16,
+        "_ssm_conv_kernel": 4,
+    }.items():
+        setattr(b, k, v)
+
+    assert b._mamba_recurrent_state_bytes(n_parallel = 4) >= 0
+    assert b._estimate_kv_cache_bytes(4096, "f16") >= 0

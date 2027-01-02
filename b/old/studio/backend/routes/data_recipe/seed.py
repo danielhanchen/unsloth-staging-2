@@ -1,0 +1,1673 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""Seed inspect endpoints for data recipe."""
+
+from __future__ import annotations
+
+import asyncio
+
+from core.training.account_jobs import account_path, managed_account
+import base64
+import binascii
+import functools
+import json
+import os
+import re
+import shutil
+import threading
+from itertools import islice
+from pathlib import Path, PurePosixPath
+from typing import Any
+from uuid import uuid4
+
+from anyio import CancelScope, CapacityLimiter, Lock as _AnyioLock, to_thread
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File as FastAPIFile, Form
+
+from auth.authentication import allow_ambient_hf_token
+from core.data_recipe import packages
+from core.data_recipe.jsonable import to_preview_jsonable
+from hub.services.datasets.local_options import (
+    _sharded_splits,
+    _IGNORED_DATA_FILENAMES,
+    _MAX_MODULE_INFERENCE_FILES,
+    _METADATA_FILENAMES,
+    _SEP,
+    _SPLIT_KEYWORDS,
+)
+from hub.utils.dataset_cache import refuse_unauthorized_dataset_preview
+from hub.utils.hf_tokens import HfTokenArg, hf_token_arg
+from loggers import get_logger
+from utils.code_integrity import refused_library_message
+from utils.paths.lazy import LazyPath
+from utils.paths import ensure_dir, seed_uploads_root, unstructured_uploads_root
+from utils.security.parquet_brotli import BrotliParquetRefused
+from utils.utils import log_and_http_error
+from utils.upload_limits import (
+    LOCAL_SEED_UPLOAD_MAX_BYTES,
+    LOCAL_SEED_UPLOAD_MAX_LABEL,
+    UNSTRUCTURED_RECIPE_UPLOAD_MAX_BYTES,
+    UNSTRUCTURED_RECIPE_UPLOAD_MAX_LABEL,
+    UNSTRUCTURED_RECIPE_UPLOAD_TOTAL_MAX_BYTES,
+    UNSTRUCTURED_RECIPE_UPLOAD_TOTAL_MAX_LABEL,
+)
+
+from models.data_recipe import (
+    SeedInspectRequest,
+    SeedInspectResponse,
+    SeedInspectUploadRequest,
+    UnstructuredFileUploadResponse,
+)
+from utils.paths.path_utils import is_appledouble_metadata
+
+logger = get_logger(__name__)
+router = APIRouter()
+
+# Lazy: the plugin pulls heavy deps that delay port binding. False = probed, not installed.
+_CHUNKING: Any = None
+
+
+def _chunking() -> Any:
+    global _CHUNKING
+    if _CHUNKING is None:
+        final = packages.installed()
+        try:
+            from data_designer_unstructured_seed import chunking
+        except ImportError:
+            if final:
+                _CHUNKING = False
+        else:
+            _CHUNKING = chunking
+    return _CHUNKING or None
+
+
+DATA_EXTS = (".parquet", ".jsonl", ".json", ".csv")
+DEFAULT_SPLIT = "train"
+DEFAULT_CONFIG = "default"
+LOCAL_UPLOAD_EXTS = {".csv", ".json", ".jsonl", ".parquet"}
+# Each type needs a core.rag parser or MuPDF; a frontend parity test reads this literal.
+UNSTRUCTURED_ALLOWED_EXTS = {
+    ".pdf", ".docx", ".txt", ".md", ".markdown", ".html", ".htm", ".xhtml", ".xht",
+    ".doc", ".docm", ".dotx", ".dotm", ".odt", ".ott", ".rtf",
+    ".epub", ".mobi", ".fb2",
+    ".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".xlt", ".ods", ".ots",
+    ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".ppt", ".pps", ".odp", ".otp",
+    ".eml", ".msg", ".mht", ".mhtml",
+}  # fmt: skip
+# MuPDF is not thread-safe, so these run in the PDF worker pool.
+_MUPDF_EBOOK_EXTS = {".mobi", ".fb2"}
+SEED_UPLOAD_DIR = LazyPath(seed_uploads_root)
+UNSTRUCTURED_UPLOAD_ROOT = LazyPath(unstructured_uploads_root)
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+# Legacy node ids (n1, ...) never match: their dirs can be shared across recipes.
+_UPLOAD_UID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _validate_safe_id(value: str, label: str) -> str:
+    if not value or not _SAFE_ID_RE.match(value):
+        raise HTTPException(400, f"Invalid {label}: must be alphanumeric/dash/underscore only")
+    return value
+
+
+def _serialize_preview_value(value: Any) -> Any:
+    return to_preview_jsonable(value)
+
+
+def _serialize_preview_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {str(key): _serialize_preview_value(value) for key, value in row.items()} for row in rows
+    ]
+
+
+def _normalize_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    return trimmed if trimmed else None
+
+
+def _list_hf_repo_files(*, dataset_name: str, token: HfTokenArg) -> list[str]:
+    """Lists every repo file, so globs are judged against the whole listing."""
+    try:
+        from huggingface_hub import HfApi
+        from huggingface_hub.utils import HfHubHTTPError
+    except ImportError:
+        return []
+    try:
+        api = HfApi(token = token)
+        return api.list_repo_files(dataset_name, repo_type = "dataset", token = token)
+    except (HfHubHTTPError, OSError, ValueError):
+        return []
+
+
+def _list_hf_dataset_configs(*, dataset_name: str, token: HfTokenArg) -> list[dict[str, Any]]:
+    """Read configs from the card's configs block; config names need not match folder names."""
+    try:
+        from huggingface_hub import HfApi
+        from huggingface_hub.utils import HfHubHTTPError
+    except ImportError:
+        return []
+    try:
+        api = HfApi(token = token)
+        card_data = api.dataset_info(dataset_name, token = token).card_data
+        configs = (card_data or {}).get("configs") if card_data is not None else None
+    except (HfHubHTTPError, OSError, ValueError, AttributeError):
+        return []
+    return [config for config in (configs or []) if isinstance(config, dict)]
+
+
+def _as_pattern_list(paths: Any) -> list[str]:
+    if isinstance(paths, str):
+        return [paths]
+    if isinstance(paths, list):
+        return [path for path in paths if isinstance(path, str)]
+    return []
+
+
+def _patterns_for_split(
+    data_files: Any,
+    split: str,
+    *,
+    exact: bool = True,
+) -> list[str]:
+    if isinstance(data_files, str):
+        return [data_files] if _same_split(DEFAULT_SPLIT, split, exact) else []
+    if isinstance(data_files, dict):
+        for name, paths in data_files.items():
+            if _same_split(str(name), split, exact):
+                return _as_pattern_list(paths)
+        return []
+    if isinstance(data_files, list):
+        # Scan every entry: a split may be declared more than once.
+        patterns: list[str] = []
+        for entry in data_files:
+            if isinstance(entry, str):
+                if _same_split(DEFAULT_SPLIT, split, exact):
+                    patterns.append(entry)
+            elif isinstance(entry, dict) and _same_split(
+                str(entry.get("split") or ""), split, exact
+            ):
+                patterns.extend(_as_pattern_list(entry.get("path")))
+        return patterns
+    return []
+
+
+def _same_split(declared: str, split: str, exact: bool) -> bool:
+    return declared == split if exact else declared.lower() == split.lower()
+
+
+def _declared_split_patterns(
+    configs: list[dict[str, Any]],
+    split: str = DEFAULT_SPLIT,
+    subset: str | None = None,
+) -> list[str]:
+    config = _pick_config(configs, subset)
+    if config is None:
+        return []
+    declared = config.get("data_files")
+    named = _patterns_for_split(declared, split) or _patterns_for_split(
+        declared, split, exact = False
+    )
+    folder = _config_folder(config)
+    # Mirrors `_resolve_data_files`, which joins data_dir even if the pattern repeats it.
+    return [_normalized_glob(f"{folder}/{p}" if folder else p) for p in named]
+
+
+def _normalized_glob(pattern: str) -> str:
+    """Spell paths as list_repo_files does, or the glob matches nothing."""
+    parts: list[str] = []
+    for part in pattern.strip().split("/"):
+        if part in ("", "."):
+            continue
+        if part == ".." and parts and parts[-1] != "..":
+            parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _config_folder(config: dict[str, Any]) -> str:
+    folder = config.get("data_dir")
+    return _normalized_glob(folder) if isinstance(folder, str) else ""
+
+
+def _config_scope(configs: list[dict[str, Any]], subset: str | None) -> str:
+    config = _pick_config(configs, subset)
+    return _config_folder(config) if config else ""
+
+
+def _pick_config(configs: list[dict[str, Any]], subset: str | None) -> dict[str, Any] | None:
+    if subset:
+        # Exact name beats a case-folded match; no config_name means default.
+        names = [(c, str(c.get("config_name") or DEFAULT_CONFIG)) for c in configs]
+        return next(
+            (c for c, name in names if name == subset),
+            next((c for c, name in names if name.lower() == subset.lower()), None),
+        )
+    flagged = next((c for c in configs if c.get("default") is True), None)
+    if flagged is not None:
+        return flagged
+    if len(configs) == 1:
+        return configs[0]
+    # Exactly `default`: Default and DEFAULT must be asked for.
+    return next(
+        (c for c in configs if str(c.get("config_name") or DEFAULT_CONFIG) == DEFAULT_CONFIG),
+        None,
+    )
+
+
+class _GlobMatcher:
+    """Position-set walk: a backtracking regex goes exponential on globs like `**a**a**a...`."""
+
+    __slots__ = ("pattern", "_tokens")
+
+    def __init__(self, pattern: str, tokens: list[tuple[str, Any]]):
+        self.pattern = pattern
+        self._tokens = tokens
+
+    def match(self, text: str) -> bool:
+        n = len(text)
+        reach = {0}
+        for kind, arg in self._tokens:
+            nxt: set[int] = set()
+            if kind == "one":
+                nxt = {p + 1 for p in reach if p < n and arg.match(text, p)}
+            elif kind == "star":
+                # [^/]*: every position up to the next folder boundary.
+                for p in sorted(reach):
+                    if p in nxt:
+                        continue
+                    stop = text.find("/", p)
+                    nxt.update(range(p, (n if stop < 0 else stop) + 1))
+            elif kind == "any":
+                # .* stops at a newline.
+                for p in sorted(reach):
+                    if p in nxt:
+                        continue
+                    stop = text.find("\n", p)
+                    nxt.update(range(p, (n if stop < 0 else stop) + 1))
+            else:  # "dirs": (?:[^/]+/)*, whole non-empty folders or none
+                for p in sorted(reach):
+                    if p in nxt:
+                        continue
+                    nxt.add(p)
+                    q = p
+                    while True:
+                        slash = text.find("/", q)
+                        if slash <= q:
+                            break
+                        q = slash + 1
+                        nxt.add(q)
+            if not nxt:
+                return False
+            reach = nxt
+        return n in reach
+
+
+def _glob_to_regex(pattern: str) -> _GlobMatcher:
+    tokens: list[tuple[str, Any]] = []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "*" and pattern[i + 1 : i + 2] == "*":
+            if pattern[i + 2 : i + 3] == "/":
+                tokens.append(("dirs", None))
+                i += 3
+            else:
+                tokens.append(("any", None))
+                i += 2
+            continue
+        if char == "*":
+            tokens.append(("star", None))
+        elif char == "?":
+            tokens.append(("one", re.compile("[^/]")))
+        elif char == "[":
+            end = _class_end(pattern, i)
+            if end < 0:
+                tokens.append(("one", re.compile(r"\[")))
+            else:
+                body = pattern[i + 1 : end].replace("\\", "\\\\")
+                # Only `!` negates a glob class; a leading `^` is a character.
+                if body[:1] == "!":
+                    body = f"^{body[1:]}"
+                elif body[:1] == "^":
+                    body = f"\\^{body[1:]}"
+                tokens.append(("one", re.compile(f"[{body}]")))
+                i = end
+        else:
+            tokens.append(("one", re.compile(re.escape(char))))
+        i += 1
+    return _GlobMatcher(pattern, tokens)
+
+
+def _class_end(pattern: str, start: int) -> int:
+    i = start + 1
+    if pattern[i : i + 1] in ("!", "^"):
+        i += 1
+    if pattern[i : i + 1] == "]":
+        i += 1
+    closing = pattern.find("]", i)
+    return closing if closing > start else -1
+
+
+def _posix_tail(path: str) -> list[str]:
+    return [part for part in path.split("/") if part and part != "."]
+
+
+def _name_parts(path: str) -> tuple[str, str]:
+    """By hand only for plain relative ASCII names, which all pathlib versions read alike."""
+    if path.isascii() and not path.startswith("/") and "\\" not in path and ":" not in path:
+        name = path[path.rfind("/") + 1 :]
+        dot = name.rfind(".")
+        if name[:1] not in ("", ".") and dot < len(name) - 1:
+            return (name[dot:], name[:dot]) if dot > 0 else ("", name)
+    parsed = Path(path)
+    return parsed.suffix, parsed.stem
+
+
+def _marked_parts(path: str, prefix: str, which: str) -> list[str]:
+    parts = _posix_tail(path)
+    if which != "parts":
+        parts = parts[:-1]
+    return [part for part in parts if part.startswith(prefix) and set(part) != {"."}]
+
+
+def _files_under_patterns(
+    patterns: list[str],
+    data_files: list[str],
+    *,
+    as_the_loader_would: bool = False,
+) -> list[str]:
+    """Card globs obey loader skip rules; module-written patterns match plainly."""
+    matchers = [(pattern, _glob_to_regex(pattern)) for pattern in patterns]
+    if not as_the_loader_would:
+        return [f for f in data_files if any(m.match(f) for _, m in matchers)]
+    rules = [(m, _loader_path_facts(p)) for p, m in matchers]
+    kept = []
+    for f in data_files:
+        facts = None
+        for m, pattern_facts in rules:
+            if not m.match(f):
+                continue
+            if facts is None:
+                facts = _loader_path_facts(f)
+            if not _skipped_by_the_loader(facts, pattern_facts):
+                kept.append(f)
+                break
+    return kept
+
+
+def _loader_path_facts(path: str) -> tuple[int, int, str]:
+    """Hidden parts anywhere, dunder parts in parents, and the name."""
+    return (
+        len(_marked_parts(path, ".", "parts")),
+        len(_marked_parts(path, "__", "parent_parts")),
+        (_posix_tail(path) or [""])[-1],
+    )
+
+
+def _skipped_by_the_loader(
+    path_facts: tuple[int, int, str], pattern_facts: tuple[int, int, str]
+) -> bool:
+    """Loader skips hidden parts anywhere and dunder parts only in parents unless the pattern names them
+    (data/__train.json is read), and drops names in data_files.FILES_TO_IGNORE from globs unless the pattern is that
+    file itself."""
+    if path_facts[:2] != pattern_facts[:2]:
+        return True
+    name = path_facts[2]
+    return name in _IGNORED_DATA_FILENAMES and pattern_facts[2] != name
+
+
+def _common_parent(paths: list[str]) -> str:
+    parts = [Path(path).parent.as_posix().split("/") for path in paths]
+    shared: list[str] = []
+    for segments in zip(*parts):
+        if len(set(segments)) != 1 or segments[0] == ".":
+            break
+        shared.append(segments[0])
+    return "/".join(shared)
+
+
+def _label_in_name(name: str, label: str) -> bool:
+    """Match in place so sample-10BT survives; digits separate: train1 is train, training is not."""
+    return _label_matcher(label).search(name) is not None
+
+
+@functools.lru_cache(maxsize = 256)
+def _label_matcher(label: str) -> re.Pattern[str]:
+    return re.compile(rf"(?:^|{_SEP}){re.escape(label)}(?:$|{_SEP})")
+
+
+def _split_folder(lowered_path: str, labels: tuple[str, ...]) -> bool:
+    return any(
+        _label_in_name(part, label) for part in lowered_path.split("/")[:-1] for label in labels
+    )
+
+
+def _split_labels(split_lower: str) -> tuple[str, ...]:
+    """The names `datasets` accepts for this split: dev is validation, training is train."""
+    for canonical, aliases in _SPLIT_KEYWORDS.items():
+        if split_lower == canonical or split_lower in aliases:
+            return aliases
+    return (split_lower,)
+
+
+def _carries_another_split(path: str, split_lower: str) -> bool:
+    wanted = set(_split_labels(split_lower))
+    return any(
+        canonical not in wanted and _split_rank(path, canonical) <= 1
+        for canonical in _SPLIT_KEYWORDS
+    )
+
+
+def _split_rank(path: str, split_lower: str) -> int:
+    """Rank 0 if a folder carries the split, 1 if the file name does, else 2."""
+    lowered = path.lower()
+    labels = _split_labels(split_lower)
+    if _split_folder(lowered, labels):
+        return 0
+    # Only the final extension comes off: questions.train.parquet keeps its split.
+    stem = _name_parts(lowered)[1]
+    if any(_label_in_name(stem, label) for label in labels):
+        return 1
+    return 2
+
+
+def _in_subset(data_files: list[str], subset: str | None, split_lower: str) -> list[str]:
+    if not subset:
+        return data_files
+    subset_lower = subset.lower()
+    # Exact folder match first: a repo may hold both Foo/ and foo/.
+    in_folder = [f for f in data_files if subset in f.split("/")[:-1]] or [
+        f for f in data_files if subset_lower in f.lower().split("/")[:-1]
+    ]
+    if in_folder:
+        return in_folder
+    named = [f for f in data_files if _label_in_name(_name_parts(f.lower())[1], subset_lower)]
+    if any(_split_rank(f, split_lower) <= 1 for f in named):
+        return named
+    if any(_split_rank(f, split_lower) <= 1 for f in data_files):
+        return data_files
+    return named or data_files
+
+
+def _select_best_file(
+    data_files: list[str],
+    split: str = DEFAULT_SPLIT,
+    subset: str | None = None,
+) -> str | None:
+    if not data_files:
+        return None
+    split_lower = split.lower()
+    return sorted(
+        _in_subset(data_files, subset, split_lower),
+        key = lambda p: (_split_rank(p, split_lower), len(p)),
+    )[0]
+
+
+def _pattern_fits_the_split(
+    data_files: list[str], wanted: set[str], root: str, pattern: str
+) -> bool:
+    matcher = _glob_to_regex(pattern)
+    prefix = f"{root}/" if root and root != "." else ""
+    for path in data_files:
+        if not path.startswith(prefix):
+            continue
+        if bool(matcher.match(path[len(prefix) :])) != (path in wanted):
+            return False
+    return True
+
+
+def _candidate_patterns(stem: str, suffix: str, split_lower: str) -> list[str]:
+    stem_lower = stem.lower()
+    candidates: list[str] = []
+    for label in _split_labels(split_lower):
+        if stem_lower.startswith((f"{label}-", f"{label}_", f"{label}.")):
+            candidates.append(f"{stem[: len(label) + 1]}*{suffix}")
+        if stem_lower == label or stem_lower.endswith((f"_{label}", f"-{label}")):
+            # Keep the star: train.jsonl may be sharded beside train_2.jsonl.
+            candidates.append(f"{stem}*{suffix}")
+        at = stem_lower.find(label)
+        if at >= 0:
+            candidates.append(f"*{stem[at : at + len(label)]}*{suffix}")
+    # The whole name keeps train-main off train-socratic.
+    candidates.append(f"{stem}*{suffix}")
+    return list(dict.fromkeys(candidates))
+
+
+def _with_data_extension(pattern: str, suffix: str) -> str:
+    current = Path(pattern).suffix
+    if current.lower() in DATA_EXTS:
+        return pattern
+    if current and any(char in current for char in "*?["):
+        pattern = pattern[: -len(current)]
+    # fsspec refuses data/**.parquet: `**` has to be a whole component.
+    if pattern.endswith("**"):
+        pattern = f"{pattern}/*"
+    return f"{pattern}{suffix}"
+
+
+def _ext_rank(suffix: str) -> int:
+    """`datasets` draw order: parquet, jsonl, json, csv."""
+    return -DATA_EXTS.index(suffix) if suffix in DATA_EXTS else -99
+
+
+def _dominant_suffix(paths: list[str]) -> str:
+    counts: dict[str, int] = {}
+    # Slice the window as the loader does, then drop metadata within it.
+    window = sorted(paths)[:_MAX_MODULE_INFERENCE_FILES]
+    voting = [p for p in window if Path(p).name.lower() not in _METADATA_FILENAMES] or window
+    for path in voting:
+        # Each suffix votes, as in load.infer_module_for_data_files_list: a.csv.parquet votes csv too.
+        for part in Path(path).name.lower().split(".")[1:]:
+            counts[f".{part}"] = counts.get(f".{part}", 0) + 1
+    if not counts:
+        return ""
+
+    # Skip a winning extension that no file ends in, since it would match nothing.
+    for winner in sorted(counts, key = lambda s: (counts[s], _ext_rank(s)), reverse = True):
+        group = _builder_exts(winner)
+        named = next((Path(p).suffix for p in paths if Path(p).suffix.lower() in group), "")
+        if named:
+            return named
+    return ""
+
+
+# `datasets` loads .json and .jsonl with the same builder.
+_BUILDER_EXTS = ((".json", ".jsonl"),)
+
+
+def _builder_exts(suffix: str) -> tuple[str, ...]:
+    lowered = suffix.lower()
+    for group in _BUILDER_EXTS:
+        if lowered in group:
+            return group
+    return (lowered,)
+
+
+def _of_suffix(paths: list[str], suffix: str) -> list[str]:
+    group = _builder_exts(suffix)
+    return [p for p in paths if _name_parts(p)[0].lower() in group]
+
+
+def _extension_glob(paths: list[str], suffix: str, repo_files: list[str]) -> str:
+    """Shared .json/.jsonl glob if a split uses both, unless it would reach e.g. .json.gz."""
+    group = set(_builder_exts(suffix))
+    used = {Path(path).suffix.lower() for path in paths} & group
+    if len(used) < 2:
+        return suffix
+    stem = os.path.commonprefix(sorted(used))
+    matcher = re.compile(rf"{re.escape(stem)}[^/]*\Z", re.IGNORECASE)
+    scope = _common_parent(paths)
+    prefix = f"{scope}/" if scope else ""
+    if any(
+        path.startswith(prefix)
+        and Path(path).suffix.lower() not in group
+        and matcher.search(Path(path).name)
+        for path in repo_files
+    ):
+        return suffix
+    return f"{stem}*"
+
+
+def _common_name_prefix(paths: list[str]) -> str:
+    return os.path.commonprefix([Path(path).stem for path in paths]) if paths else ""
+
+
+def _name_initials(paths: list[str]) -> str:
+    """Only alphanumerics enter the glob class, so nothing reads as glob syntax."""
+    initials = sorted({Path(path).name[:1] for path in paths if Path(path).name[:1].isalnum()})
+    if not initials or len(initials) != len({Path(path).name[:1] for path in paths}):
+        return ""
+    return "".join(initials)
+
+
+def _staged_split_files(
+    data_files: list[str],
+    labels: tuple[str, ...],
+    scope: str = "",
+) -> set[str]:
+    """Strip the scope first, since sharded names start at data/."""
+    prefix = f"{scope}/" if scope else ""
+    inside = [path[len(prefix) :] for path in data_files if path.startswith(prefix)]
+    grouped = _sharded_splits([PurePosixPath(path) for path in inside])
+    if not grouped:
+        return set()
+    staged = {
+        f"{prefix}{path.as_posix()}"
+        for split, paths in grouped.items()
+        if split.lower() in labels
+        for path in paths
+    }
+    return staged if staged < set(data_files) else set()
+
+
+def _anchor(dataset_name: str, root: str) -> str:
+    base = f"datasets/{dataset_name}"
+    return f"{base}/{root}" if root and root != "." else base
+
+
+def _name_finals(paths: list[str]) -> str:
+    finals = {Path(path).stem[-1:] for path in paths}
+    return "".join(sorted(finals)) if finals and all(c.isalnum() for c in finals) else ""
+
+
+def _widened_declared_pattern(
+    declared_files: list[str],
+    data_files: list[str],
+    split_lower: str,
+    suffix: str,
+    *,
+    fallback_glob: bool = False,
+) -> str:
+    parent = _common_parent(declared_files)
+    base = f"{parent}/**" if parent else "**"
+    prefix = f"{parent}/" if parent else ""
+    wanted = set(declared_files)
+    candidates = [f"{base}/*{label}*{suffix}" for label in _split_labels(split_lower)]
+    candidates += [f"{prefix}**/*{label}*/**/*{suffix}" for label in _split_labels(split_lower)]
+    shared_name = _common_name_prefix(declared_files)
+    if shared_name:
+        candidates.append(f"{prefix}{shared_name}*{suffix}")
+        candidates.append(f"{prefix}**/{shared_name}*{suffix}")
+    # A glob class is the only union the reader understands; it rejects `{a,b}`.
+    initials = _name_initials(declared_files)
+    finals = _name_finals(declared_files)
+    if initials:
+        candidates.append(f"{prefix}**/[{initials}]*{suffix}")
+    if finals:
+        candidates.append(f"{prefix}**/*[{finals}]{suffix}")
+    if initials and finals:
+        candidates.append(f"{prefix}**/[{initials}]*[{finals}]{suffix}")
+    candidates += sorted(wanted)
+    for candidate in candidates:
+        if set(_files_under_patterns([candidate], data_files)) == wanted:
+            return candidate
+    # A card refuses an inexact glob, while a guess (fallback_glob) falls back to the folder.
+    return f"{base}/*{suffix}" if fallback_glob else ""
+
+
+def _resolve_seed_hf_path(
+    dataset_name: str,
+    data_files: list[str],
+    split: str = DEFAULT_SPLIT,
+    subset: str | None = None,
+    configs: list[dict[str, Any]] | None = None,
+    repo_files: list[str] | None = None,
+) -> str | None:
+    declared = _declared_split_patterns(configs or [], split, subset)
+    declared_files = _files_under_patterns(declared, data_files, as_the_loader_would = True)
+    # The card's mapping beats folder-name guesses, if it resolves to existing files.
+    if declared_files:
+        suffix = _dominant_suffix(declared_files)
+        declared_files = _of_suffix(declared_files, suffix)
+        exact = suffix
+        suffix = _extension_glob(declared_files, suffix, repo_files or data_files)
+        if suffix == exact and len({Path(f).suffix.lower() for f in declared_files}) > 1:
+            # No glob takes just .json and .jsonl here, so the card is refused.
+            return None
+        pattern = ""
+        if len(declared) == 1:
+            pattern = _with_data_extension(declared[0], suffix)
+        # The reader skips no hidden folders, so the pattern must match exactly the declared files.
+        if not pattern or set(declared_files) != set(_files_under_patterns([pattern], data_files)):
+            pattern = _widened_declared_pattern(declared_files, data_files, split.lower(), suffix)
+        # Unrepresentable mappings are refused (422), never approximated.
+        return f"datasets/{dataset_name}/{pattern}" if pattern else None
+
+    # Narrow to the subset first so the pattern cannot span other configs.
+    folder = _config_scope(configs or [], subset)
+    scoped = _in_subset(
+        [f for f in data_files if f.startswith(f"{folder}/")] or data_files
+        if folder
+        else data_files,
+        subset,
+        split.lower(),
+    )
+    split_lower = split.lower()
+    labels = _split_labels(split_lower)
+    staged = _staged_split_files(scoped, labels, folder)
+    selected = _select_best_file(sorted(staged) or scoped, split)
+    if not selected:
+        return None
+
+    suffix = Path(selected).suffix
+    ext = suffix.lower()
+    if ext not in DATA_EXTS:
+        return f"datasets/{dataset_name}/{selected}"
+
+    parent = Path(selected).parent.as_posix()
+    base = f"datasets/{dataset_name}"
+    if parent and parent != ".":
+        base = f"{base}/{parent}"
+
+    if _split_folder(selected.lower(), labels):
+        # train_a and train_b are one split, so rooting at either drops half.
+        folders = staged or {f for f in scoped if _split_rank(f, split_lower) == 0}
+        root = _common_parent(sorted(folders | {selected}))
+        if root != parent:
+            for label in labels:
+                # The four shapes `local_options._DIR_NAME_KEYWORD_PATTERNS` accepts.
+                for shape in (
+                    f"**/{label}/**/*{ext}",
+                    f"**/{label}{_SEP}*/**/*{ext}",
+                    f"**/*{_SEP}{label}/**/*{ext}",
+                    f"**/*{_SEP}{label}{_SEP}*/**/*{ext}",
+                    # Looser shapes for train/ beside sets/train_a/, used only if the listing confirms them.
+                    f"**/{label}*/**/*{ext}",
+                    f"**/*{label}*/**/*{ext}",
+                ):
+                    if _pattern_fits_the_split(data_files, folders, root, shape):
+                        return f"{_anchor(dataset_name, root)}/{shape}"
+    else:
+        wanted = staged or {f for f in scoped if _split_rank(f, split_lower) <= 1}
+        # Shards in sibling folders anchor at their shared parent: the loader reads them as one split.
+        spread = any(Path(f).parent.as_posix() != parent for f in wanted)
+        root = _common_parent(sorted(wanted | {selected})) if spread else parent
+        stem = Path(selected).name[: -len(suffix)]
+        for candidate in _candidate_patterns(stem, suffix, split_lower):
+            pattern = f"**/{candidate}" if spread else candidate
+            if _pattern_fits_the_split(data_files, wanted, root, pattern):
+                return f"{_anchor(dataset_name, root)}/{pattern}"
+        # Widen only if every neighbour is labelled: an unlabelled file may belong to this split.
+        prefix = f"{root}/" if root and root != "." else ""
+        neighbours = [f for f in data_files if f.startswith(prefix) and f not in wanted]
+        if len(wanted) > 1 and all(_carries_another_split(f, split_lower) for f in neighbours):
+            widened = _widened_declared_pattern(
+                sorted(wanted), data_files, split_lower, suffix, fallback_glob = True
+            )
+            return f"datasets/{dataset_name}/{widened}"
+    return f"{base}/**/*{ext}"
+
+
+def _build_stream_load_kwargs(
+    *,
+    dataset_name: str,
+    split: str,
+    subset: str | None,
+    token: HfTokenArg,
+    data_file: str | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "path": dataset_name,
+        "split": split,
+        "streaming": True,
+        "trust_remote_code": False,
+        "token": token,
+    }
+    if data_file:
+        kwargs["data_files"] = [data_file]
+    if subset:
+        kwargs["name"] = subset
+    return kwargs
+
+
+def _load_preview_rows(
+    *, load_dataset_fn, load_kwargs: dict[str, Any], preview_size: int
+) -> list[dict[str, Any]]:
+    streamed_ds = load_dataset_fn(**load_kwargs)
+    features = getattr(streamed_ds, "features", None) if managed_account() else None
+    undecoded = _images_undecoded(features) if features else None
+    if undecoded is None or undecoded == features:
+        return [row for row in islice(streamed_ds, preview_size)]
+    # Image cells stay dicts so local paths are account-checked before opening.
+    tokens = getattr(streamed_ds, "_token_per_repo_id", None)
+    return [
+        _decode_hub_images(undecoded, row, tokens)
+        for row in islice(streamed_ds.cast(undecoded), preview_size)
+    ]
+
+
+def _images_undecoded(feature):
+    import dataclasses
+
+    from datasets import Image
+
+    if isinstance(feature, Image):
+        return dataclasses.replace(feature, decode = False)
+    if isinstance(feature, dict):
+        return type(feature)({key: _images_undecoded(value) for key, value in feature.items()})
+    if isinstance(feature, list):
+        return [_images_undecoded(value) for value in feature]
+    if dataclasses.is_dataclass(feature) and getattr(feature, "feature", None) is not None:
+        return dataclasses.replace(feature, feature = _images_undecoded(feature.feature))
+    return feature
+
+
+def _is_hub_path(path) -> bool:
+    from datasets import config
+
+    if not isinstance(path, str):
+        return False
+    parts = path.split("::")
+    source = parts[-1]
+    return (source.startswith("hf://") or source.startswith(f"{config.HF_ENDPOINT}/")) and not any(
+        part.startswith("file:") for part in parts
+    )
+
+
+def _decode_hub_images(feature, value, tokens):
+    from datasets import Image
+
+    if isinstance(feature, Image):
+        if (
+            isinstance(value, dict)
+            and value.get("bytes") is None
+            and _is_hub_path(value.get("path"))
+        ):
+            try:
+                return Image(mode = feature.mode).decode_example(value, token_per_repo_id = tokens)
+            except Exception:
+                return value
+        return value
+    if isinstance(feature, dict) and isinstance(value, dict):
+        return {
+            key: _decode_hub_images(feature[key], item, tokens) if key in feature else item
+            for key, item in value.items()
+        }
+    inner = (
+        feature[0] if isinstance(feature, list) and feature else getattr(feature, "feature", None)
+    )
+    if inner is not None and isinstance(value, list):
+        return [_decode_hub_images(inner, item, tokens) for item in value]
+    return value
+
+
+def _extract_columns(rows: list[dict[str, Any]]) -> list[str]:
+    columns_seen: dict[str, None] = {}
+    for row in rows:
+        for key in row.keys():
+            columns_seen[str(key)] = None
+    return list(columns_seen.keys())
+
+
+def _sanitize_filename(filename: str) -> str:
+    name = Path(filename).name.strip().replace("\x00", "")
+    if not name:
+        return "seed_upload"
+    return name
+
+
+def _decode_base64_payload(content_base64: str) -> bytes:
+    raw = content_base64.strip()
+    if "," in raw and raw.lower().startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    try:
+        return base64.b64decode(raw, validate = True)
+    except binascii.Error as exc:
+        raise HTTPException(status_code = 400, detail = "invalid base64 payload") from exc
+
+
+# Match the recipe's DuckDB read: no type or date inference.
+_JSON_READ_OPTIONS = {"dtype": False, "convert_dates": False}
+
+
+def _read_preview_rows_from_local_file(path: Path, preview_size: int) -> list[dict[str, Any]]:
+    account_path(path)
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            refused_library_message(exc, "The seed preview")
+            or "seed inspect dependencies unavailable",
+            event = "data_recipe.seed.dependencies_unavailable",
+            log = logger,
+        ) from exc
+
+    ext = path.suffix.lower()
+    try:
+        if ext == ".csv":
+            # Keep text as written: inference turns 007 into 7 and NA into missing.
+            csv_options = {
+                "encoding": "utf-8-sig",
+                "dtype": str,
+                "keep_default_na": False,
+                "na_values": [""],
+            }
+            df = pd.read_csv(path, nrows = preview_size, **csv_options)
+            df.columns = df.columns.str.strip()
+            unnamed = [c for c in df.columns if c == "" or c.startswith("Unnamed:")]
+            if unnamed:
+                df = df.drop(columns = unnamed)
+                full_df = pd.read_csv(path, **csv_options)
+                full_df.columns = full_df.columns.str.strip()
+                full_df = full_df.drop(columns = unnamed)
+                tmp_csv = path.with_suffix(".tmp.csv")
+                full_df.to_csv(tmp_csv, index = False, encoding = "utf-8")
+                tmp_csv.replace(path)
+        elif ext == ".jsonl":
+            df = pd.read_json(path, lines = True, **_JSON_READ_OPTIONS).head(preview_size)
+        elif ext == ".json":
+            try:
+                df = pd.read_json(path, **_JSON_READ_OPTIONS).head(preview_size)
+            except ValueError:
+                df = pd.read_json(path, lines = True, **_JSON_READ_OPTIONS).head(preview_size)
+        elif ext == ".parquet":
+            import pyarrow.parquet as pq
+
+            # Decode only the preview rows: a compressed upload can inflate to GBs.
+            parquet_file = pq.ParquetFile(path)
+            batch = next(parquet_file.iter_batches(batch_size = preview_size), None)
+            df = (
+                batch if batch is not None else parquet_file.schema_arrow.empty_table()
+            ).to_pandas()
+        else:
+            raise HTTPException(status_code = 422, detail = f"unsupported file type: {ext}")
+    except HTTPException:
+        raise
+    except (ValueError, OSError) as exc:
+        raise log_and_http_error(
+            exc,
+            422,
+            str(exc) if isinstance(exc, BrotliParquetRefused) else "seed inspect failed",
+            event = "data_recipe.seed.local_preview_failed",
+            log = logger,
+        ) from exc
+
+    rows = df.to_dict(orient = "records")
+    return _serialize_preview_rows(rows)
+
+
+def _read_preview_rows_from_unstructured_file(
+    *, path: Path, preview_size: int, chunk_size: int | None, chunk_overlap: int | None
+) -> list[dict[str, Any]]:
+    account_path(path)
+    chunking = _chunking()
+    if chunking is None:
+        raise HTTPException(
+            500,
+            "Unstructured seed support not available (missing data_designer_unstructured_seed)",
+        )
+    size, overlap = chunking.resolve_chunking(chunk_size, chunk_overlap)
+    try:
+        rows = chunking.build_unstructured_preview_rows(
+            source_path = path,
+            preview_size = preview_size,
+            chunk_size = size,
+            chunk_overlap = overlap,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+        raise log_and_http_error(
+            exc,
+            422,
+            "seed inspect failed",
+            event = "data_recipe.seed.unstructured_preview_failed",
+            log = logger,
+        ) from exc
+    return _serialize_preview_rows(rows)
+
+
+def _read_preview_rows_from_multi_files(
+    *,
+    block_id: str,
+    file_ids: list[str],
+    file_names: list[str],
+    preview_size: int,
+    chunk_size: int | None,
+    chunk_overlap: int | None,
+) -> tuple[list[dict[str, str]], int]:
+    chunking = _chunking()
+    if chunking is None:
+        raise HTTPException(
+            500,
+            "Unstructured seed support not available (missing data_designer_unstructured_seed)",
+        )
+
+    return chunking.build_multi_file_preview(
+        file_entries = _multi_file_entries(block_id, file_ids, file_names),
+        preview_size = preview_size,
+        chunk_size = chunk_size,
+        chunk_overlap = chunk_overlap,
+    )
+
+
+def _multi_file_entries(
+    block_id: str, file_ids: list[str], file_names: list[str]
+) -> list[tuple[Path, str]]:
+    _validate_safe_id(block_id, "block_id")
+    block_dir = UNSTRUCTURED_UPLOAD_ROOT / block_id
+    file_entries: list[tuple[Path, str]] = []
+    for fid, fname in zip(file_ids, file_names):
+        extracted = block_dir / f"{fid}.extracted.txt"
+        if not extracted.exists():
+            raise HTTPException(404, f"Extracted text not found for file: {fname} (id: {fid})")
+        file_entries.append((extracted, fname))
+    return file_entries
+
+
+def _require_own_seed_source(dataset_name: str) -> None:
+    """load_dataset also reads a local folder, its dataset card's data_files and any links in it, and a
+    check before the read cannot pin what the read opens. A managed account previews Hub ids only, as
+    the UI does; its own files go through /seed/inspect-upload."""
+    if not managed_account():
+        return
+    parts = dataset_name.split("/")
+    hub_id = len(parts) == 2 and all(
+        part not in {"", ".", ".."} and all(c.isalnum() or c in "-_." for c in part)
+        for part in parts
+    )
+    if hub_id:
+        # Only a well-formed id reaches the filesystem: a UNC name starts SMB auth on Windows.
+        try:
+            hub_id = not Path(dataset_name).expanduser().exists()
+        except (ValueError, RuntimeError, OSError):
+            hub_id = False
+    if not hub_id:
+        raise HTTPException(
+            status_code = 403,
+            detail = "dataset_name must be a Hugging Face repo id like org/repo",
+        )
+
+
+@router.post("/seed/inspect", response_model = SeedInspectResponse)
+def inspect_seed_dataset(
+    payload: SeedInspectRequest, allow_ambient_token: bool = Depends(allow_ambient_hf_token)
+) -> SeedInspectResponse:
+    dataset_name = payload.dataset_name.strip()
+    if not dataset_name or dataset_name.count("/") < 1:
+        raise HTTPException(
+            status_code = 400,
+            detail = "dataset_name must be a Hugging Face repo id like org/repo",
+        )
+    _require_own_seed_source(dataset_name)
+
+    split = _normalize_optional_text(payload.split) or DEFAULT_SPLIT
+    subset = _normalize_optional_text(payload.subset)
+    # A hardcoded False would give UI sessions the ambient token fallback too.
+    token = hf_token_arg(
+        _normalize_optional_text(payload.hf_token),
+        allow_ambient_token = allow_ambient_token and not managed_account(),
+    )
+    preview_size = int(payload.preview_size)
+    refuse_unauthorized_dataset_preview(token, dataset_name)
+
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            refused_library_message(exc, "The seed preview")
+            or "seed inspect dependencies unavailable",
+            event = "data_recipe.seed.dependencies_unavailable",
+            log = logger,
+        ) from exc
+
+    preview_rows: list[dict[str, Any]] = []
+    repo_files = _list_hf_repo_files(dataset_name = dataset_name, token = token)
+    data_files = [file for file in repo_files if file.lower().endswith(DATA_EXTS)]
+    configs = _list_hf_dataset_configs(dataset_name = dataset_name, token = token)
+
+    # Preview the same files the recipe will read.
+    declared_files = _files_under_patterns(
+        _declared_split_patterns(configs, split, subset),
+        data_files,
+        as_the_loader_would = True,
+    )
+    declared_files = _of_suffix(declared_files, _dominant_suffix(declared_files))
+    # A folder-only config declares no files, so preview its folder.
+    folder = _config_scope(configs, subset)
+    in_folder = [f for f in data_files if f.startswith(f"{folder}/")] if folder else []
+    selected_file = _select_best_file(declared_files or in_folder or data_files, split, subset)
+    if selected_file:
+        try:
+            single_file_kwargs = _build_stream_load_kwargs(
+                dataset_name = dataset_name,
+                split = split,
+                subset = subset,
+                token = token,
+                data_file = selected_file,
+            )
+            preview_rows = _load_preview_rows(
+                load_dataset_fn = load_dataset,
+                load_kwargs = single_file_kwargs,
+                preview_size = preview_size,
+            )
+        except (ValueError, OSError, RuntimeError):
+            preview_rows = []
+
+    if not preview_rows:
+        try:
+            split_kwargs = _build_stream_load_kwargs(
+                dataset_name = dataset_name,
+                split = split,
+                subset = subset,
+                token = token,
+            )
+            preview_rows = _load_preview_rows(
+                load_dataset_fn = load_dataset,
+                load_kwargs = split_kwargs,
+                preview_size = preview_size,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise log_and_http_error(
+                exc,
+                422,
+                str(exc) if isinstance(exc, BrotliParquetRefused) else "seed inspect failed",
+                event = "data_recipe.seed.hf_preview_failed",
+                log = logger,
+            ) from exc
+
+    if not preview_rows:
+        raise HTTPException(status_code = 422, detail = "dataset appears empty or unreadable")
+    preview_rows = _serialize_preview_rows(preview_rows)
+    columns = _extract_columns(preview_rows)
+
+    if not data_files:
+        resolved_path = f"datasets/{dataset_name}/**/*.parquet"
+    else:
+        resolved_path = _resolve_seed_hf_path(
+            dataset_name, data_files, split, subset, configs, repo_files
+        )
+        if not resolved_path:
+            raise HTTPException(status_code = 422, detail = "unable to resolve seed dataset path")
+
+    return SeedInspectResponse(
+        dataset_name = dataset_name,
+        resolved_path = resolved_path,
+        columns = columns,
+        preview_rows = preview_rows,
+        split = split,
+        subset = subset,
+    )
+
+
+def _extract_text_from_file(file_path: Path, ext: str) -> str:
+    if ext in {".txt", ".md"}:
+        from core.rag import parsers
+        raw = "\n\n".join(page.text for page in parsers.parse(str(file_path)))
+    elif ext == ".pdf":
+        from core.rag import config, pdf_ocr
+        raw = pdf_ocr.extract_text(str(file_path), config.OCR_SCANNED, config.OCR_MAX_PAGES)
+    elif ext in _MUPDF_EBOOK_EXTS:
+        from core.rag import parsers
+        raw = parsers.mupdf_document_text(str(file_path))
+    elif ext in UNSTRUCTURED_ALLOWED_EXTS:
+        from core.rag import parsers
+        raw = "\n\n".join(page.text for page in parsers.parse(str(file_path)))
+    else:
+        raise ValueError(f"Unsupported file type: {ext}")
+
+    chunking = _chunking()
+    if chunking is None:
+        return raw
+    return chunking.normalize_unstructured_text(raw)
+
+
+_pdf_extraction_limiter = CapacityLimiter(2)
+_document_extraction_limiter = CapacityLimiter(2)
+
+
+async def _extract_text_from_file_async(file_path: Path, ext: str) -> str:
+    if ext in _MUPDF_EBOOK_EXTS:
+        from core.rag import parsers
+
+        raw = await _with_pdf_reader(parsers.mupdf_document_text, str(file_path))
+        chunking = _chunking()
+        return chunking.normalize_unstructured_text(raw) if chunking is not None else raw
+    if ext != ".pdf":
+        # Threaded so large files don't stall the event loop; limited to spare the shared pool.
+        return await to_thread.run_sync(
+            _extract_text_from_file, file_path, ext, limiter = _document_extraction_limiter
+        )
+    from core.rag import config, pdf_ocr
+
+    raw = await _with_pdf_reader(
+        pdf_ocr.extract_text, str(file_path), config.OCR_SCANNED, config.OCR_MAX_PAGES
+    )
+    chunking = _chunking()
+    return chunking.normalize_unstructured_text(raw) if chunking is not None else raw
+
+
+# One upload per block between budget check and raw write, since those steps await.
+_BLOCK_UPLOAD_LOCKS: dict[str, _AnyioLock] = {}
+
+
+async def _with_pdf_reader(read, *args) -> str:
+    from core.rag.pdf_worker import stop_when
+
+    stopped = threading.Event()
+
+    def reading() -> str:
+        with stop_when(stopped.is_set):
+            return read(*args)
+
+    async with _pdf_extraction_limiter:
+        return await _to_completion(reading, stop = stopped.set)
+
+
+async def _to_completion(
+    fn,
+    *args,
+    stop = lambda: None,
+):
+    """On cancel, calls stop and still waits, so cleanup cannot race the thread."""
+    task = asyncio.ensure_future(to_thread.run_sync(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        stop()
+        # Neither repeated task cancel nor AnyIO cancel scopes may run cleanup before the thread ends.
+        with CancelScope(shield = True):
+            while not task.done():
+                try:
+                    await asyncio.wait([task])
+                except asyncio.CancelledError:
+                    continue
+        if not task.cancelled():
+            task.exception()  # seen here, or asyncio logs it as never retrieved
+        raise
+
+
+def _get_block_total_size(block_dir: Path) -> int:
+    if not block_dir.exists():
+        return 0
+    total = 0
+    for f in block_dir.iterdir():
+        if not f.is_file():
+            continue
+        if f.name.endswith(".extracted.txt") or f.name.endswith(".meta.json"):
+            continue
+        # remove_unstructured_file keys on the name up to the first dot.
+        if is_appledouble_metadata(f):
+            continue
+        # A delete on the event loop can remove a file mid-scan.
+        try:
+            total += f.stat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
+def _require_within_budget(size_bytes: int, budget: int) -> None:
+    if size_bytes > UNSTRUCTURED_RECIPE_UPLOAD_MAX_BYTES:
+        raise HTTPException(
+            413,
+            f"File too large ({size_bytes} bytes). Maximum is {UNSTRUCTURED_RECIPE_UPLOAD_MAX_LABEL}.",
+        )
+    if size_bytes > budget:
+        raise HTTPException(
+            413,
+            f"Total upload limit ({UNSTRUCTURED_RECIPE_UPLOAD_TOTAL_MAX_LABEL}) exceeded",
+        )
+
+
+def _require_unstructured_ext(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    if ext not in UNSTRUCTURED_ALLOWED_EXTS:
+        raise HTTPException(
+            400,
+            f"Unsupported file type: {ext}. Allowed: {', '.join(sorted(UNSTRUCTURED_ALLOWED_EXTS))}",
+        )
+    return ext
+
+
+def _read_native_drop(lease: str, budget: int) -> tuple[str, bytes]:
+    """Reads a desktop drop only via its signed lease."""
+    from utils.native_path_leases import NativePathLeaseError, verify_native_path_lease
+
+    try:
+        grant = verify_native_path_lease(
+            lease,
+            operation = "attach",
+            expected_kind = "attachment",
+            expected_path_type = "file",
+            allowed_suffixes = sorted(UNSTRUCTURED_ALLOWED_EXTS),
+        )
+    except NativePathLeaseError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    account_path(grant.canonical_path)
+    _require_unstructured_ext(grant.canonical_path.name)
+    try:
+        size_bytes = grant.canonical_path.stat().st_size
+    except OSError as exc:
+        raise HTTPException(400, "Dropped file could not be read.") from exc
+    _require_within_budget(size_bytes, budget)
+
+    try:
+        with grant.canonical_path.open("rb") as source:
+            content = source.read(budget + 1)
+    except OSError as exc:
+        raise HTTPException(400, "Dropped file could not be read.") from exc
+    _require_within_budget(len(content), budget)
+    return grant.canonical_path.name, content
+
+
+async def _store_unstructured_raw(file, block_dir: Path, native_path_lease):
+    # Must not create the block dir: a refused upload leaves no directory behind.
+    budget = UNSTRUCTURED_RECIPE_UPLOAD_TOTAL_MAX_BYTES - await to_thread.run_sync(
+        _get_block_total_size, block_dir
+    )
+
+    # isinstance because an unfilled Form param is truthy.
+    lease = native_path_lease if isinstance(native_path_lease, str) else None
+    if lease:
+        original_filename, content = await to_thread.run_sync(_read_native_drop, lease, budget)
+    elif file is not None and hasattr(file, "read"):
+        original_filename = file.filename or "upload"
+        # Check before the read, so a rejected upload is never pulled into memory.
+        _require_unstructured_ext(original_filename)
+        limit = max(0, min(UNSTRUCTURED_RECIPE_UPLOAD_MAX_BYTES, budget))
+        content = await file.read(limit + 1)
+        if len(content) > limit:
+            declared = getattr(file, "size", None)
+            _require_within_budget(
+                declared if isinstance(declared, int) and declared > limit else len(content),
+                budget,
+            )
+    else:
+        raise HTTPException(400, "No file was provided.")
+
+    ext = Path(original_filename).suffix.lower()
+    size_bytes = len(content)
+
+    if size_bytes == 0:
+        raise HTTPException(400, "Empty file not allowed")
+
+    _require_within_budget(size_bytes, budget)
+    ensure_dir(block_dir)
+
+    file_id = uuid4().hex
+    raw_path = block_dir / f"{file_id}{ext}"
+    try:
+        await _to_completion(raw_path.write_bytes, content)
+    except BaseException:
+        raw_path.unlink(missing_ok = True)
+        raise
+    return original_filename, content, raw_path, file_id
+
+
+@router.post("/seed/upload-unstructured-file")
+async def upload_unstructured_file(
+    file: UploadFile | None = FastAPIFile(None),
+    block_id: str = Form(...),
+    native_path_lease: str | None = Form(None, alias = "nativePathLease"),
+) -> UnstructuredFileUploadResponse:
+    _validate_safe_id(block_id, "block_id")
+
+    block_dir = UNSTRUCTURED_UPLOAD_ROOT / block_id
+    lock = _BLOCK_UPLOAD_LOCKS.setdefault(block_id, _AnyioLock())
+    try:
+        async with lock:
+            original_filename, content, raw_path, file_id = await _store_unstructured_raw(
+                file, block_dir, native_path_lease
+            )
+    finally:
+        if not lock.locked() and not lock.statistics().tasks_waiting:
+            _BLOCK_UPLOAD_LOCKS.pop(block_id, None)
+    ext = Path(original_filename).suffix.lower()
+    size_bytes = len(content)
+    # Already on disk; don't hold the document in memory while waiting to extract.
+    del content
+
+    extracted_path = block_dir / f"{file_id}.extracted.txt"
+    try:
+        extracted_text = await _extract_text_from_file_async(raw_path, ext)
+        # isspace() avoids strip() copying huge text on the event loop.
+        if not extracted_text or extracted_text.isspace():
+            raw_path.unlink(missing_ok = True)
+            return UnstructuredFileUploadResponse(
+                file_id = file_id,
+                filename = original_filename,
+                size_bytes = size_bytes,
+                status = "error",
+                error = "No extractable text found in file",
+            )
+        await _to_completion(
+            functools.partial(extracted_path.write_text, extracted_text, encoding = "utf-8")
+        )
+    except ImportError as e:
+        raw_path.unlink(missing_ok = True)
+        extracted_path.unlink(missing_ok = True)
+        missing = getattr(e, "name", None)
+        expected_missing = {
+            ".pdf": "pymupdf4llm",
+            **dict.fromkeys((".docx", ".docm", ".dotx", ".dotm"), "docx"),
+            **dict.fromkeys(_MUPDF_EBOOK_EXTS, "pymupdf"),
+        }.get(ext)
+        if isinstance(e, ModuleNotFoundError) and missing == expected_missing:
+            # python-docx imports as docx, and PyPI's "docx" is another package.
+            package = {"docx": "python-docx"}.get(missing, missing)
+            logger.error(
+                "data_recipe.seed.text_extraction_dependency_missing",
+                error = str(e),
+                missing = missing,
+                exc_info = True,
+            )
+            return UnstructuredFileUploadResponse(
+                file_id = file_id,
+                filename = original_filename,
+                size_bytes = size_bytes,
+                status = "error",
+                error = f"Cannot read {ext} files: the '{package}' package is not installed.",
+            )
+        logger.error(
+            "data_recipe.seed.text_extraction_failed",
+            error = str(e),
+            exc_info = True,
+        )
+        return UnstructuredFileUploadResponse(
+            file_id = file_id,
+            filename = original_filename,
+            size_bytes = size_bytes,
+            status = "error",
+            error = "Text extraction failed.",
+        )
+    except Exception as e:
+        from core.rag.pdf_ocr import PDFOCRError
+        from core.rag.pdf_worker import PdfStopped
+
+        raw_path.unlink(missing_ok = True)
+        extracted_path.unlink(missing_ok = True)
+        logger.error(
+            "data_recipe.seed.text_extraction_failed",
+            error = str(e),
+            exc_info = True,
+        )
+        return UnstructuredFileUploadResponse(
+            file_id = file_id,
+            filename = original_filename,
+            size_bytes = size_bytes,
+            status = "error",
+            error = str(e) if isinstance(e, (PDFOCRError, PdfStopped)) else "Text extraction failed.",
+        )
+
+    except BaseException:
+        raw_path.unlink(missing_ok = True)
+        extracted_path.unlink(missing_ok = True)
+        raise
+
+    try:
+        meta_path = block_dir / f"{file_id}.meta.json"
+        meta_path.write_text(
+            json.dumps({"original_filename": original_filename, "size_bytes": size_bytes}),
+            encoding = "utf-8",
+        )
+    except OSError:
+        raw_path.unlink(missing_ok = True)
+        extracted_path.unlink(missing_ok = True)
+        return UnstructuredFileUploadResponse(
+            file_id = file_id,
+            filename = original_filename,
+            size_bytes = size_bytes,
+            status = "error",
+            error = "Failed to save file metadata",
+        )
+
+    return UnstructuredFileUploadResponse(
+        file_id = file_id,
+        filename = original_filename,
+        size_bytes = size_bytes,
+        status = "ok",
+    )
+
+
+@router.delete("/seed/unstructured-file/{block_id}/{file_id}")
+async def remove_unstructured_file(block_id: str, file_id: str):
+    _validate_safe_id(block_id, "block_id")
+    _validate_safe_id(file_id, "file_id")
+
+    block_dir = UNSTRUCTURED_UPLOAD_ROOT / block_id
+    if not block_dir.exists():
+        raise HTTPException(404, "Block not found")
+
+    deleted = False
+    for f in block_dir.iterdir():
+        stem = f.name.split(".")[0]
+        if stem == file_id:
+            f.unlink(missing_ok = True)
+            deleted = True
+
+    if not deleted:
+        raise HTTPException(404, "File not found")
+    try:
+        if not any(block_dir.iterdir()):
+            block_dir.rmdir()
+    except OSError:
+        pass
+
+    return {"status": "ok"}
+
+
+@router.delete("/seed/unstructured-block/{block_id}")
+async def remove_unstructured_block(block_id: str):
+    """Delete a block's upload directory; files on disk still count toward its quota.
+
+    Only uid-namespaced directories may be bulk-deleted: they have exactly one
+    owning block. Legacy node-id directories (n1, ...) can be shared by other
+    recipes, so they are managed file-by-file instead.
+    """
+    _validate_safe_id(block_id, "block_id")
+    if not _UPLOAD_UID_RE.match(block_id):
+        raise HTTPException(400, "Invalid block_id: only uid-namespaced blocks can be deleted")
+
+    block_dir = (UNSTRUCTURED_UPLOAD_ROOT / block_id).resolve()
+    if not block_dir.is_relative_to(UNSTRUCTURED_UPLOAD_ROOT.resolve()):
+        raise HTTPException(400, "Invalid block_id: outside upload root")
+    if not block_dir.exists():
+        return {"status": "ok", "deleted": False}
+
+    try:
+        shutil.rmtree(block_dir)
+    except OSError as exc:
+        raise log_and_http_error(
+            exc,
+            500,
+            "failed to delete uploaded files",
+            event = "data_recipe.seed.unstructured_block_delete_failed",
+            log = logger,
+        ) from exc
+    if block_dir.exists():
+        raise HTTPException(500, "failed to delete uploaded files")
+    return {"status": "ok", "deleted": True}
+
+
+@router.post("/seed/inspect-upload", response_model = SeedInspectResponse)
+def inspect_seed_upload(payload: SeedInspectUploadRequest) -> SeedInspectResponse:
+    if payload.file_ids is not None:
+        if len(payload.file_ids) == 0:
+            raise HTTPException(400, "file_ids must not be empty")
+        _validate_safe_id(payload.block_id, "block_id")
+        for fid in payload.file_ids:
+            _validate_safe_id(fid, "file_id")
+        packages.require()
+        preview_rows, total_rows = _read_preview_rows_from_multi_files(
+            block_id = payload.block_id,
+            file_ids = payload.file_ids,
+            file_names = payload.file_names,
+            preview_size = payload.preview_size,
+            chunk_size = payload.unstructured_chunk_size,
+            chunk_overlap = payload.unstructured_chunk_overlap,
+        )
+        columns = ["chunk_text", "source_file"] if preview_rows else []
+        resolved_paths = [
+            str(UNSTRUCTURED_UPLOAD_ROOT / payload.block_id / f"{fid}.extracted.txt")
+            for fid in payload.file_ids
+        ]
+        return SeedInspectResponse(
+            dataset_name = "unstructured_seed",
+            resolved_path = resolved_paths[0] if resolved_paths else "",
+            resolved_paths = resolved_paths,
+            columns = columns,
+            preview_rows = _serialize_preview_rows(preview_rows),
+            total_rows = total_rows,
+        )
+
+    seed_source_type = _normalize_optional_text(payload.seed_source_type) or "local"
+    filename = _sanitize_filename(payload.filename)
+    ext = Path(filename).suffix.lower()
+    # The legacy single-file path is .txt/.md only.
+    _LEGACY_UNSTRUCTURED_EXTS = {".txt", ".md"}
+    if seed_source_type == "unstructured":
+        if ext not in _LEGACY_UNSTRUCTURED_EXTS:
+            allowed = ", ".join(sorted(_LEGACY_UNSTRUCTURED_EXTS))
+            raise HTTPException(
+                status_code = 400,
+                detail = f"unsupported file type: {ext}. allowed: {allowed}",
+            )
+        packages.require()
+    else:
+        if ext not in LOCAL_UPLOAD_EXTS:
+            allowed = ", ".join(sorted(LOCAL_UPLOAD_EXTS))
+            raise HTTPException(
+                status_code = 400,
+                detail = f"unsupported file type: {ext}. allowed: {allowed}",
+            )
+
+    file_bytes = _decode_base64_payload(payload.content_base64)
+    if ext in (".csv", ".json", ".jsonl"):
+        # Strip the BOM: pandas rejects it in JSON; DuckDB misreads a .json array with it.
+        file_bytes = file_bytes.removeprefix(b"\xef\xbb\xbf")
+    if not file_bytes:
+        raise HTTPException(status_code = 400, detail = "empty upload payload")
+    if len(file_bytes) > LOCAL_SEED_UPLOAD_MAX_BYTES:
+        raise HTTPException(
+            status_code = 413,
+            detail = f"file too large (max {LOCAL_SEED_UPLOAD_MAX_LABEL})",
+        )
+
+    ensure_dir(SEED_UPLOAD_DIR)
+    stored_name = f"{uuid4().hex}_{filename}"
+    stored_path = SEED_UPLOAD_DIR / stored_name
+    stored_path.write_bytes(file_bytes)
+
+    if seed_source_type == "unstructured":
+        preview_rows = _read_preview_rows_from_unstructured_file(
+            path = stored_path,
+            preview_size = int(payload.preview_size),
+            chunk_size = payload.unstructured_chunk_size,
+            chunk_overlap = payload.unstructured_chunk_overlap,
+        )
+    else:
+        preview_rows = _read_preview_rows_from_local_file(
+            stored_path,
+            int(payload.preview_size),
+        )
+    if not preview_rows:
+        raise HTTPException(status_code = 422, detail = "dataset appears empty or unreadable")
+    columns = _extract_columns(preview_rows)
+
+    return SeedInspectResponse(
+        dataset_name = filename,
+        resolved_path = str(stored_path),
+        columns = columns,
+        preview_rows = preview_rows,
+        split = None,
+        subset = None,
+    )
+
+
+@router.get("/seed/github/env-token")
+def get_github_env_token_status() -> dict:
+    """Report whether the server has a GH_TOKEN / GITHUB_TOKEN env var.
+
+    The value is never returned; the UI uses this to tell the user they
+    can leave the token field blank.
+    """
+    if managed_account():
+        return {"has_token": False}
+    has_token = bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+    return {"has_token": has_token}

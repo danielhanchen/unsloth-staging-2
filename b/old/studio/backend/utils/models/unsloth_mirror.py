@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from loggers import get_logger
+from utils.paths import is_local_path
+
+logger = get_logger(__name__)
+
+
+def _unsloth_models_dir() -> Optional[Path]:
+    spec = importlib.util.find_spec("unsloth")
+    locations = list(spec.submodule_search_locations or ()) if spec else []
+    return Path(locations[0]) / "models" if locations else None
+
+
+@lru_cache(maxsize = 1)
+def _mapper_tables() -> Optional[tuple[dict, dict, dict]]:
+    # Load the data file directly to avoid starting Unsloth's GPU stack.
+    try:
+        models_dir = _unsloth_models_dir()
+        if models_dir is None:
+            return None
+        mapper_spec = importlib.util.spec_from_file_location(
+            "_studio_unsloth_mapper", models_dir / "mapper.py"
+        )
+        module = importlib.util.module_from_spec(mapper_spec)
+        mapper_spec.loader.exec_module(module)
+        return (
+            module.INT_TO_FLOAT_MAPPER,
+            module.FLOAT_TO_INT_MAPPER,
+            module.MAP_TO_UNSLOTH_16bit,
+        )
+    except Exception as error:
+        logger.debug("Could not read the Unsloth model mapper: %s", error)
+        return None
+
+
+def _string_literal(node) -> Optional[str]:
+    """BAD_MAPPINGS keys use .lower() calls, which ast.literal_eval cannot read."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if (
+        isinstance(node, ast.Call)
+        and not node.args
+        and not node.keywords
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("lower", "upper", "strip")
+    ):
+        inner = _string_literal(node.func.value)
+        return getattr(inner, node.func.attr)() if inner is not None else None
+    return None
+
+
+@lru_cache(maxsize = 1)
+def _bad_mappings() -> Optional[dict]:
+    """None means unreadable, not empty: redirect nothing, or a missing repo may be named."""
+    try:
+        models_dir = _unsloth_models_dir()
+        if models_dir is None:
+            return None
+        tree = ast.parse((models_dir / "loader_utils.py").read_text(encoding = "utf-8"))
+        for node in tree.body:
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Dict):
+                continue
+            if not any(
+                isinstance(target, ast.Name) and target.id == "BAD_MAPPINGS"
+                for target in node.targets
+            ):
+                continue
+            table = {}
+            for key, value in zip(node.value.keys, node.value.values):
+                name, replacement = _string_literal(key), _string_literal(value)
+                if name is None or replacement is None:
+                    return None
+                table[name.lower()] = replacement
+            return table
+    except Exception as error:
+        logger.debug("Could not read the Unsloth loader corrections: %s", error)
+    return None
+
+
+def mirror_lookup_available() -> bool:
+    return _mapper_tables() is not None and _bad_mappings() is not None
+
+
+def unsloth_public_mirror(model_name: Optional[str], load_in_4bit: bool = True) -> Optional[str]:
+    if (
+        not isinstance(model_name, str)
+        or model_name.strip().count("/") != 1
+        or is_local_path(model_name)
+    ):
+        return None
+    tables = _mapper_tables()
+    if tables is None:
+        return None
+    int_to_float, float_to_int, map_to_unsloth_16bit = tables
+    lower = model_name.strip().lower()
+    # INT_TO_FLOAT and BAD_MAPPINGS can remap unsloth/ ids; scan must check the fetched repo.
+    if load_in_4bit:
+        mirror = None if lower.endswith("-bnb-4bit") else float_to_int.get(lower)
+    else:
+        mirror = int_to_float.get(lower) or map_to_unsloth_16bit.get(lower)
+    # Without a table hit, correct the input, or a nonexistent -bnb-4bit repo may be named.
+    corrections = _bad_mappings()
+    if corrections is None:
+        return None
+    if isinstance(mirror, str):
+        mirror = corrections.get(mirror.lower(), mirror)
+    else:
+        mirror = corrections.get(lower)
+    if not isinstance(mirror, str) or mirror.lower() == lower:
+        return None
+    return mirror
+
+
+def cached_mirror_snapshot(
+    model_name: Optional[str], load_in_4bit: bool = True
+) -> Optional[tuple[str, str]]:
+    """(repo, snapshot) if fully on disk; never asks the Hub."""
+    mirror = unsloth_public_mirror(model_name, load_in_4bit)
+    if mirror is None:
+        return None
+    from core.training.training import should_use_mlx_training_backend
+
+    if should_use_mlx_training_backend():
+        return None
+    from hub.utils.hf_cache_state import (
+        iter_repo_cache_dirs,
+        latest_snapshot_from_cache_path,
+        snapshot_selection_key,
+    )
+    from utils.utils import snapshot_is_loadable
+
+    for repo_dir in iter_repo_cache_dirs("model", mirror):
+        try:
+            siblings = sorted(
+                (repo_dir / "snapshots").iterdir(), key = snapshot_selection_key, reverse = True
+            )
+        except OSError:
+            continue
+        # An interrupted update can leave a partial revision beside a complete older one.
+        for path in (repo_dir, *siblings):
+            snapshot = latest_snapshot_from_cache_path(
+                str(path), "model", mirror, metadata_filenames = ("config.json",)
+            )
+            if snapshot and snapshot_is_loadable(Path(snapshot), mirror):
+                return mirror, snapshot
+    return None

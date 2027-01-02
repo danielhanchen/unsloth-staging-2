@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+LOADER_ERROR_MARKERS = (
+    "Failed to load module:",
+    "undefined symbol:",
+)
+
+# Above the floor, or newer release builds run the bundled installer.
+FIXTURE_BACKEND_VERSION = "9999.12.31"
+
+
+def assert_fixture_version_clears_floor(repo_root: Path) -> None:
+    source = (repo_root / "studio/src-tauri/src/preflight/version.rs").read_text(encoding = "utf-8")
+    marker = 'MIN_DESKTOP_BACKEND_VERSION: &str = "'
+    start = source.find(marker)
+    if start < 0:
+        raise RuntimeError("Could not read the minimum desktop backend version")
+    start += len(marker)
+    floor = source[start : source.index('"', start)]
+    if int(floor.split(".")[0]) >= int(FIXTURE_BACKEND_VERSION.split(".")[0]):
+        raise RuntimeError(
+            f"fixture version {FIXTURE_BACKEND_VERSION} no longer clears the floor {floor}"
+        )
+
+
+def assert_no_loader_errors(*logs: Path) -> None:
+    failures: list[str] = []
+    for log in logs:
+        if not log.is_file():
+            continue
+        for line in log.read_text(encoding = "utf-8", errors = "replace").splitlines():
+            if any(marker in line for marker in LOADER_ERROR_MARKERS):
+                failures.append(f"{log.name}: {line}")
+    if failures:
+        raise RuntimeError(
+            "AppImage mixed host and bundled runtime libraries:\n" + "\n".join(failures)
+        )

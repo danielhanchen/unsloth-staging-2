@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Missing placeholders must raise RuntimeError, never silently drop the last char via s[:-1]."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from unsloth.chat_templates import construct_chat_template
+
+
+class _FakeTokenizer:
+    name_or_path = "fake/tokenizer"
+    eos_token = "</s>"
+
+    def get_vocab(self):
+        return {"</s>": 0}
+
+
+@pytest.mark.parametrize(
+    "template, expected_in_message",
+    [
+        ("only {INPUT} here, no output marker", "{OUTPUT}"),
+        ("only {OUTPUT} here, no input marker", "{INPUT}"),
+        ("neither sentinel here, just literal text", "{INPUT}"),
+        ("neither sentinel here, just literal text", "{OUTPUT}"),
+    ],
+)
+def test_missing_placeholder_in_chat_template_raises(template, expected_in_message):
+    with pytest.raises(RuntimeError) as exc_info:
+        construct_chat_template(
+            tokenizer = _FakeTokenizer(),
+            chat_template = template,
+            extra_eos_tokens = ["</s>"],
+        )
+    assert expected_in_message in str(exc_info.value)
+
+
+def test_single_pair_template_raises_clear_error_not_attribute_error():
+    template = "user: {INPUT}\nassistant: {OUTPUT}\n"
+    with pytest.raises(RuntimeError):
+        construct_chat_template(
+            tokenizer = _FakeTokenizer(),
+            chat_template = template,
+            extra_eos_tokens = ["</s>"],
+        )
+
+
+def test_error_message_excerpt_is_bounded():
+    huge = ("garbage " * 5000) + "{INPUT}"
+    with pytest.raises(RuntimeError) as exc_info:
+        construct_chat_template(
+            tokenizer = _FakeTokenizer(),
+            chat_template = huge,
+            extra_eos_tokens = ["</s>"],
+        )
+    msg = str(exc_info.value)
+    assert len(msg) < 1000
+    assert "{OUTPUT}" in msg
+
+
+class _SuccessFakeTokenizer(_FakeTokenizer):
+    bos_token = "<s>"
+    bos_token_id = 1
+    added_tokens_decoder: dict = {}
+
+    def __call__(self, text):
+        # input_ids[0] != bos_token_id, so the BOS-handling branch is skipped.
+        return SimpleNamespace(input_ids = [5])
+
+
+@pytest.mark.parametrize(
+    "chat_template",
+    [
+        "{INPUT} [/INST] {OUTPUT}</s>{INPUT} [/INST] {OUTPUT}</s>",
+        "User: {INPUT}\n{OUTPUT}</s>User: {INPUT}\n{OUTPUT}</s>",
+    ],
+)
+def test_chat_template_does_not_leak_sentinel_when_section_starts_with_it(chat_template):
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = chat_template,
+        extra_eos_tokens = ["</s>"],
+    )
+    assert "{INPUT}" not in jinja_template
+    assert "{OUTPUT}" not in jinja_template
+
+
+_SYSTEM_CHAT_TEMPLATE = (
+    "{SYSTEM}\n"
+    "### User: {INPUT}\n### Assistant: {OUTPUT}</s>"
+    "### User: {INPUT}\n### Assistant: {OUTPUT}</s>"
+)
+
+
+def test_ollama_preserves_a_quote_at_the_end_of_a_system_message_line():
+    message = 'Always say "hi"\nBe kind.'
+    modelfile, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _SYSTEM_CHAT_TEMPLATE,
+        default_system_message = message,
+    )
+    assert modelfile.endswith(f'\nSYSTEM """{message}"""')
+    assert message in _render(jinja_template, [{"role": "user", "content": "Hi"}])
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"])
+def test_ollama_omits_a_system_message_with_a_premature_delimiter(line_break):
+    message = f'Quote """  {line_break}Be kind.'
+    modelfile, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _SYSTEM_CHAT_TEMPLATE,
+        default_system_message = message,
+    )
+    assert "SYSTEM" not in modelfile
+    assert message in _render(jinja_template, [{"role": "user", "content": "Hi"}])
+
+
+def _render(
+    jinja_template,
+    messages,
+    add_generation_prompt = False,
+    bos_token = "<s>",
+):
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    env = ImmutableSandboxedEnvironment()
+    env.globals["raise_exception"] = lambda message: (_ for _ in ()).throw(RuntimeError(message))
+    return env.from_string(jinja_template).render(
+        messages = messages,
+        bos_token = bos_token,
+        eos_token = "</s>",
+        add_generation_prompt = add_generation_prompt,
+    )
+
+
+@pytest.mark.parametrize("default_system_message", [None, "You are helpful."])
+def test_system_message_is_consumed_by_the_system_part(default_system_message):
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _SYSTEM_CHAT_TEMPLATE,
+        default_system_message = default_system_message,
+        extra_eos_tokens = ["</s>"],
+    )
+    rendered = _render(
+        jinja_template,
+        [
+            {"role": "system", "content": "Be terse."},
+            {"role": "user", "content": "Hi"},
+        ],
+    )
+    assert rendered.count("Be terse.") == 1
+    assert rendered.count("Hi") == 1
+    if default_system_message is not None:
+        assert default_system_message not in rendered
+
+
+def test_absent_system_message_still_renders_without_default():
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _SYSTEM_CHAT_TEMPLATE,
+        default_system_message = None,
+        extra_eos_tokens = ["</s>"],
+    )
+    rendered = _render(jinja_template, [{"role": "user", "content": "Hi"}])
+    assert "Hi" in rendered
+
+
+_NO_SYSTEM_CHAT_TEMPLATE = (
+    "PREAMBLE\n"
+    "### User: {INPUT}\n### Assistant: {OUTPUT}</s>"
+    "### User: {INPUT}\n### Assistant: {OUTPUT}</s>"
+)
+
+
+def test_static_prefix_without_system_still_rejects_system_message():
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _NO_SYSTEM_CHAT_TEMPLATE,
+        default_system_message = None,
+        extra_eos_tokens = ["</s>"],
+    )
+    with pytest.raises(RuntimeError, match = "Only user and assistant roles are supported!"):
+        _render(
+            jinja_template,
+            [
+                {"role": "system", "content": "Be terse."},
+                {"role": "user", "content": "Hi"},
+            ],
+        )
+
+
+@pytest.mark.parametrize("default_system_message", [None, "You are helpful."])
+def test_static_prefix_without_system_renders_in_every_conversation(default_system_message):
+    modelfile, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _NO_SYSTEM_CHAT_TEMPLATE,
+        default_system_message = default_system_message,
+        extra_eos_tokens = ["</s>"],
+    )
+    rendered = _render(jinja_template, [{"role": "user", "content": "Hi"}])
+    assert rendered.startswith("PREAMBLE\n"), rendered
+    assert "PREAMBLE\n" in modelfile.split("TEMPLATE ")[1]
+
+
+def test_auto_appended_eos_prefers_the_tokenizer_eos_deterministically():
+    class _TwoEosTokenizer(_SuccessFakeTokenizer):
+        def get_vocab(self):
+            return {"</s>": 0, "<|myeos|>": 2}
+
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _TwoEosTokenizer(),
+        chat_template = (
+            "### User: {INPUT}\n### Assistant: {OUTPUT}\n"
+            "### User: {INPUT}\n### Assistant: {OUTPUT}\n"
+        ),
+        default_system_message = None,
+        extra_eos_tokens = ["<|myeos|>"],
+    )
+    assistant_turn = jinja_template.split("'assistant' %}")[1].split("{% else %}")[0]
+    assert _TwoEosTokenizer.eos_token in assistant_turn
+    assert "<|myeos|>" not in assistant_turn
+
+
+def test_input_boundary_prefers_the_longest_eos_token():
+    class _PrefixEosTokenizer(_SuccessFakeTokenizer):
+        def get_vocab(self):
+            return {"</s>": 0, "</s>extra": 2}
+
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _PrefixEosTokenizer(),
+        chat_template = (
+            "### User: {INPUT}</s>extra\n### Assistant: {OUTPUT}</s>\n"
+            "### User: {INPUT}</s>extra\n### Assistant: {OUTPUT}</s>\n"
+        ),
+        default_system_message = None,
+        extra_eos_tokens = ["</s>extra"],
+    )
+
+    rendered_user_turn = _render(jinja_template, [{"role": "user", "content": "Hi"}])
+    assert rendered_user_turn == "### User: Hi</s>extra"
+
+
+_APOSTROPHE_CHAT_TEMPLATE = (
+    "{SYSTEM}\n"
+    "### User's turn: {INPUT}\n### Bot's reply: {OUTPUT}</s>"
+    "### User's turn: {INPUT}\n### Bot's reply: {OUTPUT}</s>"
+)
+
+
+@pytest.mark.parametrize(
+    "default_system_message",
+    [
+        "Answer the user's question.",
+        r"Put the answer in \boxed{}.",
+        r"Files live in C:\Users\me",
+        "Answer briefly.\r\nBe polite.",
+    ],
+)
+def test_quotes_and_backslashes_survive_into_the_jinja_template(default_system_message):
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _SuccessFakeTokenizer(),
+        chat_template = _APOSTROPHE_CHAT_TEMPLATE,
+        default_system_message = default_system_message,
+        extra_eos_tokens = ["</s>"],
+    )
+
+    rendered = _render(jinja_template, [{"role": "user", "content": "Hi"}])
+    assert default_system_message in rendered
+    assert "### User's turn: Hi" in rendered
+
+    prompted = _render(
+        jinja_template,
+        [{"role": "user", "content": "Hi"}],
+        add_generation_prompt = True,
+    )
+    assert prompted.endswith("### Bot's reply: ")
+
+
+class _BosFakeTokenizer(_SuccessFakeTokenizer):
+    bos_token = "<s'\\a>"
+
+    def __call__(self, text):
+        # input_ids[0] == bos_token_id takes the BOS-handling branch.
+        return SimpleNamespace(input_ids = [1])
+
+
+def test_bos_token_with_quote_or_backslash_is_not_emitted_twice():
+    """BOS must be stripped before process() escapes the section, or it is emitted twice."""
+    bos = _BosFakeTokenizer.bos_token
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _BosFakeTokenizer(),
+        chat_template = bos + _APOSTROPHE_CHAT_TEMPLATE,
+        default_system_message = "Be helpful.",
+        extra_eos_tokens = ["</s>"],
+    )
+
+    for messages in (
+        [{"role": "user", "content": "Hi"}],
+        [{"role": "system", "content": "Sysmsg"}, {"role": "user", "content": "Hi"}],
+    ):
+        rendered = _render(jinja_template, messages, bos_token = bos)
+        assert rendered.count(bos) == 1, rendered
+
+
+def test_bos_only_prefix_still_rejects_system_message():
+    bos = _BosFakeTokenizer.bos_token
+    _, jinja_template, _, _ = construct_chat_template(
+        tokenizer = _BosFakeTokenizer(),
+        chat_template = bos + _NO_SYSTEM_CHAT_TEMPLATE.removeprefix("PREAMBLE\n"),
+        default_system_message = None,
+        extra_eos_tokens = ["</s>"],
+    )
+    with pytest.raises(RuntimeError, match = "Only user and assistant roles are supported!"):
+        _render(
+            jinja_template,
+            [
+                {"role": "system", "content": "Be terse."},
+                {"role": "user", "content": "Hi"},
+            ],
+            bos_token = bos,
+        )

@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import datetime as _dt
+from typing import Any, Optional
+
+# USD per million tokens; cache multipliers apply to input_per_mtok.
+ANTHROPIC_PRICING: dict[str, dict[str, float]] = {
+    "claude-fable-5": {"input_per_mtok": 10.0, "output_per_mtok": 50.0},
+    "claude-mythos-5": {"input_per_mtok": 10.0, "output_per_mtok": 50.0},
+    "claude-opus-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    # Standard rate; _LAUNCH_PRICING applies until 2026-09-01.
+    "claude-sonnet-5": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+    "claude-opus-4-8": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    "claude-opus-4-7": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    "claude-opus-4-6": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    # Backend defaults use the bare id, which would not prefix-match the dated key.
+    "claude-opus-4-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    "claude-opus-4-5-20251101": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    "claude-opus-4-1": {"input_per_mtok": 15.0, "output_per_mtok": 75.0},
+    "claude-opus-4-1-20250805": {"input_per_mtok": 15.0, "output_per_mtok": 75.0},
+    "claude-opus-4-20250514": {"input_per_mtok": 15.0, "output_per_mtok": 75.0},
+    "claude-sonnet-4-6": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+    "claude-sonnet-4-5": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+    "claude-sonnet-4-5-20250929": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+    "claude-sonnet-4-20250514": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+    "claude-haiku-4-5": {"input_per_mtok": 1.0, "output_per_mtok": 5.0},
+    "claude-haiku-4-5-20251001": {"input_per_mtok": 1.0, "output_per_mtok": 5.0},
+}
+
+OPENAI_PRICING: dict[str, dict[str, float]] = {
+    "gpt-5.6-sol": {
+        "input_per_mtok": 5.0,
+        "output_per_mtok": 30.0,
+        "long_context_threshold": 272_000,
+        "long_context_input_per_mtok": 10.0,
+        "long_context_output_per_mtok": 45.0,
+    },
+    "gpt-5.6-terra": {
+        "input_per_mtok": 2.0,
+        "output_per_mtok": 12.0,
+        "long_context_threshold": 272_000,
+        "long_context_input_per_mtok": 4.0,
+        "long_context_output_per_mtok": 18.0,
+    },
+    "gpt-5.6-luna": {
+        "input_per_mtok": 0.20,
+        "output_per_mtok": 1.20,
+        "long_context_threshold": 272_000,
+        "long_context_input_per_mtok": 0.40,
+        "long_context_output_per_mtok": 1.80,
+    },
+    "gpt-5.5": {
+        "input_per_mtok": 5.0,
+        "output_per_mtok": 30.0,
+        "long_context_threshold": 272_000,
+        "long_context_input_per_mtok": 10.0,
+        "long_context_output_per_mtok": 45.0,
+    },
+    "gpt-5.5-pro": {"input_per_mtok": 30.0, "output_per_mtok": 180.0},
+    "gpt-5.4": {
+        "input_per_mtok": 2.5,
+        "output_per_mtok": 15.0,
+        "long_context_threshold": 272_000,
+        "long_context_input_per_mtok": 5.0,
+        "long_context_output_per_mtok": 22.5,
+    },
+    "gpt-5.4-pro": {"input_per_mtok": 30.0, "output_per_mtok": 180.0},
+    "gpt-5.4-mini": {"input_per_mtok": 0.75, "output_per_mtok": 4.5},
+    "gpt-5.4-nano": {"input_per_mtok": 0.20, "output_per_mtok": 1.25},
+    "gpt-5.3-codex": {"input_per_mtok": 1.75, "output_per_mtok": 14.0},
+    # chat-latest aliases gpt-5.5.
+    "gpt-5.3-chat-latest": {"input_per_mtok": 5.0, "output_per_mtok": 30.0},
+    "chat-latest": {"input_per_mtok": 5.0, "output_per_mtok": 30.0},
+}
+
+ANTHROPIC_CACHE_5M_WRITE_MULT = 1.25
+ANTHROPIC_CACHE_1H_WRITE_MULT = 2.0
+ANTHROPIC_CACHE_READ_MULT = 0.1
+ANTHROPIC_FAST_MODE_MULT = 2.0
+ANTHROPIC_FAST_MODE_MULT_BY_MODEL = {
+    "claude-opus-5": 2.0,
+    "claude-opus-4-8": 2.0,
+}
+
+# OpenAI cache writes pay the input price.
+OPENAI_CACHE_READ_MULT = 0.1
+
+# The 50 free code-execution hours per day per org are not deducted.
+ANTHROPIC_WEB_SEARCH_USD_PER_1K = 10.0
+ANTHROPIC_CODE_EXEC_USD_PER_HOUR = 0.05
+
+# The container memory tier is not known here, so report the 1g default.
+OPENAI_WEB_SEARCH_USD_PER_1K = 10.0
+OPENAI_CONTAINER_USD_PER_HOUR = 0.09
+
+
+# Sonnet 5 launch rate ends 2026-08-31; delete the entry after the cutover.
+_LAUNCH_PRICING: dict[str, tuple[_dt.date, dict[str, float]]] = {
+    "claude-sonnet-5": (
+        _dt.date(2026, 9, 1),
+        {"input_per_mtok": 2.0, "output_per_mtok": 10.0},
+    ),
+}
+
+
+def _launch_prices(
+    provider: str,
+    model: str,
+    prices: dict[str, float],
+    today: Optional[_dt.date] = None,
+) -> dict[str, float]:
+    if provider != "anthropic":
+        return prices
+    for key, (ends, launch) in _LAUNCH_PRICING.items():
+        if model != key and not model.startswith(f"{key}-"):
+            continue
+        if (today or _dt.date.today()) < ends:
+            return {**prices, **launch}
+    return prices
+
+
+def _lookup(provider: str, model: str) -> Optional[dict[str, float]]:
+    table = (
+        ANTHROPIC_PRICING
+        if provider == "anthropic"
+        else OPENAI_PRICING
+        if provider == "openai"
+        else None
+    )
+    if table is None:
+        return None
+    if model in table:
+        return table[model]
+    # "claude-opus-4-15" must not match "claude-opus-4-1".
+    for key in sorted(table, key = len, reverse = True):
+        if model.startswith(key) and (len(model) == len(key) or model[len(key)] == "-"):
+            return table[key]
+    return None
+
+
+def calculate_cost(provider: str, model: str, usage: dict[str, Any]) -> dict[str, float]:
+    """Unknown models report priced False and zero USD; token counts are still reported."""
+    prices = _lookup(provider, model)
+    if prices:
+        prices = _launch_prices(provider, model, prices)
+    out: dict[str, float] = {
+        "input_usd": 0.0,
+        "output_usd": 0.0,
+        "cache_write_usd": 0.0,
+        "cache_read_usd": 0.0,
+        "server_tools_usd": 0.0,
+        "total_usd": 0.0,
+        "billable_input_tokens": 0,
+        "billable_output_tokens": 0,
+        "model_priced": model if prices else "",
+        "priced": bool(prices),
+    }
+
+    # Anthropic input_tokens exclude cache; OpenAI's include them.
+    cache_creation = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+    cache_read_native_present = (
+        "cache_read_input_tokens" in usage and usage.get("cache_read_input_tokens") is not None
+    )
+    cache_read = max(0, int(usage.get("cache_read_input_tokens") or 0))
+    # An explicit native 0 is authoritative, so a stale proxy mirror can't inflate cache_read.
+    if not cache_read_native_present:
+        details = usage.get("prompt_tokens_details") or {}
+        if isinstance(details, dict):
+            cache_read = max(0, int(details.get("cached_tokens") or 0))
+    has_input_tokens = "input_tokens" in usage and usage.get("input_tokens") is not None
+    if has_input_tokens:
+        input_tokens = max(0, int(usage.get("input_tokens") or 0))
+    else:
+        # Anthropic prompt_tokens here include the cache buckets.
+        prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+        if provider == "anthropic":
+            input_tokens = max(0, prompt_tokens - cache_creation - cache_read)
+        else:
+            input_tokens = prompt_tokens
+    # An explicit 0 counts; `or` would pick a stale completion_tokens.
+    if "output_tokens" in usage and usage.get("output_tokens") is not None:
+        output_tokens = max(0, int(usage.get("output_tokens") or 0))
+    else:
+        output_tokens = max(0, int(usage.get("completion_tokens") or 0))
+    if provider == "openai":
+        # Raw Responses use input_tokens_details; Unsloth chat-style uses prompt_tokens_details.
+        for key in ("input_tokens_details", "prompt_tokens_details"):
+            details = usage.get(key) or {}
+            if isinstance(details, dict):
+                cache_read = max(cache_read, int(details.get("cached_tokens") or 0))
+        out["billable_input_tokens"] = input_tokens + cache_creation
+    else:
+        out["billable_input_tokens"] = input_tokens + cache_creation + cache_read
+    out["billable_output_tokens"] = output_tokens
+
+    if not prices:
+        return out
+
+    # The whole turn is billed at the long-context rate above the threshold.
+    lc_thresh = prices.get("long_context_threshold")
+    in_long_context_tier = (
+        lc_thresh is not None
+        and out["billable_input_tokens"] > int(lc_thresh)
+        and "long_context_input_per_mtok" in prices
+        and "long_context_output_per_mtok" in prices
+    )
+    if in_long_context_tier:
+        base = prices["long_context_input_per_mtok"]
+        out_per = prices["long_context_output_per_mtok"]
+        out["model_priced"] = f"{model} (long-context >{lc_thresh})"
+    else:
+        base = prices["input_per_mtok"]
+        out_per = prices["output_per_mtok"]
+
+    if provider == "anthropic" and usage.get("speed") == "fast":
+        fast_mult = next(
+            (m for k, m in ANTHROPIC_FAST_MODE_MULT_BY_MODEL.items() if model.startswith(k)),
+            ANTHROPIC_FAST_MODE_MULT,
+        )
+        base *= fast_mult
+        out_per *= fast_mult
+        if out["model_priced"]:
+            out["model_priced"] = f"{out['model_priced']} (fast)"
+
+    out["input_usd"] = (input_tokens / 1_000_000.0) * base
+    out["output_usd"] = (output_tokens / 1_000_000.0) * out_per
+
+    if provider == "anthropic":
+        # Some proxies fold cache_creation into an int total.
+        cc_raw = usage.get("cache_creation")
+        cc_breakdown = cc_raw if isinstance(cc_raw, dict) else {}
+        cc_5m = max(0, int(cc_breakdown.get("ephemeral_5m_input_tokens") or 0))
+        cc_1h = max(0, int(cc_breakdown.get("ephemeral_1h_input_tokens") or 0))
+        if cc_5m + cc_1h == 0 and cache_creation > 0:
+            cc_5m = cache_creation
+        out["cache_write_usd"] = (cc_5m / 1_000_000.0) * base * ANTHROPIC_CACHE_5M_WRITE_MULT + (
+            cc_1h / 1_000_000.0
+        ) * base * ANTHROPIC_CACHE_1H_WRITE_MULT
+        out["cache_read_usd"] = (cache_read / 1_000_000.0) * base * ANTHROPIC_CACHE_READ_MULT
+        srv = usage.get("server_tool_use") or {}
+        if isinstance(srv, dict):
+            web_searches = int(srv.get("web_search_requests") or 0)
+            code_exec_hours = float(srv.get("code_execution_hours") or 0.0)
+            out["server_tools_usd"] = (
+                web_searches / 1_000.0 * ANTHROPIC_WEB_SEARCH_USD_PER_1K
+                + code_exec_hours * ANTHROPIC_CODE_EXEC_USD_PER_HOUR
+            )
+    else:
+        if cache_read > 0:
+            non_cached_input = max(0, input_tokens - cache_read)
+            out["input_usd"] = (non_cached_input / 1_000_000.0) * base
+            out["cache_read_usd"] = (cache_read / 1_000_000.0) * base * OPENAI_CACHE_READ_MULT
+        srv = usage.get("openai_tool_use") or {}
+        if isinstance(srv, dict):
+            web_searches = int(srv.get("web_search_requests") or 0)
+            container_hours = float(srv.get("container_hours") or 0.0)
+            out["server_tools_usd"] = (
+                web_searches / 1_000.0 * OPENAI_WEB_SEARCH_USD_PER_1K
+                + container_hours * OPENAI_CONTAINER_USD_PER_HOUR
+            )
+
+    out["total_usd"] = round(
+        out["input_usd"]
+        + out["output_usd"]
+        + out["cache_write_usd"]
+        + out["cache_read_usd"]
+        + out["server_tools_usd"],
+        6,
+    )
+    return out
+
+
+def pricing_snapshot() -> dict[str, Any]:
+    return {
+        "anthropic": {
+            # Same launch rates calculate_cost bills, so the table matches the ledger.
+            "models": {
+                model: _launch_prices("anthropic", model, prices)
+                for model, prices in ANTHROPIC_PRICING.items()
+            },
+            "cache_5m_write_mult": ANTHROPIC_CACHE_5M_WRITE_MULT,
+            "cache_1h_write_mult": ANTHROPIC_CACHE_1H_WRITE_MULT,
+            "cache_read_mult": ANTHROPIC_CACHE_READ_MULT,
+            "fast_mode_mult": ANTHROPIC_FAST_MODE_MULT,
+            "web_search_usd_per_1k": ANTHROPIC_WEB_SEARCH_USD_PER_1K,
+            "code_execution_usd_per_hour": ANTHROPIC_CODE_EXEC_USD_PER_HOUR,
+        },
+        "openai": {
+            "models": dict(OPENAI_PRICING),
+            "cache_read_mult": OPENAI_CACHE_READ_MULT,
+            "web_search_usd_per_1k": OPENAI_WEB_SEARCH_USD_PER_1K,
+            "container_usd_per_hour": OPENAI_CONTAINER_USD_PER_HOUR,
+        },
+    }

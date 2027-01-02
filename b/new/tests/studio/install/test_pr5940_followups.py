@@ -1,0 +1,589 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[3]
+
+# This file is self-contained, so it loads without the studio backend.
+_PREBUILT_PATH = PACKAGE_ROOT / "studio" / "install_llama_prebuilt.py"
+_SPEC = importlib.util.spec_from_file_location(
+    "studio_install_llama_prebuilt_pr5940", _PREBUILT_PATH
+)
+assert _SPEC is not None and _SPEC.loader is not None
+prebuilt = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = prebuilt
+_SPEC.loader.exec_module(prebuilt)
+
+_INSTALL_PS1 = PACKAGE_ROOT / "install.ps1"
+_SETUP_PS1 = PACKAGE_ROOT / "studio" / "setup.ps1"
+_INSTALL_SH = PACKAGE_ROOT / "install.sh"
+_PYSTACK_PY = PACKAGE_ROOT / "studio" / "install_python_stack.py"
+_STACK_SPEC = importlib.util.spec_from_file_location(
+    "studio_install_python_stack_pr5940", _PYSTACK_PY
+)
+assert _STACK_SPEC is not None and _STACK_SPEC.loader is not None
+stack_mod = importlib.util.module_from_spec(_STACK_SPEC)
+sys.modules[_STACK_SPEC.name] = stack_mod
+_STACK_SPEC.loader.exec_module(stack_mod)
+
+
+def test_hf_resolve_url_parts_valid():
+    assert prebuilt._hf_resolve_url_parts(
+        "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf"
+    ) == ("ggml-org/models", "main", "tinyllamas/stories260K.gguf")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/owner/repo/releases/download/x.gguf",
+        "https://huggingface.co/owner/repo",
+        "https://huggingface.co/owner/repo/blob/main/x.gguf",
+        "not even a url",
+    ],
+)
+def test_hf_resolve_url_parts_non_hf_returns_none(url):
+    assert prebuilt._hf_resolve_url_parts(url) is None
+
+
+def test_fetch_validation_model_prefers_huggingface_hub(tmp_path):
+    model = tmp_path / "stories260K.gguf"
+    model.write_bytes(b"GGUF-via-hf")
+    fake_hf = MagicMock(return_value = str(model))
+    with (
+        patch.object(prebuilt, "validated_validation_model_bytes", side_effect = lambda b: b),
+        patch.dict(sys.modules, {"huggingface_hub": MagicMock(hf_hub_download = fake_hf)}),
+    ):
+        assert prebuilt._fetch_validation_model_bytes() == b"GGUF-via-hf"
+    assert fake_hf.called
+
+
+def test_fetch_validation_model_falls_back_to_urllib_on_hf_failure():
+    fake_hf = MagicMock(side_effect = RuntimeError("hf unreachable"))
+    with (
+        patch.object(prebuilt, "validated_validation_model_bytes", side_effect = lambda b: b),
+        patch.dict(sys.modules, {"huggingface_hub": MagicMock(hf_hub_download = fake_hf)}),
+        patch.object(prebuilt, "download_bytes", return_value = b"GGUF-via-urllib") as dl,
+    ):
+        assert prebuilt._fetch_validation_model_bytes() == b"GGUF-via-urllib"
+    assert dl.called
+
+
+def _capture_env(command, system):
+    captured = {"env": "sentinel"}
+
+    def fake_run(cmd, **kwargs):
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch.object(prebuilt.subprocess, "run", side_effect = fake_run),
+        patch.object(prebuilt.platform, "system", return_value = system),
+    ):
+        prebuilt.run_capture(command)
+    return captured["env"]
+
+
+def test_run_capture_injects_runasinvoker_for_amd_smi_on_windows():
+    env = _capture_env(["amd-smi", "list"], "Windows")
+    assert env is not None and env.get("__COMPAT_LAYER") == "RunAsInvoker"
+
+
+def test_run_capture_injects_for_full_path_amd_smi_exe_on_windows():
+    env = _capture_env(["amd-smi.exe", "version"], "Windows")
+    assert env is not None and env.get("__COMPAT_LAYER") == "RunAsInvoker"
+
+
+def test_run_capture_no_injection_for_non_amd_smi_on_windows():
+    assert _capture_env(["rocminfo"], "Windows") is None
+
+
+def test_run_capture_no_injection_on_linux():
+    assert _capture_env(["amd-smi", "list"], "Linux") is None
+
+
+def _ps_name_arch_rows(text):
+    return re.findall(r'@\{\s*P\s*=\s*"([^"]*)"\s*;\s*A\s*=\s*"(gfx[0-9a-z]+)"', text)
+
+
+def test_ps_name_arch_tables_in_sync():
+    t1 = _ps_name_arch_rows(_INSTALL_PS1.read_text(encoding = "utf-8"))
+    t2 = _ps_name_arch_rows(_SETUP_PS1.read_text(encoding = "utf-8"))
+    assert t1, "no nameArchTable found in install.ps1"
+    assert t1 == t2, f"name->arch tables drifted:\ninstall.ps1={t1}\nsetup.ps1={t2}"
+
+
+def test_rx_7700s_resolves_to_gfx1102_not_gfx1100():
+    rows = _ps_name_arch_rows(_INSTALL_PS1.read_text(encoding = "utf-8"))
+    name = "AMD Radeon RX 7700S"
+    matched = next((arch for pattern, arch in rows if re.search(pattern, name)), None)
+    assert matched == "gfx1102", f"RX 7700S matched {matched!r}, expected gfx1102"
+
+
+def test_radeon_8060s_resolves_to_gfx1151():
+    rows = _ps_name_arch_rows(_INSTALL_PS1.read_text(encoding = "utf-8"))
+    name = "AMD Radeon(TM) 8060S Graphics"
+    matched = next((arch for pattern, arch in rows if re.search(pattern, name)), None)
+    assert matched == "gfx1151"
+
+
+def _sh_name_arch_rows(text, var = "_gpu_disp_gfx"):
+    rows = []
+    for line in text.splitlines():
+        m = re.search(var + r'="(gfx[0-9a-z]+)"', line)
+        if not m or '*"' not in line:
+            continue
+        tokens = re.findall(r'\*"([^"]+)"\*', line)
+        if tokens:
+            rows.append((tokens, m.group(1)))
+    return rows
+
+
+def _sh_resolve(rows, name):
+    for tokens, arch in rows:
+        if any(tok in name for tok in tokens):
+            return arch
+    return None
+
+
+def test_install_sh_name_arch_agrees_with_ps_for_strix_and_non_amd():
+    sh_rows = _sh_name_arch_rows(_INSTALL_SH.read_text(encoding = "utf-8"))
+    ps_rows = _ps_name_arch_rows(_INSTALL_PS1.read_text(encoding = "utf-8"))
+    assert sh_rows, "no name->arch case table found in install.sh"
+    cases = {
+        "AMD Radeon(TM) 8060S Graphics": "gfx1151",
+        "AMD Ryzen AI Max+ PRO 395 w/ Radeon 8060S": "gfx1151",
+        "AMD Radeon 890M Graphics": "gfx1150",
+        "AMD Ryzen AI 9 HX 370 w/ Radeon 890M": "gfx1150",
+        "AMD Radeon RX 7700S": "gfx1102",
+        "NVIDIA GeForce RTX 4090": None,
+        "Intel(R) Arc A770 Graphics": None,
+    }
+    for name, expect in cases.items():
+        sh = _sh_resolve(sh_rows, name)
+        assert sh == expect, f"install.sh: {name!r} -> {sh!r}, expected {expect!r}"
+        if expect is not None:
+            ps = next((a for p, a in ps_rows if re.search(p, name)), None)
+            assert sh == ps, f"install.sh/install.ps1 drift for {name!r}: {sh!r} vs {ps!r}"
+
+
+def test_setup_sh_name_arch_table_in_sync_with_install_sh():
+    install_rows = _sh_name_arch_rows(_INSTALL_SH.read_text(encoding = "utf-8"))
+    setup_rows = _sh_name_arch_rows(
+        (PACKAGE_ROOT / "studio" / "setup.sh").read_text(encoding = "utf-8"),
+        var = "_sup_gfx_out",
+    )
+    assert setup_rows, "no name->arch case table found in studio/setup.sh"
+    assert install_rows == setup_rows, (
+        "bash name->arch tables drifted:\n"
+        f"install.sh={install_rows}\nstudio/setup.sh={setup_rows}"
+    )
+    for name, expect in {
+        "AMD Radeon 890M Graphics": "gfx1150",
+        "AMD Ryzen AI 9 HX 370 w/ Radeon 890M": "gfx1150",
+        "AMD Radeon(TM) 8060S Graphics": "gfx1151",
+        "AMD Radeon RX 7700S": "gfx1102",
+    }.items():
+        got = _sh_resolve(setup_rows, name)
+        assert got == expect, f"setup.sh: {name!r} -> {got!r}, expected {expect!r}"
+
+
+# Windows amd-smi pops a UAC/DiskPart prompt RunAsInvoker cannot suppress, even with a HIP SDK.
+def _amd_smi_allowed_under(module, system, hipinfo_present, env):
+    # An external hipinfo.exe models a real HIP SDK, which must not open the gate.
+    with tempfile.TemporaryDirectory() as tmp:
+        path_env = dict(env)
+        if hipinfo_present:
+            sdk_bin = os.path.join(tmp, "hipsdk", "bin")
+            os.makedirs(sdk_bin)
+            open(os.path.join(sdk_bin, "hipinfo.exe"), "w").close()
+            path_env["PATH"] = sdk_bin + os.pathsep + path_env.get("PATH", "")
+            path_env["HIP_PATH"] = os.path.dirname(sdk_bin)
+        with (
+            patch.object(module.platform, "system", return_value = system),
+            patch.dict(module.os.environ, path_env, clear = True),
+        ):
+            return module._amd_smi_allowed()
+
+
+_AMD_SMI_GATE_MODULES = pytest.mark.parametrize(
+    "module", [prebuilt, stack_mod], ids = ["install_llama_prebuilt", "install_python_stack"]
+)
+
+
+@_AMD_SMI_GATE_MODULES
+def test_amd_smi_allowed_on_linux_regardless(module):
+    assert _amd_smi_allowed_under(module, "Linux", hipinfo_present = False, env = {}) is True
+
+
+@_AMD_SMI_GATE_MODULES
+@pytest.mark.parametrize("hipinfo_present", [False, True], ids = ["no-hip-sdk", "hip-sdk"])
+@pytest.mark.parametrize("flag", [None, "1", "0"], ids = ["unset", "opt-in", "opt-out"])
+def test_amd_smi_never_runs_on_windows(module, hipinfo_present, flag):
+    env = {} if flag is None else {"UNSLOTH_ENABLE_AMD_SMI": flag}
+    assert _amd_smi_allowed_under(module, "Windows", hipinfo_present, env) is False
+
+
+def test_windows_installers_never_run_amd_smi():
+    for src in (_PREBUILT_PATH, _PYSTACK_PY):
+        text = src.read_text(encoding = "utf-8")
+        assert (
+            "_external_hipinfo_on_path" not in text
+        ), f"{src.name} gates amd-smi on a HIP SDK again"
+    for ps in (_INSTALL_PS1, _SETUP_PS1):
+        text = ps.read_text(encoding = "utf-8")
+        assert not re.search(r"(?i)amd-?smi", text), f"{ps.name} runs amd-smi again"
+
+
+def test_ps_installers_skip_the_venv_hipinfo():
+    for ps in (_INSTALL_PS1, _SETUP_PS1):
+        text = ps.read_text(encoding = "utf-8")
+        assert (
+            "Test-HipinfoIsVenvInternal" in text
+        ), f"{ps.name} missing venv-internal hipinfo exclusion helper"
+        assert (
+            "Get-Command hipinfo -CommandType Application -All" in text
+        ), f"{ps.name} must enumerate all hipinfo executables on PATH (-CommandType Application -All)"
+        assert (
+            "Test-HipinfoIsVenvInternal $_.Source" in text
+        ), f"{ps.name} must run the venv exclusion while scanning hipinfo candidates"
+        assert (
+            "Test-HipinfoIsVenvInternal $hipinfoCandidate" in text
+        ), f"{ps.name} must run the venv exclusion on the HIP_PATH/ROCM_PATH candidate"
+        # VenvDir/VIRTUAL_ENV can be unset during update.
+        assert (
+            "UNSLOTH_SETUP_PYTHON" in text
+        ), f"{ps.name} venv-internal check must seed the venv root from UNSLOTH_SETUP_PYTHON"
+        assert (
+            "UNSLOTH_STUDIO_HOME" in text
+        ), f"{ps.name} venv-internal check must seed the venv root from UNSLOTH_STUDIO_HOME"
+
+
+@pytest.mark.parametrize("ps", [_INSTALL_PS1, _SETUP_PS1], ids = ["install.ps1", "setup.ps1"])
+def test_ps_venv_probe_expands_tilde_for_custom_studio_home(ps):
+    # ~\studio must expand to USERPROFILE, else GetFullPath keeps a cwd-relative literal ~.
+    text = ps.read_text(encoding = "utf-8")
+    i = text.find("$studioHomeEnv = ")
+    j = text.find('Join-Path $studioHomeEnv "unsloth_studio"', i)
+    assert i != -1 and j != -1, f"{ps.name}: studioHomeEnv venv-root seed not found"
+    block = text[i:j]
+    assert "USERPROFILE" in block and ".Substring(1)" in block, (
+        f"{ps.name}: the venv-internal probe must expand a leading ~ in the custom "
+        "Unsloth home before seeding the venv root (mirroring the canonical resolver)"
+    )
+    assert "IsNullOrWhiteSpace($env:USERPROFILE)" in block, (
+        f"{ps.name}: the ~ expansion must guard against an empty $env:USERPROFILE "
+        "before Join-Path (else it throws on a profile-less account)"
+    )
+    assert "$studioHomeRest" in block and "else { $env:USERPROFILE }" in block, (
+        f"{ps.name}: the ~ expansion must handle a bare ~ without passing an empty "
+        "child path to Join-Path (PS 5.1 rejects it)"
+    )
+
+
+def _ps_floor_map(text, prefix):
+    return dict(re.findall(r'"(gfx[0-9a-z]+)"\s*=\s*"(' + re.escape(prefix) + r'[^"]*)"', text))
+
+
+def test_install_setup_ps_rocm_torch_floors_in_sync():
+    it = _INSTALL_PS1.read_text(encoding = "utf-8")
+    st = _SETUP_PS1.read_text(encoding = "utf-8")
+    for prefix in ("torch>=", "torchvision>=", "torchaudio>="):
+        i_map = _ps_floor_map(it, prefix)
+        s_map = _ps_floor_map(st, prefix)
+        assert i_map, f"install.ps1 has no {prefix!r} floor map"
+        assert (
+            i_map == s_map
+        ), f"{prefix!r} floor map drift:\ninstall.ps1={i_map}\nsetup.ps1={s_map}"
+    assert _ps_floor_map(it, "torchvision>=").get("gfx1151") == "torchvision>=0.26.0,<0.27.0"
+    assert (
+        "$torchSpec $visionSpec $audioSpec" in it
+    ), "install.ps1 ROCm install must use the pinned companion specs"
+
+
+def test_install_ps1_rocm_cpu_fallback_uses_retry():
+    text = _INSTALL_PS1.read_text(encoding = "utf-8")
+    i = text.find("ROCm PyTorch install failed")
+    assert i != -1, "ROCm->CPU fallback block not found in install.ps1"
+    # Slice to the fallback's own command, since a byte count drifts as comments grow.
+    _end = text.find("--default-index", i)
+    assert _end != -1, "ROCm->CPU fallback install command not found in install.ps1"
+    window = text[i:_end]
+    assert (
+        "Invoke-InstallCommandRetry" in window
+    ), "the ROCm->CPU fallback torch install must use Invoke-InstallCommandRetry"
+    assert "--force-reinstall" in window, (
+        "the ROCm->CPU fallback must --force-reinstall so a partial ROCm torch is "
+        "replaced by the CPU build"
+    )
+
+
+def test_setup_ps1_rocm_cpu_fallback_force_reinstalls():
+    # setup.ps1's CPU block is shared, so it force-reinstalls only after a ROCm fallback.
+    text = _SETUP_PS1.read_text(encoding = "utf-8")
+    assert "$ROCmCpuFallback = $true" in text, (
+        "setup.ps1 must flag the AMD ROCm->CPU fallback so the CPU install can force-"
+        "reinstall a partial ROCm torch"
+    )
+    # PowerShell collapses `$x = if (..) { @(...) }` to a string, which @splat splits per char.
+    assert (
+        "$cpuForce = @()" in text
+        and 'if ($ROCmCpuFallback) { $cpuForce = @("--force-reinstall") }' in text
+    ), (
+        "setup.ps1 must build $cpuForce as an array assigned outside an if-expression "
+        "so @splat passes a single --force-reinstall arg, not per-character"
+    )
+    assert "$cpuForce = if ($ROCmCpuFallback)" not in text, (
+        'setup.ps1 must NOT assign $cpuForce from an if-expression (collapses @("x") '
+        "to a scalar string that @splat explodes char-by-char)"
+    )
+
+
+def test_install_python_stack_gates_every_amd_smi_spawn():
+    import ast
+
+    src = (PACKAGE_ROOT / "studio" / "install_python_stack.py").read_text(encoding = "utf-8")
+    tree = ast.parse(src)
+
+    def _names_amd_smi_command(node):
+        return any(
+            isinstance(n, ast.Constant)
+            and isinstance(n.value, str)
+            and n.value.lower() in ("amd-smi", "amd-smi.exe")
+            for n in ast.walk(node)
+        )
+
+    def _spawns_subprocess(node):
+        for n in ast.walk(node):
+            if (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "subprocess"
+            ):
+                return True
+        return False
+
+    def _references_gate(node):
+        return any(isinstance(n, ast.Name) and n.id == "_amd_smi_allowed" for n in ast.walk(node))
+
+    offenders = [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and _names_amd_smi_command(node)
+        and _spawns_subprocess(node)
+        and not _references_gate(node)
+    ]
+    assert not offenders, (
+        "install_python_stack.py spawns amd-smi without an _amd_smi_allowed() "
+        f"gate in: {offenders} -- this pops the Windows UAC/DiskPart prompt on "
+        "Adrenalin-only (no HIP SDK) hosts."
+    )
+
+
+def test_install_ps1_installs_rocm_torch_for_known_arch():
+    # repo.amd.com wheels bundle their runtime, so a known arch needs no HIP SDK.
+    text = _INSTALL_PS1.read_text(encoding = "utf-8")
+    gates = [
+        ln
+        for ln in text.splitlines()
+        if '$TorchIndexUrl -like "*/cpu"' in ln and ln.lstrip().startswith("if ")
+    ]
+    assert gates, "ROCm-index selection gate not found in install.ps1"
+    assert any("$ROCmGfxArch" in ln for ln in gates), (
+        "install.ps1 gates ROCm torch only on probe-verified ROCm ($HasROCm); a "
+        "known/name-inferred arch should install ROCm directly to avoid a wasted "
+        "CPU PyTorch base that setup.ps1 immediately force-reinstalls."
+    )
+
+
+@pytest.mark.parametrize("ps", [_INSTALL_PS1, _SETUP_PS1], ids = ["install.ps1", "setup.ps1"])
+def test_ps_venv_probe_skips_drive_root(ps):
+    text = ps.read_text(encoding = "utf-8")
+    assert "'^[a-zA-Z]:$'" in text, (
+        f"{ps.name} venv-internal probe must skip bare drive roots so a non-venv "
+        "UNSLOTH_SETUP_PYTHON doesn't match the whole drive"
+    )
+
+
+@pytest.mark.parametrize("ps", [_INSTALL_PS1, _SETUP_PS1], ids = ["install.ps1", "setup.ps1"])
+def test_ps_env_fallback_iterates_all_hip_roots(ps):
+    text = ps.read_text(encoding = "utf-8")
+    assert 'foreach ($hipEnvLabel in @("HIP_PATH", "HIP_PATH_57", "ROCM_PATH"))' in text, (
+        f"{ps.name} must iterate HIP_PATH/HIP_PATH_57/ROCM_PATH in the env fallback, "
+        "not pick a single root"
+    )
+
+
+def test_install_ps1_clears_rocm_index_after_cpu_fallback():
+    text = _INSTALL_PS1.read_text(encoding = "utf-8")
+    i = text.find("ROCm PyTorch install failed")
+    assert i != -1, "ROCm->CPU fallback block not found in install.ps1"
+    window = text[i : i + 1800]
+    assert "$ROCmIndexUrl = $null" in window, (
+        "install.ps1 must clear $ROCmIndexUrl after the CPU fallback so the repair "
+        "block does not re-trigger the failed ROCm index and abort the install"
+    )
+
+
+def test_install_ps1_rocm_repair_pins_companions():
+    text = _INSTALL_PS1.read_text(encoding = "utf-8")
+    i = text.find("PyTorch flavor mismatch (installed $installedTorchTag, need ROCm)")
+    assert i != -1, "ROCm flavor-repair block not found in install.ps1"
+    window = text[i : i + 400]
+    assert "$rocmSpec $visionSpec $audioSpec" in window, (
+        "the ROCm repair reinstall must pass the pinned $visionSpec/$audioSpec, not "
+        "bare torchvision/torchaudio"
+    )
+
+
+def test_install_sh_wsl_reroute_uses_pipefail():
+    # Without pipefail a failed curl is masked by sh exiting 0 on empty input.
+    text = _INSTALL_SH.read_text(encoding = "utf-8")
+    assert "set -o pipefail" in text, "reroute must enable pipefail"
+    i = text.find('wsl.exe -d "$_rr_target" -- bash -lc')
+    assert i != -1, "WSL reroute command not found in install.sh"
+    line = text[text.rfind("\n", 0, i) + 1 : text.find("\n", i)]
+    assert (
+        "$_rr_exports" in line
+    ), "install.sh WSL reroute `bash -lc` must run the pipefail exports prefix"
+
+
+def test_install_sh_wsl_reroute_propagates_tauri_need_sudo_exit():
+    # In --tauri mode, exit 2 asks the app to elevate.
+    text = _INSTALL_SH.read_text(encoding = "utf-8")
+    i = text.find('wsl.exe -d "$_rr_target" -- bash -lc')
+    assert i != -1, "WSL reroute command not found in install.sh"
+    window = text[i : i + 500]
+    assert (
+        '[ "$_rr_rc" -eq 2 ]' in window and "exit 2" in window
+    ), "the reroute must propagate the child's tauri exit 2 (NEED_SUDO)"
+    assert '[ "$TAURI_MODE" = true ]' in window, (
+        "exit-2 propagation must be gated on --tauri mode so the CLI path still falls "
+        "back to CPU on a generic reroute failure"
+    )
+
+
+def test_uninstall_sh_preserves_shared_icon_for_surviving_shortcut():
+    text = (PACKAGE_ROOT / "scripts" / "uninstall.sh").read_text(encoding = "utf-8")
+    assert "_drop_shared_icon_if_unused" in text, (
+        "uninstall.sh drvfs path must gate the shared-icon deletion behind a "
+        "shortcut-in-use check, not delete unconditionally"
+    )
+    assert "iconInUse" in text, (
+        "uninstall.sh powershell-interop path must keep the icon when an Unsloth "
+        "shortcut still uses it"
+    )
+    assert "IsNullOrWhiteSpace($env:LOCALAPPDATA)" in text, (
+        "uninstall.sh powershell-interop path must guard an empty $env:LOCALAPPDATA "
+        "before Join-Path (else cleanup throws on a profile-less account)"
+    )
+
+
+def test_uninstall_removes_managed_node_runtime():
+    sh = (PACKAGE_ROOT / "scripts" / "uninstall.sh").read_text(encoding = "utf-8")
+    assert (
+        '_remove_path "$HOME/.unsloth/node"' in sh
+    ), "uninstall.sh must remove the default-mode ~/.unsloth/node runtime"
+    ps = (PACKAGE_ROOT / "scripts" / "uninstall.ps1").read_text(encoding = "utf-8")
+    assert (
+        '$defaultNode = if ($defaultUnslothHome) { Join-Path $defaultUnslothHome "node" }' in ps
+    ), "uninstall.ps1 must resolve the default-mode ~/.unsloth\\node runtime dir"
+    assert (
+        "_RemovePath $defaultNode" in ps
+    ), "uninstall.ps1 must remove the default-mode ~/.unsloth\\node runtime"
+
+
+def test_install_python_stack_windows_rocm_repair_pins_and_is_nonfatal():
+    text = _PYSTACK_PY.read_text(encoding = "utf-8")
+    assert (
+        "_WINDOWS_ROCM_TORCH_PKG_SPECS" in text
+    ), "install_python_stack.py must define a Windows per-arch ROCm companion pin map"
+    for gfx in ("gfx1201", "gfx1200", "gfx1151", "gfx1150"):
+        assert re.search(
+            r'"' + gfx + r'":\s*_ROCM_TORCH_PKG_SPECS\["rocm7\.2"\]', text
+        ), f"{gfx} must pin to the rocm7.2 trio like install.ps1/setup.ps1"
+    i = text.find("f\"ROCm torch (Windows, {gfx_arch or 'pinned'})\"")
+    assert i != -1, "Windows ROCm repair pip call not found"
+    j = text.rfind("pip_install_try(", 0, i)
+    k = text.rfind("pip_install(", 0, i)
+    assert j != -1 and (
+        k == -1 or j > k
+    ), "Windows ROCm repair must use the nonfatal pip_install_try wrapping the trio"
+    window = text[i : i + 700]
+    trio = text[max(0, i - 900) : i + 700]
+    assert (
+        "_torch_pkg" in trio and "_vision_pkg" in trio and "_audio_pkg" in trio
+    ), "Windows ROCm repair must pass the pinned companion trio, not bare names"
+    assert "*_rocm_trio" in window or (
+        "_torch_pkg" in window and "_vision_pkg" in window and "_audio_pkg" in window
+    ), "the trio the call receives must be the pinned one"
+    assert (
+        "keeping the existing torch build" in window
+    ), "Windows ROCm repair must keep the existing build (nonfatal) when the index fails"
+
+
+def _load_pystack():
+    import importlib.util
+
+    studio_dir = str(PACKAGE_ROOT / "studio")
+    if studio_dir not in sys.path:
+        sys.path.insert(0, studio_dir)
+    spec = importlib.util.spec_from_file_location("pystack_pr6296", _PYSTACK_PY)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_windows_rocm_repair_nonfatal_keeps_cpu_torch_on_index_failure(monkeypatch):
+    try:
+        ps = _load_pystack()
+    except Exception as exc:  # minimal CI without backend deps
+        pytest.skip(f"install_python_stack deps unavailable: {exc}")
+    calls = {"try": [], "fatal": 0}
+    monkeypatch.setattr(ps, "IS_WINDOWS", True)
+    monkeypatch.setattr(ps, "IS_MACOS", False)
+    monkeypatch.setattr(ps, "_TORCH_BACKEND", "rocm", raising = False)
+    monkeypatch.setattr(ps, "_has_usable_nvidia_gpu", lambda: False)
+    monkeypatch.setattr(ps, "_detect_windows_gfx_arch", lambda: "gfx1151")
+    monkeypatch.setattr(
+        ps, "_windows_rocm_index_url", lambda a: "https://repo.amd.com/rocm/whl/gfx1151/"
+    )
+    monkeypatch.setattr(
+        ps.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, b"", b"")
+    )
+
+    def fake_try(label, *args, **kw):
+        calls["try"].append((label, args, kw))
+        return False
+
+    monkeypatch.setattr(ps, "pip_install_try", fake_try)
+    monkeypatch.setattr(
+        ps, "pip_install", lambda *a, **k: calls.__setitem__("fatal", calls["fatal"] + 1)
+    )
+    monkeypatch.delenv("UNSLOTH_ROCM_TORCH_INSTALLED", raising = False)
+
+    ps._ensure_rocm_torch()
+
+    assert calls["fatal"] == 0, "Windows ROCm repair must not use the fatal pip_install"
+    assert len(calls["try"]) == 1, "expected one nonfatal ROCm torch install attempt"
+    _, args, _ = calls["try"][0]
+    assert "torch>=2.11.0,<2.12.0" in args, "torch must be pinned to the rocm7.2 floor"
+    assert "torchvision>=0.26.0,<0.27.0" in args, "torchvision companion must be pinned"
+    assert "torchaudio>=2.11.0,<2.12.0" in args, "torchaudio companion must be pinned"
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

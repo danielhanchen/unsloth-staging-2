@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+"""causal_conv1d and mamba_ssm are not installed on this path."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PAYLOAD = ROOT / "tests" / "kaggle" / "t4_smoke"
+sys.path.insert(0, str(PAYLOAD))
+
+from kernel_provenance import vision_kernel_failures  # noqa: E402
+
+VENDORED = {
+    "importable": True,
+    "file": "/usr/local/lib/python3.12/dist-packages/unsloth_zoo/_vendored/fla/__init__.py",
+    "version": "0.5.1",
+    "vendored": True,
+}
+
+
+def test_the_measured_configuration_passes():
+    kernels = {
+        "fla": VENDORED,
+        "causal_conv1d": {"importable": False, "error": "ModuleNotFoundError"},
+        "mamba_ssm": {"importable": False, "error": "ModuleNotFoundError"},
+        "flash_attn": {"importable": False, "error": "ModuleNotFoundError"},
+    }
+    assert vision_kernel_failures(kernels, {"config": "sdpa"}, capability = "7.5") == []
+
+
+def test_a_pip_installed_fla_is_not_the_vendored_one():
+    kernels = {
+        "fla": {"importable": True, "file": "/site-packages/fla/__init__.py", "vendored": False}
+    }
+    broken = vision_kernel_failures(kernels, {"config": "sdpa"}, capability = "7.5")
+    assert broken and "not the vendored copy" in broken[0]
+
+
+def test_fla_missing_is_a_failure():
+    kernels = {"fla": {"importable": False, "error": "ModuleNotFoundError: fla"}}
+    broken = vision_kernel_failures(kernels, {"config": "sdpa"}, capability = "7.5")
+    assert broken and "did not import after the model load" in broken[0]
+
+
+def test_flash_attention_2_on_turing_is_a_failure():
+    broken = vision_kernel_failures(
+        {"fla": VENDORED}, {"config": "flash_attention_2"}, capability = "7.5"
+    )
+    assert broken and "cannot run it" in broken[0]
+
+
+def test_flash_attention_2_is_not_flagged_off_turing():
+    assert (
+        vision_kernel_failures({"fla": VENDORED}, {"config": "flash_attention_2"}, capability = "8.6")
+        == []
+    )
+
+
+def test_a_missing_attention_record_is_a_failure_not_a_silence():
+    broken = vision_kernel_failures({"fla": VENDORED}, {}, capability = "7.5")
+    assert broken and "no attention implementation was recorded" in broken[0]
+
+
+def test_causal_conv1d_absence_is_reported_and_not_asserted():
+    kernels = {
+        "fla": VENDORED,
+        "causal_conv1d": {"importable": False, "error": "ModuleNotFoundError"},
+        "mamba_ssm": {"importable": False, "error": "ModuleNotFoundError"},
+    }
+    assert vision_kernel_failures(kernels, {"config": "sdpa"}, capability = "7.5") == []
+
+
+def test_no_provenance_at_all_is_a_failure():
+    assert vision_kernel_failures(None, {"config": "sdpa"}, capability = "7.5")
+
+
+def test_both_capability_spellings_reach_the_turing_rule():
+    """startswith('7.') silently misses the sm_75 spelling."""
+    for spelling in ("7.5", "sm_75", "75"):
+        broken = vision_kernel_failures(
+            {"fla": VENDORED}, {"config": "flash_attention_2"}, capability = spelling
+        )
+        assert broken, f"the Turing rule never fired for capability={spelling!r}"
+
+    for spelling in ("8.6", "sm_86", "86", ""):
+        assert (
+            vision_kernel_failures(
+                {"fla": VENDORED}, {"config": "flash_attention_2"}, capability = spelling
+            )
+            == []
+        ), f"the Turing rule fired for capability={spelling!r}"
+
+
+def test_the_payload_passes_the_capability_the_fingerprint_records():
+    src = (PAYLOAD / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    assert 'capability = str(env.get("gpu_capability"' in src
+
+
+def test_the_payload_never_calls_a_tokenizer_positionally():
+    """A vision processor takes a positional list as images, so pass prompts as `text`."""
+    import re
+
+    src = (PAYLOAD / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    offenders = []
+    for match in re.finditer(r"tokenizer\(\s*(?!text\s*=)(?!\))([^)\n]*)", src):
+        arg = match.group(1).strip()
+        if arg and not arg.split(",")[0].strip().endswith("=") and "=" not in arg.split(",")[0]:
+            offenders.append(match.group(0))
+    assert offenders == [], f"positional tokenizer calls: {offenders}"
+
+
+def test_prompt_token_lengths_index_past_the_batch_dimension():
+    src = (PAYLOAD / "run_t4_smoke.py").read_text(encoding = "utf-8")
+    assert 'len(tokenizer(text = [p])["input_ids"][0]) for p in prompts' in src
+    assert 'len(tokenizer(text = p)["input_ids"]) for p in prompts' not in src

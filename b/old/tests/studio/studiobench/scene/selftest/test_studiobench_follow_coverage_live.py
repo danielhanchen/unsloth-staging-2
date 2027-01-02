@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+_HERE = Path(__file__).resolve()
+_STUDIO_TESTS = _HERE.parents[3]
+if str(_STUDIO_TESTS) not in sys.path:
+    sys.path.insert(0, str(_STUDIO_TESTS))
+
+_DOM_JS = _STUDIO_TESTS / "studiobench" / "scene" / "dom.js"
+
+# appSaysAtBottom() reads only the jump control's invisible class; without it samples are running_unknown.
+FIXTURE = """
+<!doctype html><meta charset="utf-8">
+<style>
+  body { margin: 0; }
+  .aui-thread-viewport { height: 300px; overflow-y: auto; }
+  .filler { height: 3000px; }
+</style>
+<div class="aui-thread-root">
+  <div class="aui-thread-viewport" id="vp">
+    <div class="filler"></div>
+    <div data-role="assistant">last</div>
+  </div>
+  <button aria-label="Stop generating">stop</button>
+  <div class="aui-thread-scroll-to-bottom invisible"></div>
+</div>
+<script>
+  // The app's contract, modelled directly: the control's `invisible` class reflects whether the
+  // viewport is at the end. Driven by an explicit call rather than a scroll listener, because a
+  // programmatic `scrollTop` assignment does not reliably deliver a scroll event to a listener in
+  // this fixture, and a test whose setup silently does not run is worse than no test.
+  window.__syncJump = () => {
+    const vp = document.getElementById("vp");
+    const jump = document.querySelector(".aui-thread-scroll-to-bottom");
+    const distance = vp.scrollHeight - vp.clientHeight - vp.scrollTop;
+    jump.classList.toggle("invisible", distance <= 2);
+  };
+  window.__syncJump();
+</script>
+"""
+
+
+def _skip_reason() -> str | None:
+    try:
+        from playwright.sync_api import sync_playwright  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        return f"playwright is not installed: {exc}"
+    return None
+
+
+pytestmark = pytest.mark.skipif(_skip_reason() is not None, reason = _skip_reason() or "")
+
+
+@pytest.fixture(scope = "module")
+def browser():
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        try:
+            b = p.chromium.launch(args = ["--no-sandbox"])
+        except Exception as exc:  # noqa: BLE001
+            pytest.skip(f"chromium could not be launched: {exc}")
+        yield b
+        b.close()
+
+
+@pytest.fixture()
+def page(browser):
+    pg = browser.new_page(viewport = {"width": 800, "height": 600})
+    pg.set_content(FIXTURE)
+    pg.add_script_tag(content = _DOM_JS.read_text(encoding = "utf-8"))
+    pg.evaluate("() => window.__sb.follow.reset()")
+    yield pg
+    pg.close()
+
+
+def _to_bottom(page) -> None:
+    page.evaluate(
+        "() => { const v = document.getElementById('vp'); v.scrollTop = v.scrollHeight;"
+        " window.__syncJump(); }"
+    )
+
+
+def _to_top(page) -> None:
+    page.evaluate("() => { document.getElementById('vp').scrollTop = 0; window.__syncJump(); }")
+
+
+def _settle(page, ms: int = 700) -> None:
+    page.wait_for_timeout(ms)
+
+
+def _read(page) -> dict:
+    return page.evaluate("() => window.__sb.follow.read()")
+
+
+def _start_at_bottom(page) -> None:
+    """Scroll before resetting counters, or a pre-scroll sampler tick skews pinned_fraction."""
+    _to_bottom(page)
+    page.wait_for_timeout(60)
+    page.evaluate("() => window.__sb.follow.reset()")
+
+
+def test_the_sampler_scores_a_pinned_stream(page):
+    _start_at_bottom(page)
+    _settle(page)
+    got = _read(page)
+    assert got["running_samples"] > 0, got
+    assert got["pinned_fraction"] == 1, got
+    assert got["attached_fraction_of_stream"] == 1, got
+
+
+def test_returning_to_the_end_reattaches_so_the_rest_of_the_stream_is_still_scored(page):
+    _start_at_bottom(page)
+    _settle(page)
+    before = _read(page)["running_samples"]
+
+    page.evaluate("() => window.__sb.follow.suspend()")
+    _to_top(page)
+    _to_bottom(page)
+    page.evaluate("() => window.__sb.follow.resume()")
+    _settle(page)
+
+    got = _read(page)
+    assert got["reattachments"] == 1, got
+    assert got["running_samples"] > before, (
+        "the sampler stayed detached after a gesture that ended at the bottom, so the rest of the "
+        "stream was never scored"
+    )
+    assert got["attached_fraction_of_stream"] > 0.5, got
+
+
+def test_a_gesture_that_ends_scrolled_up_does_NOT_reattach(page):
+    _start_at_bottom(page)
+    _settle(page)
+    page.evaluate("() => window.__sb.follow.suspend()")
+    _to_top(page)
+    page.evaluate("() => window.__sb.follow.resume()")
+    _settle(page)
+    got = _read(page)
+    assert got["reattachments"] == 0, got
+    assert got["detached_samples"] > 0, got
+
+
+def test_the_app_pulling_the_viewport_down_on_its_own_is_not_laundered_into_a_reattachment(page):
+    _start_at_bottom(page)
+    _settle(page)
+    page.evaluate("() => window.__sb.follow.suspend()")
+    _to_top(page)
+    page.evaluate("() => window.__sb.follow.resume()")
+    _settle(page, 400)
+    _to_bottom(page)
+    _settle(page)
+    got = _read(page)
+    assert got["reattachments"] == 0, got
+    assert got["yanked_back_samples"] > 0, got
+    assert got["yanked_after_scroll"] is True, got
+
+
+def test_the_coverage_travels_with_the_verdict(page):
+    _start_at_bottom(page)
+    _settle(page, 400)
+    page.evaluate("() => window.__sb.follow.suspend()")
+    _to_top(page)
+    page.evaluate("() => window.__sb.follow.resume()")
+    _settle(page, 1200)
+    got = _read(page)
+    assert got["pinned_fraction"] == 1, got
+    assert got["stream_samples"] == got["running_samples"] + got["detached_samples"], got
+    assert got["attached_fraction_of_stream"] < 0.5, (
+        got,
+        "this cell was detached for most of its stream and the coverage must say so",
+    )
+
+
+# The gesture never ends at the bottom; re-attach comes from a new user run, not resume().
+
+
+def _end_run(page) -> None:
+    page.evaluate(
+        "() => { const b = document.querySelector('button[aria-label=\"Stop generating\"]');"
+        " if (b) b.setAttribute('aria-label', 'idle'); }"
+    )
+
+
+def _start_run(page) -> None:
+    page.evaluate(
+        "() => { const b = document.querySelector('button[aria-label=\"idle\"]');"
+        " if (b) b.setAttribute('aria-label', 'Stop generating'); }"
+    )
+
+
+def test_a_run_the_user_started_reattaches_when_the_app_pins_for_it(page):
+    _start_at_bottom(page)
+    _settle(page, 400)
+
+    page.evaluate("() => window.__sb.follow.suspend()")
+    _to_top(page)
+    page.evaluate("() => window.__sb.follow.resume()")
+    _settle(page, 500)
+    assert _read(page)["reattachments"] == 0, _read(page)
+
+    _end_run(page)
+    _settle(page, 300)
+    _start_run(page)
+    _to_bottom(page)
+    _settle(page, 800)
+
+    got = _read(page)
+    assert got["reattachments"] == 1, got
+    assert got["attached_fraction_of_stream"] > 0.5, (
+        got,
+        "the follow-up turn streamed with the thread pinned at the bottom and none of it was "
+        "scored, so the coverage gate fails a build that followed perfectly",
+    )
+
+
+def test_a_new_run_the_app_does_NOT_pin_for_leaves_the_sampler_detached(page):
+    _start_at_bottom(page)
+    _settle(page, 400)
+    page.evaluate("() => window.__sb.follow.suspend()")
+    _to_top(page)
+    page.evaluate("() => window.__sb.follow.resume()")
+    _settle(page, 400)
+    _end_run(page)
+    _settle(page, 300)
+    _start_run(page)
+    _settle(page, 800)
+    got = _read(page)
+    assert got["reattachments"] == 0, got
+    assert got["attached_fraction_of_stream"] < 0.5, got

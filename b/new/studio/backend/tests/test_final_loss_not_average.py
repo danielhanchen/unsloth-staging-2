@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""train_loss is the run mean, not the final step's loss."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_BACKEND = Path(__file__).resolve().parent.parent
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
+
+
+def _extract_loss(logs: dict):
+    return logs.get("loss")
+
+
+def test_a_step_record_still_reports_its_loss():
+    logs = {"loss": 0.3205, "grad_norm": 0.4, "learning_rate": 1e-5, "epoch": 1.0}
+    assert _extract_loss(logs) == 0.3205
+
+
+def test_the_summary_record_reports_no_step_loss():
+    logs = {"train_runtime": 23.18, "train_loss": 0.3834, "train_samples_per_second": 5.2}
+    assert _extract_loss(logs) is None
+
+
+class _History:
+    def __init__(self):
+        self.steps: list[int] = []
+        self.loss: list[float] = []
+
+    def offer(self, step, loss):
+        last = self.steps[-1] if self.steps else None
+        if step > 0 and loss is not None and (last is None or step > last):
+            self.steps.append(step)
+            self.loss.append(loss)
+
+
+def test_series_ignores_repeats_at_the_same_step():
+    h = _History()
+    for step, loss in [(28, 0.27), (29, 0.32), (30, 0.3205), (30, 0.3205), (30, None)]:
+        h.offer(step, loss)
+    assert h.steps == [28, 29, 30]
+    assert h.loss[-1] == 0.3205
+
+
+def test_series_never_ends_on_the_average():
+    h = _History()
+    for step, loss in [(30, 0.3205), (30, 0.3205), (30, 0.3834), (30, 0.3834)]:
+        h.offer(step, loss)
+    assert h.steps == [30]
+    assert h.loss == [0.3205]
+
+
+def test_a_step_zero_record_is_still_ignored():
+    h = _History()
+    h.offer(0, 1.23)
+    assert h.steps == []
+
+
+def test_normal_monotonic_run_is_unchanged():
+    h = _History()
+    for step in range(1, 31):
+        h.offer(step, 1.0 / step)
+    assert h.steps == list(range(1, 31))
+    assert len(h.loss) == 30
+
+
+def test_the_shipped_call_sites_no_longer_fall_back_to_train_loss():
+    for rel in ("core/training/trainer.py", "core/training/worker.py"):
+        text = (_BACKEND / rel).read_text(encoding = "utf-8")
+        assert 'logs.get("loss", logs.get("train_loss", None))' not in text, rel
+
+
+def test_the_terminal_summary_still_reports_elapsed_time():
+    # the summary record has no step loss but carries the run's real elapsed time
+    import sys
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parent.parent
+    if str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
+    from core.training.worker import _create_trainer_progress_callback
+
+    class _P:
+        step = 30
+        total_steps = 30
+        loss = None
+        eval_loss = None
+        epoch = 3.0
+        learning_rate = 0.0
+        elapsed_seconds = 412.5
+        eta_seconds = None
+        session_start_step = 0
+        grad_norm = None
+        num_tokens = 12345
+        status_message = ""
+        warnings: list = []
+
+    events = []
+
+    class _Q:
+        def put(self, e):
+            events.append(e)
+
+    _create_trainer_progress_callback(_Q())(_P())
+    progress = [e for e in events if e.get("type") == "progress"]
+    assert progress, events
+    assert progress[0]["elapsed_seconds"] == 412.5
+    assert progress[0]["loss"] is None
+
+
+def test_a_lossless_mid_run_record_is_still_dropped():
+    import sys
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parent.parent
+    if str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
+    from core.training.worker import _create_trainer_progress_callback
+
+    class _P:
+        step = 12
+        total_steps = 30
+        loss = None
+        eval_loss = None
+        epoch = 1.0
+        learning_rate = 0.0
+        elapsed_seconds = 40.0
+        eta_seconds = None
+        session_start_step = 0
+        grad_norm = None
+        num_tokens = 1
+        status_message = ""
+        warnings: list = []
+
+    events = []
+
+    class _Q:
+        def put(self, e):
+            events.append(e)
+
+    _create_trainer_progress_callback(_Q())(_P())
+    assert [e for e in events if e.get("type") == "progress"] == []
+
+
+def test_an_early_stopped_run_still_reports_its_duration():
+    # An early stop still emits HF's summary; a step comparison alone would drop it.
+    import sys
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parent.parent
+    if str(backend) not in sys.path:
+        sys.path.insert(0, str(backend))
+    from core.training.worker import _create_trainer_progress_callback
+
+    class _P:
+        step = 12
+        total_steps = 30
+        loss = None
+        eval_loss = None
+        epoch = 1.0
+        learning_rate = 0.0
+        elapsed_seconds = 91.0
+        eta_seconds = None
+        session_start_step = 0
+        grad_norm = None
+        num_tokens = 5
+        status_message = ""
+        is_run_summary = True
+        warnings: list = []
+
+    events = []
+
+    class _Q:
+        def put(self, e):
+            events.append(e)
+
+    _create_trainer_progress_callback(_Q())(_P())
+    progress = [e for e in events if e.get("type") == "progress"]
+    assert progress and progress[0]["elapsed_seconds"] == 91.0
+
+
+def test_the_trainer_marks_the_summary_record():
+    text = (_BACKEND / "core/training/trainer.py").read_text(encoding = "utf-8")
+    assert "is_run_summary = is_run_summary," in text

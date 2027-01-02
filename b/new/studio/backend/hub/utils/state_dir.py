@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from pathlib import Path
+from typing import Literal, Optional, get_args
+
+from loggers import get_logger
+from utils.scan_memo import memoized
+
+from hub.utils.paths import cache_root
+
+logger = get_logger(__name__)
+
+
+RepoType = Literal["model", "dataset"]
+
+_VALID_REPO_TYPES: tuple[RepoType, ...] = get_args(RepoType)
+
+
+_HUB_STATE_DIRNAME = "hub-state"
+_MANIFESTS_SUBDIR = "manifests"
+_CANCELLED_SUBDIR = "cancelled"
+_WORKERS_SUBDIR = "workers"
+_RESERVATIONS_SUBDIR = "reservations"
+_SAFE_VARIANT_FRAGMENT = re.compile(r"^[a-z0-9._-]{1,64}$")
+_MAX_STATE_BASENAME_BYTES = 255
+_STATE_EXTENSION = ".json"
+# _atomic_write_json writes ".<target>.tmp-<8hex>" beside the final file.
+_ATOMIC_WRITE_TMP_OVERHEAD = len(".") + len(".tmp-") + 8
+_MAX_VARIANT_FRAGMENT_LENGTH = 64
+_CACHE_SCOPE_DIGEST_LENGTH = 32
+_HASH_PREFIXES = ("sha256-", "@sha256-")
+_LEGACY_HASH_FRAGMENT = re.compile(r"sha256-[0-9a-f]{32}")
+# Matches both digest tags that _variant_fragment stamps.
+_HASHED_FRAGMENT = re.compile(r"@?sha256-[0-9a-f]{32}")
+
+
+def state_root(*, create: bool = False) -> Optional[Path]:
+    root = cache_root() / _HUB_STATE_DIRNAME
+    if not create:
+        return root
+    try:
+        root.mkdir(parents = True, exist_ok = True)
+    except OSError as exc:
+        logger.debug("Could not create hub state root %s: %s", root, exc)
+        return None
+    return root
+
+
+def _subdir(name: str, *, create: bool = False) -> Optional[Path]:
+    if not create:
+        return memoized(("hub_state_subdir", name), lambda: _subdir_uncached(name))
+    return _subdir_uncached(name, create = True)
+
+
+def _subdir_uncached(name: str, *, create: bool = False) -> Optional[Path]:
+    root = state_root(create = create)
+    if root is None:
+        return None
+    path = root / name
+    if not create:
+        return path
+    try:
+        path.mkdir(parents = True, exist_ok = True)
+    except OSError as exc:
+        logger.debug("Could not create hub state subdir %s: %s", path, exc)
+        return None
+    return path
+
+
+def repo_cache_basename(repo_type: RepoType, repo_id: str) -> str:
+    # The Literal is static only; dynamic repo_type values would produce wrong filenames.
+    if repo_type not in _VALID_REPO_TYPES:
+        raise ValueError(f"repo_type must be one of {_VALID_REPO_TYPES}, got {repo_type!r}")
+    return f"{repo_type}s--{repo_id.replace('/', '--')}".lower()
+
+
+def _filename_bytes(name: str) -> int:
+    return len(name.encode("utf-8"))
+
+
+def _state_filename_fits(entry_key: str) -> bool:
+    filename = f"{entry_key}{_STATE_EXTENSION}"
+    return _filename_bytes(filename) + _ATOMIC_WRITE_TMP_OVERHEAD <= _MAX_STATE_BASENAME_BYTES
+
+
+def variant_is_hashed_fragment(variant: str) -> bool:
+    """A digest fragment is not a variant name; re-keying it would hash it again."""
+    return bool(_HASHED_FRAGMENT.fullmatch(variant.strip().lower()))
+
+
+def state_filename_is_ambiguous(name: str) -> bool:
+    stem, separator = name.removesuffix(_STATE_EXTENSION).lower(), "--variant--"
+    boundary = stem.find(separator)
+    if boundary >= 0 and stem.find(separator, boundary + 1) >= 0:
+        return True
+    repo_key = stem[:boundary] if boundary >= 0 else stem
+    repo_fragment = repo_key.partition("--")[2]
+    variant_fragment = stem.rsplit(separator, 1)[-1] if boundary >= 0 else ""
+    return bool(
+        _LEGACY_HASH_FRAGMENT.fullmatch(repo_fragment)
+        or _LEGACY_HASH_FRAGMENT.fullmatch(variant_fragment)
+    )
+
+
+def _state_repo_key(
+    repo_type: RepoType,
+    repo_id: str,
+    *,
+    legacy_repo_key: bool = False,
+    legacy_hash_key: bool = False,
+) -> str:
+    """Repos ending in "variant" can alias a shorter repo's legacy key, so new state hashes them."""
+    base = repo_cache_basename(repo_type, repo_id)
+    repo_fragment = base.partition("--")[2]
+    variant_prefix = f"{base}--variant--"
+    longest_variant_key = f"{variant_prefix}{'x' * _MAX_VARIANT_FRAGMENT_LENGTH}"
+    if _state_filename_fits(longest_variant_key) and (
+        legacy_repo_key
+        or (not base.endswith("--variant") and not repo_fragment.startswith(_HASH_PREFIXES))
+    ):
+        return base
+    digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:32]
+    tag = "sha256-" if legacy_hash_key else "@sha256-"
+    return f"{repo_type}s--{tag}{digest}"
+
+
+def variant_filename_prefix(
+    repo_type: RepoType,
+    repo_id: str,
+    *,
+    legacy_repo_key: bool = False,
+    legacy_hash_key: bool = False,
+) -> str:
+    """download_manifest enumerators match on this prefix, so it cannot drift from _entry_key."""
+    repo_key = _state_repo_key(
+        repo_type,
+        repo_id,
+        legacy_repo_key = legacy_repo_key,
+        legacy_hash_key = legacy_hash_key,
+    )
+    return f"{repo_key}--variant--"
+
+
+def _variant_fragment(
+    variant: str,
+    *,
+    legacy_variant_key: bool = False,
+    legacy_hash_key: bool = False,
+) -> str:
+    normalized_variant = variant.strip().lower()
+    # "--" in a variant can alias a repo component plus the delimiter, so hash it.
+    if _SAFE_VARIANT_FRAGMENT.fullmatch(normalized_variant) and (
+        legacy_variant_key
+        or ("--" not in normalized_variant and not normalized_variant.startswith(_HASH_PREFIXES))
+    ):
+        return normalized_variant
+    digest = hashlib.sha256(normalized_variant.encode("utf-8")).hexdigest()[:32]
+    tag = "sha256-" if legacy_hash_key else "@sha256-"
+    return f"{tag}{digest}"
+
+
+def variant_key_fragments(variant: str) -> tuple[str, ...]:
+    fragments: list[str] = []
+    for legacy_variant_key in (False, True):
+        for legacy_hash_key in (False, True):
+            try:
+                fragment = _variant_fragment(
+                    variant,
+                    legacy_variant_key = legacy_variant_key,
+                    legacy_hash_key = legacy_hash_key,
+                )
+            except (UnicodeError, ValueError):
+                continue
+            if fragment not in fragments:
+                fragments.append(fragment)
+    return tuple(fragments)
+
+
+def _entry_key(
+    repo_type: RepoType,
+    repo_id: str,
+    variant: Optional[str],
+    *,
+    legacy_variant_key: bool = False,
+    legacy_repo_key: bool = False,
+    legacy_hash_key: bool = False,
+) -> str:
+    base = _state_repo_key(
+        repo_type,
+        repo_id,
+        legacy_repo_key = legacy_repo_key,
+        legacy_hash_key = legacy_hash_key,
+    )
+    if not variant:
+        return base
+    variant_fragment = _variant_fragment(
+        variant,
+        legacy_variant_key = legacy_variant_key,
+        legacy_hash_key = legacy_hash_key,
+    )
+    prefix = variant_filename_prefix(
+        repo_type,
+        repo_id,
+        legacy_repo_key = legacy_repo_key,
+        legacy_hash_key = legacy_hash_key,
+    )
+    return f"{prefix}{variant_fragment}"
+
+
+def normalize_hub_cache(hub_cache: str | Path) -> str:
+    return memoized(
+        ("normalize_hub_cache", os.fspath(hub_cache)),
+        lambda: _normalize_hub_cache_uncached(hub_cache),
+    )
+
+
+def _normalize_hub_cache_uncached(hub_cache: str | Path) -> str:
+    try:
+        resolved = str(Path(hub_cache).expanduser().resolve(strict = False))
+    except (OSError, RuntimeError, ValueError):
+        # Windows resolve can fail; this fallback must match what legacy_cache_scope_name builds.
+        try:
+            resolved = str(Path(hub_cache).expanduser())
+        except (OSError, RuntimeError, ValueError):
+            resolved = str(hub_cache)
+    return os.path.normcase(resolved)
+
+
+def _cache_scope_digest(normalized: str) -> str:
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:_CACHE_SCOPE_DIGEST_LENGTH]
+    return f"cache-{digest}"
+
+
+def cache_scope_name(hub_cache: str | Path) -> str:
+    return _cache_scope_digest(normalize_hub_cache(hub_cache))
+
+
+def legacy_cache_scope_name(hub_cache: str | Path) -> str:
+    """Pre-resolve scope name, reads only; pass the caller's own path spelling, not a canonical one."""
+    try:
+        normalized = os.path.normcase(str(Path(hub_cache).expanduser()))
+    except (OSError, RuntimeError, ValueError):
+        # A homeless "~" makes expanduser raise RuntimeError on this raw spelling.
+        normalized = os.path.normcase(str(hub_cache))
+    return _cache_scope_digest(normalized)
+
+
+def cache_scope_names(hub_cache: str | Path) -> tuple[str, ...]:
+    """Canonical scope first; a second entry recovers state filed under the unresolved spelling."""
+    canonical = cache_scope_name(hub_cache)
+    legacy = legacy_cache_scope_name(hub_cache)
+    return (canonical,) if legacy == canonical else (canonical, legacy)
+
+
+def _cache_scope(
+    parent: Path,
+    hub_cache: Optional[str | Path],
+    *,
+    create: bool = False,
+    cache_scope: Optional[str] = None,
+) -> Optional[Path]:
+    if hub_cache is None:
+        return parent
+    scoped = parent / (cache_scope or cache_scope_name(hub_cache))
+    if not create:
+        return scoped
+    try:
+        scoped.mkdir(parents = True, exist_ok = True)
+    except OSError as exc:
+        logger.debug("Could not create cache-scoped Hub state dir %s: %s", scoped, exc)
+        return None
+    return scoped
+
+
+def manifest_path(
+    repo_type: RepoType,
+    repo_id: str,
+    variant: Optional[str] = None,
+    *,
+    hub_cache: Optional[str | Path] = None,
+    create: bool = False,
+    legacy_variant_key: bool = False,
+    legacy_repo_key: bool = False,
+    legacy_hash_key: bool = False,
+    cache_scope: Optional[str] = None,
+) -> Optional[Path]:
+    parent = _subdir(_MANIFESTS_SUBDIR, create = create)
+    if parent is None:
+        return None
+    parent = _cache_scope(
+        parent,
+        hub_cache,
+        create = create,
+        cache_scope = cache_scope,
+    )
+    if parent is None:
+        return None
+    entry_key = _entry_key(
+        repo_type,
+        repo_id,
+        variant,
+        legacy_variant_key = legacy_variant_key,
+        legacy_repo_key = legacy_repo_key,
+        legacy_hash_key = legacy_hash_key,
+    )
+    return parent / f"{entry_key}.json"
+
+
+def marker_path(
+    repo_type: RepoType,
+    repo_id: str,
+    variant: Optional[str] = None,
+    *,
+    hub_cache: Optional[str | Path] = None,
+    create: bool = False,
+    legacy_variant_key: bool = False,
+    legacy_repo_key: bool = False,
+    legacy_hash_key: bool = False,
+    cache_scope: Optional[str] = None,
+) -> Optional[Path]:
+    parent = _subdir(_CANCELLED_SUBDIR, create = create)
+    if parent is None:
+        return None
+    parent = _cache_scope(
+        parent,
+        hub_cache,
+        create = create,
+        cache_scope = cache_scope,
+    )
+    if parent is None:
+        return None
+    entry_key = _entry_key(
+        repo_type,
+        repo_id,
+        variant,
+        legacy_variant_key = legacy_variant_key,
+        legacy_repo_key = legacy_repo_key,
+        legacy_hash_key = legacy_hash_key,
+    )
+    return parent / f"{entry_key}.json"
+
+
+def manifests_dir(*, create: bool = False) -> Optional[Path]:
+    return _subdir(_MANIFESTS_SUBDIR, create = create)
+
+
+def cancelled_dir(*, create: bool = False) -> Optional[Path]:
+    return _subdir(_CANCELLED_SUBDIR, create = create)
+
+
+def workers_dir() -> Optional[Path]:
+    return _subdir(_WORKERS_SUBDIR, create = True)
+
+
+def reservations_dir() -> Optional[Path]:
+    return _subdir(_RESERVATIONS_SUBDIR, create = True)

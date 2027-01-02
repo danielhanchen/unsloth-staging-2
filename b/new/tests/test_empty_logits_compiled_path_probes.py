@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+from pathlib import Path
+
+import pytest
+import torch
+from packaging.version import Version
+from torch.distributed.utils import _apply_to_tensors
+
+
+# No tensor dunders: real instance attributes never reach `__getattr__`.
+PROTOCOL_DUNDERS = (
+    "__dataclass_fields__",
+    "__fields__",
+    "__attrs_attrs__",
+    "__get_validators__",
+    "__pydantic_fields__",
+    "__dataclass_params__",
+)
+
+# Sentinel as unsloth_zoo 2026.9.4 generated it, so probes can fail anywhere.
+PRE_FIX_SENTINEL_SOURCE = """
+LOGITS_ERROR_STRING = "Unsloth: Logits are empty, set UNSLOTH_RETURN_LOGITS"
+def raise_logits_error(*args, **kwargs): raise NotImplementedError(LOGITS_ERROR_STRING)
+def return_none(*args, **kwargs): return None
+class EmptyLogits:
+    def __init__(self): return
+    def raise_getattr_error(self, attr): return return_none if attr == "to" else raise_logits_error
+    __getitem__ = raise_logits_error
+    __getattr__ = raise_getattr_error
+    def __repr__(self): return LOGITS_ERROR_STRING
+    def __str__ (self): return LOGITS_ERROR_STRING
+    def __reduce__(self): return (type(self), ())
+    def __eq__(self, other): return type(other).__name__ == "EmptyLogits"
+    __hash__ = object.__hash__
+"""
+
+
+# Not read from the pyproject floor, which once pinned a broken zoo.
+ZOO_RELEASE_WITH_GENERATED_SENTINEL_FIX = Version("2026.9.5")
+
+
+def _installed_zoo() -> tuple[Path, Version]:
+    spec = importlib.util.find_spec("unsloth_zoo")  # no import, so no GPU
+    if spec is None or not spec.submodule_search_locations:
+        pytest.skip("unsloth_zoo is not installed")
+    compiler = Path(spec.submodule_search_locations[0]) / "compiler.py"
+    if not compiler.is_file():
+        pytest.skip(f"unsloth_zoo carries no compiler.py at {compiler}")
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return compiler, Version(version("unsloth_zoo"))
+    except PackageNotFoundError:
+        pytest.skip("unsloth_zoo has no installed distribution metadata to version-gate on")
+
+
+def _generated_sentinel_source(compiler: Path) -> str:
+    module = ast.parse(compiler.read_text())
+    for node in module.body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(target, "id", None) == "_cross_entropy_code" for target in node.targets
+        ):
+            code = ast.literal_eval(node.value)
+            break
+    else:
+        pytest.fail(
+            f"{compiler} defines no module-level `_cross_entropy_code`; the compiled trainers "
+            f"are built from somewhere else now and this probe is aimed at nothing"
+        )
+    start = code.index("LOGITS_ERROR_STRING")
+    end = code.index("EMPTY_LOGITS = EmptyLogits()")
+    return code[start:end]
+
+
+def _build(source: str):
+    namespace: dict = {"torch": torch}
+    exec(compile(source, "<unsloth_zoo _cross_entropy_code>", "exec"), namespace)
+    return namespace["EmptyLogits"]()
+
+
+@pytest.fixture(scope = "module")
+def generated_sentinel():
+    compiler, installed = _installed_zoo()
+    if installed < ZOO_RELEASE_WITH_GENERATED_SENTINEL_FIX:
+        pytest.skip(
+            f"installed unsloth_zoo {installed} still generates the pre-fix sentinel; it is "
+            f"fixed from {ZOO_RELEASE_WITH_GENERATED_SENTINEL_FIX} "
+            f"(unslothai/unsloth-zoo#1259) onwards, which pyproject.toml's floor now "
+            f"requires, so upgrade unsloth_zoo here to run these. The canary test in this "
+            f"file runs unconditionally and shows these probes have teeth."
+        )
+    return _build(_generated_sentinel_source(compiler))
+
+
+@pytest.mark.parametrize("name", PROTOCOL_DUNDERS)
+def test_the_generated_sentinel_does_not_claim_a_protocol_dunder(generated_sentinel, name):
+    assert not hasattr(generated_sentinel, name), (
+        f"the sentinel unsloth_zoo.compiler generates answers hasattr({name!r}); a library that "
+        f"duck-types on it takes a branch the sentinel cannot honour"
+    )
+
+
+def test_the_fsdp2_output_cast_leaves_the_generated_sentinel_alone(generated_sentinel):
+    outputs = {"loss": torch.tensor(1.0), "logits": generated_sentinel}
+    cast = _apply_to_tensors(lambda tensor: tensor.to(torch.bfloat16), outputs)
+    assert cast["loss"].dtype is torch.bfloat16
+    assert cast["logits"] is generated_sentinel
+
+
+def test_the_generated_sentinel_still_absorbs_the_to_call(generated_sentinel):
+    assert generated_sentinel.to("cpu") is None
+
+
+def test_an_ordinary_attribute_on_the_generated_sentinel_still_explains_itself(generated_sentinel):
+    with pytest.raises(NotImplementedError) as excinfo:
+        generated_sentinel.shape()
+    assert "UNSLOTH_RETURN_LOGITS" in str(excinfo.value)
+
+
+def test_these_probes_fail_on_the_sentinel_zoo_used_to_generate():
+    stale = _build(PRE_FIX_SENTINEL_SOURCE)
+    assert hasattr(stale, "__dataclass_fields__")
+    with pytest.raises(TypeError, match = "replace"):
+        _apply_to_tensors(lambda tensor: tensor, {"logits": stale})

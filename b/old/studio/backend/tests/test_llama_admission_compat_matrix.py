@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from core.inference.llama_admission import (
+    DEFAULT_RECOST_WAIT_TIMEOUT_S,
+    LlamaAdmissionConfig,
+    LlamaAdmissionQueue,
+)
+
+
+def test_bounded_title_priority_and_cancellation(monkeypatch):
+    from routes import inference
+    async def run():
+        queue = LlamaAdmissionQueue("title")
+        monkeypatch.setattr(inference, "get_llama_admission_queue", lambda _: queue)
+        backend = SimpleNamespace(context_length = 100, effective_parallel_slots = 2)
+
+        def reserve(tokens, background = False):
+            payload = inference.ChatCompletionRequest(
+                messages = [{"role": "user", "content": "hi"}], unsloth_background = background
+            )
+            assert "unsloth_background" not in payload.model_dump()
+            return inference._openai_llama_admission_reserve(
+                request = None, llama_backend = backend, payload = payload, tokens = tokens
+            )[0]
+
+        held = reserve(80).lease_nowait()
+        title = reserve(90, True)
+        chats = [reserve(20) for _ in range(4)]
+        for chat in chats[:3]:
+            lease = await chat.wait(0.2)
+            assert lease is not None
+            assert queue.snapshot().committed == 100
+            lease.release()
+        assert queue.snapshot().queued == 2
+        held.release()
+        lease = await title.wait(0.2)
+        assert lease is not None
+        assert queue.snapshot().committed == 90
+        chats[-1].cancel()
+        lease.release()
+        assert queue.snapshot().queued == queue.snapshot().active == queue.snapshot().committed == 0
+
+    asyncio.run(run())
+
+
+def _tokens(payload, *, budget, capacity, tool_loop):
+    import routes.inference as routes_inference
+    return routes_inference._openai_llama_admission_tokens(
+        payload,
+        budget = budget,
+        capacity = capacity,
+        tool_loop = tool_loop,
+    )
+
+
+def _payload(
+    *,
+    max_tokens = 128,
+    tools = True,
+    text = "hi",
+):
+    return SimpleNamespace(
+        messages = [{"role": "user", "content": text}],
+        max_tokens = max_tokens,
+        enable_tools = tools,
+        tools = None,
+    )
+
+
+def _lease(
+    queue,
+    *,
+    tokens,
+    budget,
+    capacity = 4,
+    config = None,
+):
+    reservation = queue.reserve(
+        capacity = capacity,
+        config = config or LlamaAdmissionConfig(),
+        tokens = tokens,
+        budget = budget,
+    )
+    return reservation.lease_nowait()
+
+
+# (label, slots, n_ctx, kv_unified)
+BACKENDS = [
+    ("cpu-only, 1 slot", 1, 4096, True),
+    ("small vram, downshifted", 1, 8192, True),
+    ("2 slots unified", 2, 8192, True),
+    ("4 slots unified", 4, 4096, True),
+    ("8 slots unified", 8, 262144, True),
+    ("4 slots NOT unified", 4, 4096, False),
+    ("2 slots NOT unified", 2, 8192, False),
+]
+
+
+def _budget(n_ctx, slots, kv_unified):
+    """Mirrors _reconcile_effective_ctx_with_server: one shared cache if unified, else the sum."""
+    return n_ctx * (1 if kv_unified else slots)
+
+
+@pytest.mark.parametrize("label,slots,n_ctx,kv_unified", BACKENDS)
+def test_a_tool_loop_is_never_charged_more_than_the_cache(label, slots, n_ctx, kv_unified):
+    budget = _budget(n_ctx, slots, kv_unified)
+    cost = _tokens(_payload(), budget = budget, capacity = slots, tool_loop = True)
+    assert 1 <= cost <= budget, f"{label}: charged {cost} against a {budget} cache"
+
+
+@pytest.mark.parametrize("label,slots,n_ctx,kv_unified", BACKENDS)
+def test_a_single_slot_backend_behaves_as_it_always_did(label, slots, n_ctx, kv_unified):
+    if slots != 1:
+        pytest.skip("covered by the multi-slot cases")
+    budget = _budget(n_ctx, slots, kv_unified)
+    assert _tokens(_payload(), budget = budget, capacity = 1, tool_loop = True) == budget
+
+
+@pytest.mark.parametrize("label,slots,n_ctx,kv_unified", BACKENDS)
+@pytest.mark.asyncio
+async def test_the_slots_a_backend_reports_can_all_be_filled(label, slots, n_ctx, kv_unified):
+    budget = _budget(n_ctx, slots, kv_unified)
+    cost = _tokens(_payload(), budget = budget, capacity = slots, tool_loop = True)
+    queue = LlamaAdmissionQueue(label)
+    admitted = [_lease(queue, tokens = cost, budget = budget, capacity = slots) for _ in range(slots)]
+    assert all(
+        lease is not None for lease in admitted
+    ), f"{label}: only {sum(l is not None for l in admitted)}/{slots} slots usable"
+    assert queue.snapshot().committed <= budget
+
+
+@pytest.mark.parametrize("label,slots,n_ctx,kv_unified", BACKENDS)
+def test_max_tokens_on_max_is_not_treated_as_a_promise_to_use_it(label, slots, n_ctx, kv_unified):
+    """ "Max" sends max_tokens = context_length, which serialises with or without tools."""
+    budget = _budget(n_ctx, slots, kv_unified)
+    payload = _payload(max_tokens = n_ctx)
+    with_tools = _tokens(payload, budget = budget, capacity = slots, tool_loop = True)
+    without = _tokens(payload, budget = budget, capacity = slots, tool_loop = False)
+    assert with_tools <= max(
+        without, budget // max(1, slots)
+    ), f"{label}: tools charged {with_tools} vs {without} without"
+
+
+class TestNothingChangesWhenTheBudgetIsUnknown:
+    def test_no_budget_means_no_token_cost_at_all(self):
+        for tool_loop in (True, False):
+            assert _tokens(_payload(), budget = None, capacity = 4, tool_loop = tool_loop) is None
+            assert _tokens(_payload(), budget = 0, capacity = 4, tool_loop = tool_loop) is None
+
+    @pytest.mark.asyncio
+    async def test_slot_only_admission_still_fills_every_slot(self):
+        queue = LlamaAdmissionQueue("no-budget")
+        leases = [
+            queue.reserve(capacity = 4, config = LlamaAdmissionConfig()).lease_nowait()
+            for _ in range(4)
+        ]
+        assert all(lease is not None for lease in leases)
+
+    @pytest.mark.asyncio
+    async def test_recost_waiting_is_a_no_op_without_a_budget(self):
+        queue = LlamaAdmissionQueue("no-budget")
+        lease = queue.reserve(capacity = 4, config = LlamaAdmissionConfig()).lease_nowait()
+        assert lease.recost_waiting(999999, timeout_s = 1.0) is True
+        assert queue.snapshot().committed == 0
+        assert queue._reparking == 0
+
+    @pytest.mark.asyncio
+    async def test_recost_waiting_is_a_no_op_when_admission_is_disabled(self):
+        queue = LlamaAdmissionQueue("disabled")
+        lease = queue.reserve(capacity = 4, config = LlamaAdmissionConfig(enabled = False)).lease_nowait()
+        assert lease.recost_waiting(999999, timeout_s = 1.0) is True
+        lease.release()
+
+    @pytest.mark.asyncio
+    async def test_the_kv_budget_escape_hatch_still_overcommits(self):
+        """UNSLOTH_LLAMA_ADMISSION_KV_BUDGET=0: documented escape for a wrong context length."""
+        queue = LlamaAdmissionQueue("escape")
+        config = LlamaAdmissionConfig(kv_budget = False)
+        first = _lease(queue, tokens = 1500, budget = 2048, config = config)
+        second = _lease(queue, tokens = 1500, budget = 2048, config = config)
+        assert first is not None and second is not None
+        assert first.recost_waiting(999999, timeout_s = 1.0) is True
+        assert queue._reparking == 0
+
+
+# in the order they were added, so older positional callers keep their meaning
+_TOOL_LOOP_HOOKS = ("on_conversation_grew", "on_decode_slot", "thinking_budget_tokens")
+
+
+class TestOldCallers:
+    @pytest.mark.asyncio
+    async def test_recost_waiting_without_any_new_keyword(self):
+        queue = LlamaAdmissionQueue("compat")
+        lease = _lease(queue, tokens = 100, budget = 4096)
+        assert lease.recost_waiting(200) is True
+        assert queue.snapshot().committed == 200
+
+    @pytest.mark.asyncio
+    async def test_the_old_non_blocking_recost_still_exists_and_still_declines(self):
+        queue = LlamaAdmissionQueue("compat")
+        first = _lease(queue, tokens = 3000, budget = 4096)
+        second = _lease(queue, tokens = 1000, budget = 4096)
+        assert second.recost(4000) is False
+        assert queue.snapshot().committed == 4000
+        assert queue._reparking == 0, "the non-blocking path must never touch the wait line"
+
+    def test_the_route_recost_helper_accepts_no_cancel_event(self):
+        import routes.inference as routes_inference
+        routes_inference._openai_llama_admission_recost(
+            None,
+            [{"role": "user", "content": "hi"}],
+            request = None,
+            llama_backend = SimpleNamespace(context_length = 4096),
+        )
+
+    def test_generate_chat_completion_with_tools_still_takes_no_hook(self):
+        import inspect
+
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        signature = inspect.signature(LlamaCppBackend.generate_chat_completion_with_tools)
+        for name in _TOOL_LOOP_HOOKS:
+            assert signature.parameters[name].default is None, f"{name} must be optional"
+
+    def test_the_hook_was_appended_rather_than_inserted(self):
+        """No bare * allowed: inserting one rebinds later arguments for positional callers."""
+        import inspect
+
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        names = list(
+            inspect.signature(LlamaCppBackend.generate_chat_completion_with_tools).parameters
+        )
+        start = names.index(_TOOL_LOOP_HOOKS[0])
+        hooks = names[start : start + len(_TOOL_LOOP_HOOKS)]
+        assert hooks == list(
+            _TOOL_LOOP_HOOKS
+        ), f"the hooks must stay together in order, got {hooks}"
+
+    def test_the_sandbox_level_was_appended_rather_than_inserted(self):
+        import inspect
+
+        from core.inference.llama_cpp import LlamaCppBackend
+
+        names = list(
+            inspect.signature(LlamaCppBackend.generate_chat_completion_with_tools).parameters
+        )
+        assert names.index("sandbox_level") == names.index("instruction_anchor_ids") + 1
+        later = names[names.index("sandbox_level") + 1 :]
+        assert later[:9] == [
+            "compact_context",
+            "website_policy",
+            "live_permissions",
+            "chat_template_kwargs",
+            "mcp_match_exchange",
+            "record_cut_thought",
+            "client_tool_names",
+            "recovering_thought",
+            "token_limit_as_text",
+        ]
+        assert names.index("promote_reasoning_only") == names.index("permission_mode") + 1
+
+    def test_the_wait_timeout_has_a_sane_default(self):
+        import inspect
+
+        assert DEFAULT_RECOST_WAIT_TIMEOUT_S > 0
+
+        from core.inference.llama_admission import LlamaAdmissionLease
+
+        for method in (LlamaAdmissionLease.recost_waiting, LlamaAdmissionLease.unpark_async):
+            signature = inspect.signature(method)
+            assert signature.parameters["timeout_s"].default == DEFAULT_RECOST_WAIT_TIMEOUT_S
+
+
+class TestNoPersistentStateChanged:
+    def test_no_new_environment_variable_is_required(self):
+        import os
+
+        from core.inference.llama_admission import llama_admission_config_from_env
+
+        saved = {k: v for k, v in os.environ.items() if k.startswith("UNSLOTH_")}
+        try:
+            for key in list(saved):
+                os.environ.pop(key, None)
+            config = llama_admission_config_from_env()
+        finally:
+            os.environ.update(saved)
+        assert config.enabled is True
+        assert config.kv_budget is True
+
+    def test_the_queue_carries_no_serialised_state(self):
+        assert "_reparking" in LlamaAdmissionQueue.__slots__
+        queue = LlamaAdmissionQueue("fresh")
+        assert queue._reparking == 0, "a fresh queue must start with the line open"
+
+
+class TestTheInjectedToolCatalogueIsCharged:
+    CATALOG = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"tool_{i}",
+                "description": "A tool with a realistically wordy description. " * 12,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "What to look up. " * 8},
+                        "count": {"type": "integer", "description": "How many. " * 8},
+                    },
+                    "required": ["query"],
+                },
+            },
+        }
+        for i in range(6)
+    ]
+
+    def test_the_catalogue_is_added_to_the_estimate(self):
+        """Narrow pools would hide the catalogue's price under a floor above the request."""
+        import routes.inference as routes_inference
+
+        # share 512, smaller than the catalogue
+        budget, capacity = 8192, 16
+        payload = _payload(text = "hi")
+        without = _tokens(payload, budget = budget, capacity = capacity, tool_loop = True)
+        with_catalog = routes_inference._openai_llama_admission_tokens(
+            payload,
+            budget = budget,
+            capacity = capacity,
+            tool_loop = True,
+            injected_tools = self.CATALOG,
+        )
+        assert (
+            with_catalog > without
+        ), f"the catalogue must raise the price: {with_catalog} vs {without}"
+
+    def test_a_catalogue_of_a_realistic_size_is_not_rounded_away(self):
+        import routes.inference as routes_inference
+        charged = routes_inference._openai_llama_admission_injected_tool_tokens(self.CATALOG)
+        assert charged > 500, f"only {charged} tokens charged for a six-tool catalogue"
+
+    @pytest.mark.asyncio
+    async def test_four_tool_chats_are_not_admitted_past_a_small_cache(self):
+        import routes.inference as routes_inference
+
+        budget = 4096
+        cost = routes_inference._openai_llama_admission_tokens(
+            _payload(text = "hi"),
+            budget = budget,
+            capacity = 4,
+            tool_loop = True,
+            injected_tools = self.CATALOG,
+        )
+        queue = LlamaAdmissionQueue("catalog")
+        admitted = sum(
+            _lease(queue, tokens = cost, budget = budget, capacity = 4) is not None for _ in range(4)
+        )
+        assert (
+            queue.snapshot().committed <= budget
+        ), f"admitted {admitted} chats at {cost} each against a {budget} cache"
+
+    def test_no_catalogue_means_no_extra_charge(self):
+        import routes.inference as routes_inference
+        for empty in (None, [], ()):
+            assert routes_inference._openai_llama_admission_injected_tool_tokens(empty) == 0
+
+    def test_an_unserialisable_catalogue_does_not_break_admission(self):
+        import routes.inference as routes_inference
+        class Awkward:
+            def __repr__(self):
+                raise RuntimeError("no")
+
+        # default=str still reaches __repr__, so this must be caught rather than raised
+        assert routes_inference._openai_llama_admission_injected_tool_tokens([Awkward()]) >= 0

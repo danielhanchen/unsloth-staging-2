@@ -1,0 +1,327 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from unsloth.import_fixes import (  # noqa: E402
+    _TORCHAO_TORCH_SYMBOLS,
+    _make_torch_symbol_placeholder,
+    fix_torchao_torch_symbol_skew,
+)
+
+GPU_INIT = ROOT / "unsloth" / "_gpu_init.py"
+
+
+def test_it_can_be_imported():
+    ph = _make_torch_symbol_placeholder("ScalingType", "detail here")
+    assert ph is not None
+    assert ph.__name__ == "ScalingType"
+
+
+def test_using_it_raises_with_an_actionable_message():
+    ph = _make_torch_symbol_placeholder("ScalingType", "torchao 0.18 vs torch 2.9")
+    with pytest.raises(RuntimeError) as e:
+        ph.DYNAMIC
+    msg = str(e.value)
+    assert "torchao<0.18" in msg, "the user needs something to actually do"
+    assert "ScalingType" in msg
+
+
+def test_instantiating_it_raises_too():
+    ph = _make_torch_symbol_placeholder("SwizzleType", "d")
+    with pytest.raises(RuntimeError):
+        ph()
+
+
+def test_it_never_pretends_to_be_a_real_value():
+    ph = _make_torch_symbol_placeholder("ScalingType", "d")
+    for attr in ("DYNAMIC", "STATIC", "value", "name"):
+        with pytest.raises(RuntimeError):
+            getattr(ph, attr)
+
+
+def test_repr_is_honest():
+    ph = _make_torch_symbol_placeholder("ScalingType", "d")
+    assert "placeholder" in repr(ph)
+
+
+def test_it_is_marked_as_ours():
+    ph = _make_torch_symbol_placeholder("ScalingType", "d")
+    assert getattr(ph, "__unsloth_placeholder__", False) is True
+
+
+def test_it_is_a_no_op_when_torch_already_has_the_symbols():
+    import torch.nn.functional as F
+    added = [n for n in _TORCHAO_TORCH_SYMBOLS if not hasattr(F, n)]
+    if not added:
+        assert fix_torchao_torch_symbol_skew() is False
+
+
+def test_a_healthy_torchao_is_left_alone():
+    if importlib.util.find_spec("torchao") is None:
+        pytest.skip("torchao not installed")
+    from importlib.metadata import version
+    from packaging.version import Version
+
+    if Version(version("torchao")) < Version("0.18.0"):
+        import torch.nn.functional as F
+
+        before = {n: hasattr(F, n) for n in _TORCHAO_TORCH_SYMBOLS}
+        assert fix_torchao_torch_symbol_skew() is False
+        after = {n: hasattr(F, n) for n in _TORCHAO_TORCH_SYMBOLS}
+        assert before == after, "nothing may be added for a healthy torchao"
+
+
+def test_no_torchao_means_nothing_to_do():
+    if importlib.util.find_spec("torchao") is not None:
+        pytest.skip("torchao is installed here")
+    assert fix_torchao_torch_symbol_skew() is False
+
+
+def test_it_never_raises():
+    assert fix_torchao_torch_symbol_skew() in (True, False)
+
+
+def test_calling_it_twice_is_stable():
+    first = fix_torchao_torch_symbol_skew()
+    second = fix_torchao_torch_symbol_skew()
+    assert second is False or first == second
+
+
+def test_it_runs_before_unsloth_zoo_is_imported():
+    lines = GPU_INIT.read_text(encoding = "utf-8").splitlines()
+    call = next(i for i, l in enumerate(lines) if l.strip() == "fix_torchao_torch_symbol_skew()")
+    zoo = next(i for i, l in enumerate(lines) if l.strip() == "import unsloth_zoo")
+    assert call < zoo, f"called at line {call + 1}, too late for line {zoo + 1}"
+
+
+def test_it_is_imported_and_cleaned_up():
+    src = GPU_INIT.read_text(encoding = "utf-8")
+    assert "fix_torchao_torch_symbol_skew," in src, "not imported"
+    assert (
+        "del fix_torchao_torch_symbol_skew" in src
+    ), "every other fix is deleted after use; this one must be too"
+
+
+def test_the_symbol_list_matches_what_torchao_imports():
+    """float8_tensor imports scaled_grouped_mm on a plain import of torchao."""
+    assert set(_TORCHAO_TORCH_SYMBOLS) == {
+        "ScalingType",
+        "SwizzleType",
+        "scaled_grouped_mm",
+        "scaled_dot_product_attention",
+    }
+
+
+def test_symbols_torch_already_provides_are_never_replaced():
+    import torch.nn.functional as F
+    import unsloth.import_fixes as IF
+
+    real = F.scaled_dot_product_attention
+    IF.fix_torchao_torch_symbol_skew()
+    assert F.scaled_dot_product_attention is real
+
+
+def test_the_real_torchao_018_import_line_is_unblocked(monkeypatch):
+    import torch.nn.functional as F
+    import unsloth.import_fixes as IF
+
+    # conftest may have installed placeholders; drop them so the before half can raise.
+    for n in _TORCHAO_TORCH_SYMBOLS:
+        if getattr(getattr(F, n, None), "__unsloth_placeholder__", False):
+            delattr(F, n)
+
+    if IF.TORCHAO_DISABLED_FOR_OLD_TORCH:
+        pytest.skip("import unsloth disabled torchao for this torch; there is no torchao to shim")
+    # `any` over the tuple is always true via scaled_dot_product_attention.
+    if all(hasattr(F, n) for n in ("ScalingType", "SwizzleType")):
+        pytest.skip("this torch already provides ScalingType/SwizzleType")
+
+    line = "from torch.nn.functional import ScalingType, SwizzleType"
+
+    with pytest.raises(ImportError):
+        exec(line, {})
+
+    monkeypatch.setattr(
+        IF, "importlib_version", lambda name: "0.18.0" if name == "torchao" else "0"
+    )
+    try:
+        assert IF.fix_torchao_torch_symbol_skew() is True
+        exec(line, {})
+        from torch.nn.functional import ScalingType
+
+        with pytest.raises(RuntimeError):
+            ScalingType.DYNAMIC
+    finally:
+        for n in _TORCHAO_TORCH_SYMBOLS:
+            if getattr(getattr(F, n, None), "__unsloth_placeholder__", False):
+                delattr(F, n)
+
+
+def test_the_cleanup_in_the_test_above_is_real():
+    import torch.nn.functional as F
+    for n in _TORCHAO_TORCH_SYMBOLS:
+        obj = getattr(F, n, None)
+        assert not getattr(
+            obj, "__unsloth_placeholder__", False
+        ), f"a placeholder for {n} leaked out of a test"
+
+
+INIT = ROOT / "unsloth" / "__init__.py"
+
+
+def test_the_mlx_path_applies_the_fix_too():
+    lines = INIT.read_text(encoding = "utf-8").splitlines()
+    fix = next(i for i, l in enumerate(lines) if "_fix_torchao()" in l)
+    zoo = next(i for i, l in enumerate(lines) if l.strip() == "import unsloth_zoo")
+    assert fix < zoo, "the fix must precede the MLX unsloth_zoo import"
+
+
+def test_the_mlx_call_is_inside_the_mlx_branch():
+    """torch must not be touched before detection."""
+    import ast as _ast
+
+    tree = _ast.parse(INIT.read_text(encoding = "utf-8"))
+
+    def _mlx_if(nodes):
+        for n in nodes:
+            if isinstance(n, _ast.If) and _ast.dump(n.test).count("_IS_MLX"):
+                return n
+        return None
+
+    node = _mlx_if(tree.body)
+    assert node is not None, "no `if _IS_MLX:` branch found"
+    inside = any(
+        isinstance(c, _ast.Call) and getattr(c.func, "id", "") == "_fix_torchao"
+        for stmt in node.body
+        for c in _ast.walk(stmt)
+    )
+    assert inside, "the call must be INSIDE the `if _IS_MLX:` body"
+
+    outside = any(
+        isinstance(c, _ast.Call) and getattr(c.func, "id", "") == "_fix_torchao"
+        for stmt in tree.body
+        if stmt is not node
+        for c in _ast.walk(stmt)
+    )
+    assert not outside, "it must not also run on the non-MLX path"
+
+
+def test_the_mlx_call_cannot_break_the_import():
+    src = INIT.read_text(encoding = "utf-8")
+    i = src.index("_fix_torchao()")
+    window = src[max(0, i - 400) : i + 200]
+    assert "except Exception" in window and "pass" in window
+
+
+@pytest.mark.parametrize(
+    "version,affected",
+    [
+        ("0.18.0", True),
+        ("0.18.0+cu130", True),
+        ("0.19.0.dev20260801", True),
+        ("1.0.0", True),
+        ("0.17.0", False),
+        ("0.17.0+cu130", False),
+        ("0.13.0", False),
+    ],
+)
+def test_the_version_gate(version, affected):
+    from unsloth.import_fixes import Version
+    assert (Version(version) >= Version("0.18.0")) is affected
+
+
+def test_an_unparseable_version_is_not_patched(monkeypatch):
+    import unsloth.import_fixes as IF
+    monkeypatch.setattr(IF, "importlib_version", lambda name: "not-a-version-at-all")
+    assert IF.fix_torchao_torch_symbol_skew() is False
+
+
+def test_a_missing_version_is_not_patched(monkeypatch):
+    import unsloth.import_fixes as IF
+
+    def _boom(name):
+        raise Exception("no metadata")
+
+    monkeypatch.setattr(IF, "importlib_version", _boom)
+    assert IF.fix_torchao_torch_symbol_skew() is False
+
+
+def _fake_torchao(monkeypatch, version):
+    import unsloth.import_fixes as IF
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        IF.importlib.util,
+        "find_spec",
+        lambda name, *a, **k: object() if name == "torchao" else real_find_spec(name, *a, **k),
+    )
+    monkeypatch.setattr(IF, "importlib_version", lambda name: version)
+    return IF
+
+
+def test_register_constant_pass_through_on_a_torch_without_it(monkeypatch):
+    """torchao >= 0.16 calls register_constant at import; torch 2.6 lacks it."""
+    import torch.utils._pytree as pytree
+
+    IF = _fake_torchao(monkeypatch, "0.18.0")
+    had = hasattr(pytree, "register_constant")
+    monkeypatch.delattr(pytree, "register_constant", raising = False)
+    try:
+        assert IF.fix_torchao_pytree_register_constant() is True
+        assert pytree.register_constant.__unsloth_placeholder__ is True
+
+        class Enumish:
+            pass
+
+        assert pytree.register_constant(Enumish) is None
+        assert IF.fix_torchao_pytree_register_constant() is False, "a second call must not stack"
+    finally:
+        # On torch 2.6 the placeholder must not outlive the test; monkeypatch won't remove it.
+        if not had and hasattr(pytree, "register_constant"):
+            delattr(pytree, "register_constant")
+
+
+def test_register_constant_left_alone_where_torch_has_it_or_torchao_is_older(monkeypatch):
+    import torch.utils._pytree as pytree
+
+    IF = _fake_torchao(monkeypatch, "0.18.0")
+    sentinel = lambda cls: cls
+    monkeypatch.setattr(pytree, "register_constant", sentinel, raising = False)
+    assert IF.fix_torchao_pytree_register_constant() is False
+    assert pytree.register_constant is sentinel
+
+    IF = _fake_torchao(monkeypatch, "0.16.0")
+    monkeypatch.delattr(pytree, "register_constant", raising = False)
+    assert IF.fix_torchao_pytree_register_constant() is False
+    assert not hasattr(pytree, "register_constant")
+
+
+def test_register_constant_fix_runs_before_unsloth_zoo_and_is_cleaned_up():
+    src = GPU_INIT.read_text(encoding = "utf-8")
+    lines = src.splitlines()
+    call = next(
+        i for i, l in enumerate(lines) if l.strip() == "fix_torchao_pytree_register_constant()"
+    )
+    zoo = next(i for i, l in enumerate(lines) if l.strip() == "import unsloth_zoo")
+    assert call < zoo
+    assert "fix_torchao_pytree_register_constant," in src
+    assert "del fix_torchao_pytree_register_constant" in src
+
+
+def test_the_mlx_path_applies_the_register_constant_fix_too():
+    lines = INIT.read_text(encoding = "utf-8").splitlines()
+    fix = next(i for i, l in enumerate(lines) if "_fix_pytree()" in l)
+    zoo = next(i for i, l in enumerate(lines) if l.strip() == "import unsloth_zoo")
+    assert fix < zoo, "the fix must precede the MLX unsloth_zoo import"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

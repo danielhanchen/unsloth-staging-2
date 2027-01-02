@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+"""No local copy: studio_db is the store."""
+
+from storage import studio_db
+
+add_scan_folder = studio_db.add_scan_folder
+add_scan_folder_with_status = studio_db.add_scan_folder_with_status
+contains_sensitive_path_component = studio_db.contains_sensitive_path_component
+is_denied_system_path = studio_db.is_denied_system_path
+is_within_any = studio_db.is_within_any
+list_scan_folders = studio_db.list_scan_folders
+remove_scan_folder = studio_db.remove_scan_folder
