@@ -10210,6 +10210,35 @@ _MOE_PROMPT_FLOOR_MIB = 304
 _MOE_PROMPT_FLOOR_UB = {"gemma": ("512", "896", "1024", "1120", "2048"), "qwen": ("2048",)}
 
 
+def _flashnext_mapped_24gb(cmd: Sequence[str], env: Mapping[str, str], arch: Optional[str]) -> bool:
+    """A 24 GB card in a PC whose RAM cannot hold the whole file: 32 to 48 GB, or a larger PC that is in use.
+
+    Prompt groups took all memory down to 128 MiB, so a smaller cache or a higher --fit-target alone left 1 to 13 MiB, and
+    the limit alone left 129 MiB with 48 GB of RAM. Lowest free memory before and with both, 2027-01-02:
+    RTX 4090: 169 and 303 MiB (pieces of 1024, fixed cache), 129 and 289 MiB (2048, automatic).
+    RTX 3090: 175 and 321 MiB (1024, fixed), 169 and 311 MiB (1024, automatic), 143 and 303 MiB (2048, fixed).
+    """
+    model = _model_file_name(_last_flag_value(cmd, frozenset({"-m", "--model"})))
+    pieces = _last_flag_value(cmd, frozenset(_UBATCH_FLAGS))
+    cache = (_last_flag_value(cmd, frozenset({"--moe-cache-mib"})) or "").strip()
+    return (
+        arch in _QWEN4_ARCHS
+        and model.startswith(_FLASHNEXT_QUANT)
+        and pieces in ("1024", "2048")
+        and cache not in ("", "0")
+        and not _argv_loads_pinned(cmd, env)
+        # 3% of a 24 GB card
+        and _single_device_fit_margin(cmd, env) in (736, 737)
+    )
+
+
+def _flashnext_mapped_argv(
+    cmd: Sequence[str], env: Mapping[str, str], arch: Optional[str]
+) -> list[str]:
+    """Goes with the limit of _moe_prompt_floor: --fit-target 896 instead of 736."""
+    return _fit_target_lowered_argv(cmd, -160 if _flashnext_mapped_24gb(cmd, env, arch) else 0)
+
+
 def _moe_prompt_floor(
     cmd: Sequence[str],
     env: Mapping[str, str],
@@ -10217,7 +10246,7 @@ def _moe_prompt_floor(
     probe: Optional[tuple[int, int, float]],
     extra_args: Optional[Iterable[str]],
 ) -> Optional[int]:
-    """MiB that prompt groups leave free on an NVIDIA card: Gemma 4 26B, and Qwen3.5 35B under Linux."""
+    """MiB that prompt groups leave free on an NVIDIA card: Gemma 4 26B, and under Linux Qwen3.5 35B and Qwen3.8-Flash-Next."""
     model = _model_file_name(_last_flag_value(cmd, frozenset({"-m", "--model"})))
     typed = _last_flag_value(cmd, frozenset(_UBATCH_FLAGS))
     pieces = typed or env.get("LLAMA_ARG_UBATCH") or "512"
@@ -10230,6 +10259,8 @@ def _moe_prompt_floor(
             and model.startswith("qwen3.5-35b-a3b-")
             and not wddm
             and pieces in _MOE_PROMPT_FLOOR_UB["qwen"]
+            or not wddm
+            and _flashnext_mapped_24gb(cmd, env, arch)
         )
         or _moe_switch(_MOE_PROMPT_FLOOR_ENV) == "off"
         or not _moe_cache_on(cmd, env)
@@ -24941,7 +24972,7 @@ _FLASHNEXT_CARDS = (
             *_FLASHNEXT_24,
             kv,
             ("736", "737"),
-            864,
+            960,
             # A llama.cpp without the switch keeps its launch.
             one_pass = (("704", True), ("576", False)),
         )
@@ -25147,6 +25178,8 @@ _PROMPT_FREE_FLOORS = (
     # Long prompts left 157 MiB free. RTX 4090, 149,742 tokens filled (2026-12-31): 289 MiB and prompts 1.12x to 1.16x;
     # with _FLASHNEXT_LEND_SETS and _FLASHNEXT_ONE_PASS_SETS 263 MiB, prompts 1.2x to 1.6x, writing 1.04x to 1.12x.
     # b13749 left 252 to 266 MiB there, and 336 to 338 with LLAMA_MOE_PROMPT_LEND_FLOOR_MIB 704 instead of 576.
+    # That was one filled chat and a second one after it. Two chats filled together left 231 to 233 MiB, and 12 single chats
+    # of 30 to 44,000 tokens 185: fit target 960 instead of 864 leaves 273 and 281 MiB at the same speed (2027-01-02).
     # RTX 3090, 148,942 tokens filled: 188 before, 384 MiB with all sets, prompts 1.09x to 1.41x, writing 1.00x to 1.09x.
     # RTX 5090, 201,567 tokens filled: 162 before, 474 MiB with all sets, prompts 1.17x to 1.65x, writing 1.01x to 1.08x.
     # RTX 4080, 176,770 tokens filled: 87 before, 289 MiB with all sets, prompts 1.35x to 1.86x, writing 1.04x to 1.11x.
@@ -79238,6 +79271,9 @@ class LlamaCppBackend:
                                 )
                             )
                             if _moe_floor:
+                                _spawn_argv = _flashnext_mapped_argv(
+                                    _spawn_argv, _attempt_env, getattr(self, "_architecture", None)
+                                )
                                 # A floor set by hand turns llama.cpp's second try with freed memory off.
                                 _attempt_env = {
                                     **_attempt_env,

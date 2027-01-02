@@ -7668,7 +7668,7 @@ def _flashnext_24(
     return env, out[out.index("--fit-target") + 1]
 
 
-@pytest.mark.parametrize("sm,want", [(89, (FLASHNEXT_24, "864")), (86, (FLASHNEXT_3090, "928"))])
+@pytest.mark.parametrize("sm,want", [(89, (FLASHNEXT_24, "960")), (86, (FLASHNEXT_3090, "928"))])
 @pytest.mark.parametrize(
     "case",
     [
@@ -7727,7 +7727,7 @@ def test_flashnext_lends_chat_memory_on_16_gb(tmp_path, linux, monkeypatch, card
 @pytest.mark.parametrize(
     "sm,want",
     [
-        (89, ({**FLASHNEXT_24, **FLASHNEXT_24_LENDS, **FLASHNEXT_24_ONE_PASS}, "864")),
+        (89, ({**FLASHNEXT_24, **FLASHNEXT_24_LENDS, **FLASHNEXT_24_ONE_PASS}, "960")),
         (86, ({**FLASHNEXT_3090, **FLASHNEXT_24_LENDS}, "928")),
     ],
 )
@@ -7735,6 +7735,58 @@ def test_flashnext_with_an_older_llama_cpp(tmp_path, linux, monkeypatch, sm, wan
     marks = [m for m in FLASHNEXT_LEND_LIBS["libllama.so.1.1.1"] if m != SHARED_GROUP]
     monkeypatch.setitem(FLASHNEXT_LEND_LIBS, "libllama.so.1.1.1", marks)
     assert _flashnext_lends(tmp_path, monkeypatch, sm = sm) == want
+
+
+@pytest.mark.parametrize(
+    "case, floor",
+    [
+        ({}, 304),
+        ({"target": "737"}, 304),
+        ({"cache": "auto", "ubatch": "2048"}, 304),
+        ({"cache": "auto"}, 304),
+        ({"cache": "0"}, None),
+        ({"ubatch": "2048"}, 304),
+        ({"ubatch": "512"}, None),
+        ({"target": "512"}, None),
+        ({"target": "978"}, None),
+        ({"more": LOCKED}, None),
+        ({"cache": "auto", "ubatch": "2048", "more": LOCKED}, None),
+        ({"model": FLASHNEXT.replace("IQ1_S", "Q4_K_XL")}, None),
+        ({"arch": "qwen3moe"}, None),
+        ({"env": {"LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB": "128"}}, None),
+        ({"wsl": True}, None),
+    ],
+)
+def test_flashnext_keeps_room_on_24_gb_where_ram_cannot_hold_the_file(
+    tmp_path, linux, monkeypatch, case, floor
+):
+    monkeypatch.setattr(lc, "_x86_64_linux", lambda: True)
+    monkeypatch.setattr(lc, "_is_wsl", lambda: case.get("wsl", False))
+    launch = ["-m", case.get("model", FLASHNEXT), "-c", "152832", "--fit", "on"]
+    launch += ["--ubatch-size", case.get("ubatch", "1024")]
+    launch += ["--fit-target", case.get("target", "736")]
+    launch += ["--moe-cache-mib", case.get("cache", "5376"), *case.get("more", ())]
+    marks = (*FLASHNEXT_LIBS["libllama.so.1.1.1"], "LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB")
+    cmd = [_build(tmp_path, {**FLASHNEXT_LIBS, "libllama.so.1.1.1": marks}), *launch]
+    arch = case.get("arch", "qwen4exp")
+    env = case.get("env", {})
+    assert lc._moe_prompt_floor(cmd, env, arch, None, ()) == floor
+    if floor:
+        raised = lc._flashnext_mapped_argv(cmd, env, arch)
+        at = cmd.index("--fit-target") + 1
+        assert raised == [*cmd[:at], str(int(cmd[at]) + 160), *cmd[at + 1 :]]
+    elif "env" not in case and "wsl" not in case:
+        assert lc._flashnext_mapped_argv(cmd, env, arch) == cmd
+
+
+def test_a_fit_target_set_by_hand_keeps_the_flashnext_launch(tmp_path, linux, monkeypatch):
+    monkeypatch.setattr(lc, "_is_wsl", lambda: False)
+    marks = (*FLASHNEXT_LIBS["libllama.so.1.1.1"], "LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB")
+    cmd = [_build(tmp_path, {**FLASHNEXT_LIBS, "libllama.so.1.1.1": marks})]
+    cmd += ["-m", FLASHNEXT, "-c", "152832", "--fit", "on", "--ubatch-size", "1024"]
+    cmd += ["--fit-target", "736", "--moe-cache-mib", "5376"]
+    assert lc._moe_prompt_floor(cmd, {}, "qwen4exp", None, ()) == 304
+    assert lc._moe_prompt_floor(cmd, {}, "qwen4exp", None, ("--fit-target", "736")) is None
 
 
 FLASHNEXT_ROOM = {*FLASHNEXT_24, *FLASHNEXT_24_LENDS, *FLASHNEXT_24_ONE_PASS} - {POOL, GRAPHS}
@@ -7747,7 +7799,7 @@ def test_a_pool_set_by_hand_keeps_the_flashnext_fit_target(tmp_path, linux, monk
     assert _flashnext_lends(tmp_path, monkeypatch, env = env, **card) == (env, card["target"])
 
 
-@pytest.mark.parametrize("sm, target", [(75, "864"), (86, "928"), (89, "864")])
+@pytest.mark.parametrize("sm, target", [(75, "960"), (86, "928"), (89, "960")])
 def test_the_flashnext_room_turned_on_by_hand_reaches_every_24_gb_card(
     tmp_path, linux, monkeypatch, sm, target
 ):
@@ -7816,8 +7868,8 @@ def _flashnext_lends(
 @pytest.mark.parametrize(
     "card,room,one_pass,target",
     [
-        ({"free": 24131}, FLASHNEXT_24, FLASHNEXT_SHARED_ONE_PASS, "864"),
-        ({"free": 22000, "ctx": "108544"}, FLASHNEXT_24, FLASHNEXT_SHARED_ONE_PASS, "864"),
+        ({"free": 24131}, FLASHNEXT_24, FLASHNEXT_SHARED_ONE_PASS, "960"),
+        ({"free": 22000, "ctx": "108544"}, FLASHNEXT_24, FLASHNEXT_SHARED_ONE_PASS, "960"),
         ({"sm": 86}, FLASHNEXT_3090, FLASHNEXT_SHARED_ONE_PASS, "928"),
         (RTX5090, FLASHNEXT_24, FLASHNEXT_24_ONE_PASS, "1074"),
         (
@@ -7848,7 +7900,7 @@ def test_flashnext_lends_chat_memory(tmp_path, linux, monkeypatch, card, room, o
 def test_other_flashnext_launches_keep_the_small_room(tmp_path, linux, monkeypatch, case, lends):
     env, target = _flashnext_lends(tmp_path, monkeypatch, **case)
     want = {**FLASHNEXT_24, **(FLASHNEXT_24_LENDS if lends else {}), **case.get("env", {})}
-    assert (env, target) == (want, "864")
+    assert (env, target) == (want, "960")
 
 
 @pytest.mark.parametrize(
