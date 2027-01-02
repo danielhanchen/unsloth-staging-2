@@ -1529,7 +1529,9 @@ def _is_vision_model_or_none(
         if gguf_variant and Path(local_path).is_dir():
             gguf_file = _find_local_gguf_by_variant(local_path, gguf_variant)
         else:
-            gguf_file = detect_gguf_model(local_path)
+            gguf_file = sibling_gguf_for_variant(local_path, gguf_variant) or detect_gguf_model(
+                local_path
+            )
         if gguf_file:
             mmproj_file = local_gguf_projector(gguf_file, local_path, gguf_companion_roots)
             # An audio-only projector serves audio input, never an image.
@@ -3646,12 +3648,16 @@ def gguf_source_name(name: str, gguf_variant: Optional[str]) -> Optional[str]:
     return None if _hf_folder_gguf(name, gguf_variant) is None else name
 
 
+_ANY_CHECKPOINT = object()
+
+
 def _find_local_gguf_by_variant(
     directory: str,
     variant: str,
     model_root: Optional[str] = None,
     *,
     exact_key: bool = False,
+    checkpoint_identity: object = _ANY_CHECKPOINT,
 ) -> Optional[str]:
     p = _resolve_gguf_dir(Path(directory))
     if p is None:
@@ -3661,6 +3667,9 @@ def _find_local_gguf_by_variant(
         if model_root is not None
         else _registered_custom_model_root(directory)
     )
+    checkpoint_fn = None
+    if checkpoint_identity is not _ANY_CHECKPOINT:
+        from hub.utils.gguf import _checkpoint_identity as checkpoint_fn
 
     # Keep Audio variant paths in recursive search, to prevent basename cross-matches.
     literal_selector = str(variant)
@@ -3678,6 +3687,8 @@ def _find_local_gguf_by_variant(
     for f in _iter_gguf_files(p, recursive = True):
         rel = f.relative_to(p).as_posix()
         if _is_mmproj(f.name) or _is_local_mtp_drafter(f, root, rel) or _is_imatrix_path(f.name):
+            continue
+        if checkpoint_fn is not None and checkpoint_fn(rel) != checkpoint_identity:
             continue
         quant = _extract_quant_label(rel)
         fallback_variant = re.sub(r"-\d{3,}-of-\d{3,}$", "", rel.rsplit(".", 1)[0])
@@ -3722,6 +3733,32 @@ def _find_local_gguf_by_variant(
     if matches:
         return str(_local_gguf_load_path(matches[0]))
     return None
+
+
+def sibling_gguf_for_variant(path: str, variant: Optional[str]) -> Optional[str]:
+    if not variant:
+        return None
+    raw = Path(path).expanduser()
+    p = raw if raw.exists() else Path(normalize_path(path)).expanduser()
+    if p.suffix.lower() != ".gguf" or p.is_dir():
+        return None
+    from hub.utils.gguf import _checkpoint_identity, gguf_variant_family
+
+    if _variant_matches(variant, p.name, gguf_variant_family(p.name), _gguf_variant_key(p.name)):
+        return None
+    folder = _resolve_gguf_dir(p)
+    if folder is None or detect_gguf_model(str(p)) is None:
+        return None
+    from utils.models.gguf_lora import is_adapter_gguf
+
+    if is_adapter_gguf(p):
+        return None
+    return _find_local_gguf_by_variant(
+        str(folder),
+        variant,
+        exact_key = True,
+        checkpoint_identity = _checkpoint_identity(p.name),
+    )
 
 
 def _detect_gguf_from_hf_cache(repo_id: str) -> Optional[str]:
@@ -4993,11 +5030,14 @@ class ModelConfig:
             )
             if gguf_lora_config is not None:
                 return gguf_lora_config
-            # Variant lookup is directory-only: a loose GGUF echoing its quant would fall to Transformers.
+            # A loose GGUF echoing its quant must not fall to Transformers.
             if gguf_variant and Path(path).is_dir():
                 gguf_file = held or _find_local_gguf_by_variant(path, gguf_variant)
             else:
-                gguf_file = held or detect_gguf_model(path)
+                # A native grant covers the picked file, not the one beside it.
+                native = drafter_accept is not None or mmproj_accept is not None
+                sibling = None if native else sibling_gguf_for_variant(path, gguf_variant)
+                gguf_file = held or sibling or detect_gguf_model(path)
             if gguf_file:
                 gguf_lora_config = cls._from_gguf_lora(
                     identifier,
