@@ -5,24 +5,29 @@
 
 import re
 
-_MOVES = re.compile(r"(\r+|\n|\x1b\[\d*A)")
-_STYLE = re.compile(r"\x1b\[[\d;?]*[A-Za-z]")
+_MOVES = re.compile(r"(\r+|\n|\x1b\[\d*[AF])")
+_STYLE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ERASE = re.compile(r"\x1b\[[02]?K")
 _WORD = re.compile(r"[^\W\d_]{4,}")
-_PROGRESS = re.compile(r"\d\s*%|(?<![\d/])\d+/\d+(?![\d/])|\[\d+:\d\d|--:--")
+_PROGRESS = re.compile(
+    r"\d\s*%|(?<![\d/])\d+/\d+(?![\d/])|\[\d+:\d\d|--:--|\d+:\d\d:\d\d\s+\d+:\d\d:\d\d"
+)
 
 
-def _blank(line: str) -> bool:
-    return not _STYLE.sub("", line).strip()
+def _plain(line: str) -> str:
+    return _STYLE.sub("", line) if "\x1b" in line else line
 
 
 def _redraws(new: str, old: str) -> bool:
     """Only the same line with new numbers: a file may end its lines with a carriage return."""
-    if _blank(old):
+    old_plain = _plain(old)
+    if not old_plain.strip():
         return True
-    words = _WORD.findall(old)
-    if not words and not _PROGRESS.search(old):
+    words = _WORD.findall(old_plain)
+    if not words and not _PROGRESS.search(old_plain):
         return False
-    return _blank(new) or _WORD.findall(new) == words
+    new_plain = _plain(new)
+    return not new_plain.strip() or _WORD.findall(new_plain) == words
 
 
 def settled(text: str) -> str:
@@ -33,6 +38,8 @@ def settled(text: str) -> str:
                 continue
             if not over:
                 rows[at] += piece
+            elif rows[at] and "\x1b" in piece and not _plain(piece) and not _ERASE.search(piece):
+                continue
             elif _redraws(piece, rows[at]):
                 rows[at] = piece
             else:
@@ -40,7 +47,8 @@ def settled(text: str) -> str:
                 rows.insert(at, piece)
             over = False
         elif piece[0] == "\x1b":
-            at = max(0, at - int(piece[2:-1] or 1))
+            at = max(0, at - (int(piece[2:-1] or 1) or 1))
+            over = True
         else:
             over = True
             if piece == "\n":

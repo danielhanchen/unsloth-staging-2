@@ -157,3 +157,54 @@ test("a truncated result that shows its end too shows the output once", () => {
     );
   }
 });
+
+test("a settled progress-bar result shows the streamed output once without the model note", () => {
+  const bars = Array.from({ length: 60 }, (_, i) => `${i}/59 [00:01<00:00, 9.8it/s, loss=${i}]`);
+  const stream = `rows: 1200\n\n${bars.join("\n")}\neval_loss = 0.4173\n`;
+  const settled = `rows: 1200\n${bars[bars.length - 1]}\neval_loss = 0.4173`;
+  const note =
+    "\n\n(Each progress bar is shown in its last state only; full output saved to .unsloth_tool_output/abc.txt, every state on its own line.)";
+  const earlier = `\nEarlier states about the request:\n[line 15] ${bars[12]}`;
+
+  assert.equal(preferFullToolOutput(stream, `${settled}${note}`), stream);
+  assert.equal(preferFullToolOutput(stream, `${settled}${note}${earlier}`), stream);
+  assert.equal(
+    preferFullToolOutput(stream, `Exit code 1:\n${settled}${note}\nHint: check disk`),
+    `Exit code 1:\n${stream}\nHint: check disk`,
+  );
+  assert.equal(
+    preferFullToolOutput(stream, `${settled}${note}\n${SENTENCE}`),
+    `${stream.trimEnd()}\n\n${SENTENCE}`,
+  );
+  // Extra output past a capped live stream or a network refusal stays visible.
+  const pastCap = `${settled}\nfinal metric = 99${note}`;
+  assert.equal(preferFullToolOutput(stream, pastCap), `${stream.trimEnd()}\n\n${pastCap}`);
+  const refused = `${settled}${note}\n[Unsloth network] Refused: example.com`;
+  assert.equal(preferFullToolOutput(stream, refused), `${stream.trimEnd()}\n\n${refused}`);
+});
+
+test("a settled progress-bar result that was also truncated keeps the stream once", () => {
+  const bars = Array.from({ length: 60 }, (_, i) => `${i}/59 [00:01<00:00, 9.8it/s]`);
+  const logs = Array.from({ length: 40 }, (_, i) => `log line ${i}`);
+  const stream = `rows: 1200\n\n${bars.join("\n")}\n${logs.join("\n")}\n`;
+  const gap = "\n... [output omitted] ...\n";
+  const note = "\n\n(Each progress bar is shown in its last state only.)";
+  const result = `rows: 1200\n${bars[bars.length - 1]}\nlog line 0${gap}log line 39${note}${NOTICE}`;
+  assert.equal(preferFullToolOutput(stream, result), stream);
+
+  const timedOutCut = `rows: 1200\n${bars[bars.length - 1]}\nlog line 0${NOTICE}\n${SENTENCE}`;
+  assert.equal(preferFullToolOutput(stream, timedOutCut), `${stream.trimEnd()}\n\n${SENTENCE}`);
+});
+
+test("an open escape before the redraw notice does not repeat the output", () => {
+  const esc = String.fromCharCode(27);
+  const bars = Array.from({ length: 60 }, (_, i) => `${i}/59 [00:01<00:00, 9.8it/s]`);
+  const stream = `${bars.join("\n")}\n${esc}]0;running`;
+  const note = "\n\n(Each progress bar is shown in its last state only.)";
+  const result = `${bars[bars.length - 1]}\n${esc}]0;running${note}\n${SENTENCE}`;
+  const card = preferSanitizedFullToolOutput(stream, result);
+  assert.equal(card.split("59/59").length - 1, 1, JSON.stringify(card));
+  assert.ok(card.endsWith(SENTENCE), JSON.stringify(card));
+  const alsoCut = `${bars[bars.length - 1]}\n${esc}]0;running${note}${NOTICE}`;
+  assert.equal(preferSanitizedFullToolOutput(stream, alsoCut), `${bars.join("\n")}\n`);
+});

@@ -27225,32 +27225,46 @@ def _drain_process_output(
 
     def _reader() -> None:
         nonlocal kept, joined, tail_chars, omitted_chars, omitted_lines, last_read
+        pending_cr = False
+
+        def _record(piece: str) -> None:
+            nonlocal kept, joined, tail_chars, omitted_chars, omitted_lines, last_read
+            # Counting chars against a byte cap is safe (UTF-8 bytes >= chars), so the head covers the spill.
+            if kept <= _SPILL_MAX_BYTES:
+                chunks.append(piece)
+                kept += len(piece)
+                # A str per line costs ~50 bytes, so tiny lines would dwarf the cap unless coalesced.
+                if len(chunks) - joined >= 1024:
+                    chunks[joined:] = ["".join(chunks[joined:])]
+                    joined += 1
+            else:
+                tail.append(piece)
+                tail_chars += len(piece)
+                while tail_chars > _DRAIN_TAIL_CHARS and len(tail) > 1:
+                    gone = tail.popleft()
+                    tail_chars -= len(gone)
+                    omitted_chars += len(gone)
+                    omitted_lines += gone.count("\n")
+            if output_callback is not None:
+                try:
+                    output_callback(piece if handoff is not None else piece.replace("\r", "\n"))
+                except Exception:  # noqa: BLE001 - observer must never kill the tool
+                    logger.debug("tool output_callback raised", exc_info = True)
+            last_read = time.monotonic()
+
         try:
             # Sized reads: a newline-free stream would otherwise arrive as one unbounded "line".
             for line in iter(lambda: proc.stdout.readline(_DRAIN_TAIL_CHARS), ""):
-                line = line.replace("\r\n", "\n")
-                # Counting chars against a byte cap is safe (UTF-8 bytes >= chars), so the head covers the spill.
-                if kept <= _SPILL_MAX_BYTES:
-                    chunks.append(line)
-                    kept += len(line)
-                    # A str per line costs ~50 bytes, so tiny lines would dwarf the cap unless coalesced.
-                    if len(chunks) - joined >= 1024:
-                        chunks[joined:] = ["".join(chunks[joined:])]
-                        joined += 1
-                else:
-                    tail.append(line)
-                    tail_chars += len(line)
-                    while tail_chars > _DRAIN_TAIL_CHARS and len(tail) > 1:
-                        gone = tail.popleft()
-                        tail_chars -= len(gone)
-                        omitted_chars += len(gone)
-                        omitted_lines += gone.count("\n")
-                if output_callback is not None:
-                    try:
-                        output_callback(line if handoff is not None else line.replace("\r", "\n"))
-                    except Exception:  # noqa: BLE001 - observer must never kill the tool
-                        logger.debug("tool output_callback raised", exc_info = True)
-                last_read = time.monotonic()
+                if pending_cr:
+                    if not line.startswith("\n"):
+                        line = "\r" + line
+                    pending_cr = False
+                if len(line) == _DRAIN_TAIL_CHARS and line.endswith("\r"):
+                    line = line[:-1]
+                    pending_cr = True
+                _record(line.replace("\r\n", "\n"))
+            if pending_cr:
+                _record("\r")
         except (ValueError, OSError):
             pass
 
@@ -27932,12 +27946,17 @@ def _created_file_sentinels(
 
 
 _MIN_REDRAWN_CHARS = 1000
+_CURSOR_UP = re.compile(r"\x1b\[\d*[AF]")
 
 
 def _without_redraws(
-    output: str, workdir: "str | None", scope: "str | None", omitted: "tuple[int, int]"
+    output: str,
+    workdir: "str | None",
+    scope: "str | None",
+    omitted: "tuple[int, int]",
+    task = None,
 ) -> str:
-    if "\r" not in output:
+    if "\r" not in output and ("\x1b[" not in output or not _CURSOR_UP.search(output)):
         return output
     from . import redraws  # noqa: PLC0415
 
@@ -27948,13 +27967,16 @@ def _without_redraws(
     if len(plain) - len(kept) < _MIN_REDRAWN_CHARS:
         return plain
     spill, complete = _spill_full_output(plain, workdir, scope)
+    if spill and task is not None and task.handed_off.is_set():
+        task.output_notice = f"{_spill_phrase(spill, complete)}, every state on its own line"
     saved = f"; {_spill_phrase(spill, complete)}, every state on its own line" if spill else ""
     # A value a bar passed by is gone from the last state.
-    found = _hidden_matches(plain, 1, kept, _MIN_REDRAWN_CHARS)
+    match_budget = min(_MIN_REDRAWN_CHARS, max(0, _tool_result_char_budget() // 8))
+    found = _hidden_matches(plain, 1, kept, match_budget)
     earlier = f"\nEarlier states about the request:\n{found}" if found else ""
-    return (
-        f"{kept.rstrip()}\n\n(Each progress bar is shown in its last state only{saved}.){earlier}"
-    )
+    note = f"(Each progress bar is shown in its last state only{saved}.){earlier}"
+    body = kept.rstrip()
+    return f"{body}\n\n{note}" if body else note
 
 
 def _timed_out_result(
@@ -28244,7 +28266,7 @@ def _python_exec(
         output, timed_out, omitted = _drain_process_output(
             proc, timeout, output_callback, cancel_event, pgid = pgid, handoff = task
         )
-        output = _without_redraws(output, spill_dir, spill_scope, omitted)
+        output = _without_redraws(output, spill_dir, spill_scope, omitted, task)
         if shows_value and proc.returncode == 0 and not timed_out and not output.strip():
             shown, table = _last_value(tmp_path, written)
             output = shown or output
@@ -28626,7 +28648,7 @@ def _bash_exec(
         output, timed_out, omitted = _drain_process_output(
             proc, timeout, output_callback, cancel_event, pgid = pgid, handoff = task
         )
-        output = _without_redraws(output, spill_dir, spill_scope, omitted)
+        output = _without_redraws(output, spill_dir, spill_scope, omitted, task)
         if gate is not None:
             output += gate.note()
         if task is not None:

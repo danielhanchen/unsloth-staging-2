@@ -140,3 +140,57 @@ def test_text_without_redraws_is_the_same():
             draw.choice(["a", " ", "\n", "50%", "日本", "\x1b[31m", "word "]) for _ in range(40)
         )
         assert settled(text) == text
+
+
+def test_ansi_codes_cursor_up_and_curl_meter_collapse():
+    assert settled("\r\x1b[KDownloading 10%\rDownloading 100%") == "Downloading 100%"
+    assert settled("\r\x1b[32mRun\x1b[0m 10%\rRun 100%") == "Run 100%"
+    assert settled("\r\x1b[?25lEpoch 1: 10%\rEpoch 1: 100%\r\x1b[?25h") == "Epoch 1: 100%"
+    assert settled("bar0: 0%\nbar1: 0%\x1b[Abar0: 50%\nbar1: 50%") == "bar0: 50%\nbar1: 50%"
+    assert settled("bar0: 0%\nbar1: 0%\x1b[0A\rbar0: 50%\n\rbar1: 50%") == "bar0: 50%\nbar1: 50%"
+    two_bars = "".join(f"\x1b[2Abar0: {i}%\nbar1: {i}%\n" for i in range(60))
+    collapsed = tools._without_redraws(two_bars, None, None, (0, 0))
+    assert "bar0: 59%\nbar1: 59%" in collapsed and "bar0: 0%" not in collapsed
+    curl = (
+        "  % Total    % Received\n"
+        "\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0"
+        + "".join(
+            f"\r {i:2d} 50.0M   {i:2d} {i * 500:4d}k    0     0  2500k      0  0:00:20  0:00:{i:02d}  0:00:{59 - i:02d} 2500k"
+            for i in range(1, 50)
+        )
+        + "\n"
+    )
+    rows = [line for line in settled(curl).splitlines() if line.strip()]
+    assert len(rows) == 2 and "49 50.0M" in rows[1]
+
+
+def test_cleared_bar_and_split_crlf_boundary(workdir):
+    cleared = _python(
+        "import sys\n"
+        "for i in range(401):\n"
+        "    sys.stderr.write(f'\\r{i}/400 [00:01<00:00, 9.8it/s]')\n"
+        "sys.stderr.write('\\r' + ' ' * 40 + '\\r')\n"
+    )
+    assert cleared.startswith("(Each progress bar is shown in its last state only")
+    code = "import sys; sys.stdout.buffer.write(b'a' * 65535 + b'\\r\\nb\\r\\n')"
+    p = tools.subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout = tools.subprocess.PIPE,
+        stderr = tools.subprocess.STDOUT,
+        text = True,
+        encoding = "utf-8",
+    )
+    seen = []
+    out, _, _ = tools._drain_process_output(p, 10, seen.append)
+    assert "\r" not in out and out.endswith("aa\nb\n") and "".join(seen) == out
+
+
+def test_handed_off_task_records_saved_progress_output(workdir):
+    task = tool_tasks.ToolTask("u", "bg-b", "python", "x", "acc", "thread", None)
+    task.handed_off.set()
+    raw = "".join(f"\r{i // 4:3d}%|#####| {i}/400 [00:01<00:00, 9.8it/s]" for i in range(401))
+    tools._without_redraws(raw, str(workdir), "", (0, 0), task)
+    assert (
+        "full output saved to " in task.output_notice
+        and "every state on its own line" in task.output_notice
+    )
