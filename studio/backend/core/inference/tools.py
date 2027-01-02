@@ -27962,14 +27962,15 @@ def _without_redraws(
     if omitted[0]:
         return plain
     kept = redraws.settled(output)
-    if len(plain) - len(kept) < _MIN_REDRAWN_CHARS:
+    archive = redraws.unrolled(plain)
+    if len(archive) - len(kept) < _MIN_REDRAWN_CHARS:
         return plain
-    spill, complete = _spill_full_output(plain, workdir, scope)
+    spill, complete = _spill_full_output(archive, workdir, scope)
     if spill and task is not None and task.handed_off.is_set():
         task.output_notice = f"{_spill_phrase(spill, complete)}, every state on its own line"
     saved = f"; {_spill_phrase(spill, complete)}, every state on its own line" if spill else ""
     match_budget = min(_MIN_REDRAWN_CHARS, max(0, _tool_result_char_budget() // 8))
-    found = _hidden_matches(plain, 1, kept, match_budget)
+    found = _hidden_matches(archive, 1, kept, match_budget)
     earlier = f"\nEarlier states about the request:\n{found}" if found else ""
     note = f"(Each progress bar is shown in its last state only{saved}.){earlier}"
     body = kept.rstrip()

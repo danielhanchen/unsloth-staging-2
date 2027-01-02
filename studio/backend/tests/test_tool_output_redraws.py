@@ -206,3 +206,33 @@ def test_handed_off_task_records_saved_progress_output(workdir):
         "full output saved to " in task.output_notice
         and "every state on its own line" in task.output_notice
     )
+
+
+def test_cursor_up_saved_history_preserves_all_states_when_read_back(workdir):
+    def _saved_path(text):
+        return re.search(r"full output saved to (\S+?), every state on its own line", text).group(1)
+
+    two_bars = "".join(f"\x1b[2Abar0: {i}%\nbar1: {i}%\n" for i in range(100))
+    first = tools._without_redraws(two_bars, str(workdir), "scope1", (0, 0))
+    assert "bar0: 99%\nbar1: 99%" in first and "bar0: 0%" not in first
+    saved = _saved_path(first)
+    archived = (workdir / saved).read_text(encoding = "utf-8")
+    assert "\x1b[" not in archived and "bar0: 0%\nbar1: 0%" in archived
+    reread = tools._without_redraws(archived, str(workdir), "scope1", (0, 0))
+    assert (
+        reread == archived and "bar0: 0%\nbar1: 0%" in reread and "Each progress bar" not in reread
+    )
+
+    inline_up = "".join(f"bar0: {i}%\x1b[1F" for i in range(150)) + "bar0: 150%"
+    first_inline = tools._without_redraws(inline_up, str(workdir), "scope1", (0, 0))
+    archived_inline = (workdir / _saved_path(first_inline)).read_text(encoding = "utf-8")
+    assert "\x1b[" not in archived_inline
+    assert archived_inline.splitlines()[0] == "bar0: 0%"
+    assert archived_inline.splitlines()[-1] == "bar0: 150%"
+    assert (
+        tools._without_redraws(archived_inline, str(workdir), "scope1", (0, 0)) == archived_inline
+    )
+
+    non_progress_up = "".join(f"\x1b[2Aentry_{i} alpha beta\n" for i in range(300))
+    kept_non_progress = tools._without_redraws(non_progress_up, str(workdir), "scope1", (0, 0))
+    assert kept_non_progress == non_progress_up and "Each progress bar" not in kept_non_progress

@@ -4,6 +4,7 @@
 import re
 
 _MOVES = re.compile(r"(\r+|\n|\x1b\[\d*[AF])")
+_CURSOR_UP = re.compile(r"(?:\x1b\[\d*[AF])+")
 _STYLE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ERASE = re.compile(r"\x1b\[[02]?K")
 _WORD = re.compile(r"[^\W\d_]{4,}")
@@ -61,3 +62,17 @@ def settled(text: str) -> str:
                 if at == len(rows):
                     rows.append("")
     return "\n".join(rows)
+
+
+def unrolled(text: str) -> str:
+    plain = text.replace("\r", "\n") if "\r" in text else text
+    if "\x1b[" not in plain:
+        return plain
+
+    def _break(match: re.Match[str]) -> str:
+        start, end = match.span()
+        if start == 0 or end == len(plain) or plain[start - 1] == "\n" or plain[end] == "\n":
+            return ""
+        return "\n"
+
+    return _CURSOR_UP.sub(_break, plain)
