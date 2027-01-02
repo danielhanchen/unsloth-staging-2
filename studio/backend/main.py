@@ -472,6 +472,11 @@ from utils.security.dataset_media import install as _guard_dataset_media
 _guard_dataset_media()
 del _guard_dataset_media
 
+from utils.datasets.without_torch import install as _read_datasets_without_torch
+
+_read_datasets_without_torch()
+del _read_datasets_without_torch
+
 from utils.security.postscript import install as _pictures_without_ghostscript
 
 _pictures_without_ghostscript()
