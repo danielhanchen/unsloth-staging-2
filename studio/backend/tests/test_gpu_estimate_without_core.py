@@ -45,10 +45,12 @@ hw._mask_names_cuda_ordinals = lambda spec: False
 hw._with_mig_instance_memory = lambda devices: devices
 hw.get_visible_gpu_utilization = lambda: {
     "devices": [{"index": i, "vram_total_gb": 24.0, "vram_used_gb": 2.0 - i} for i in range(CARDS)]}
+files_answer = hw.unloaded_torch() is not None
 ids, meta = hw.prepare_gpu_selection(
     None, model_name = "unsloth/test", training_type = "LoRA/QLoRA", batch_size = 2, max_seq_length = 2048)
 print("RESULT" + json.dumps(
-    [ids, meta["selection_mode"], meta["attention_implementation"], "unsloth" in sys.modules]))
+    [ids, meta["selection_mode"], meta["attention_implementation"], "unsloth" in sys.modules,
+     files_answer and "torch" in sys.modules]))
 """
 )
 
@@ -204,11 +206,11 @@ def _need_core():
 @pytest.mark.parametrize("cards", [1, 2])
 def test_auto_selection_leaves_core_out_of_the_server(cards, model_type, attention):
     pytest.importorskip("transformers.models.gpt_oss")
-    ids, mode, priced_as, core_imported = _run(_START, str(cards), model_type)
+    ids, mode, priced_as, core_imported, torch_imported = _run(_START, str(cards), model_type)
     assert ids == [cards - 1]  # the card with the most free memory
     assert mode == "auto"
     assert priced_as == attention
-    assert not core_imported
+    assert not core_imported and not torch_imported
 
 
 def test_the_answer_without_core_prices_as_core_does_for_every_model_type():
