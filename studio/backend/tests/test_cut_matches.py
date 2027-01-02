@@ -452,6 +452,16 @@ def test_a_function_is_shown_whole_wherever_the_cut_goes_through_it(limit):
 
 def test_a_path_with_the_words_of_a_name_does_not_hide_the_name():
     shown = "src/red/load.py:3:def blue_send(item):\n"
-    hidden = "src/teal/send.py:8:def pale_open(item):\nsrc/blue/open.py:61:def red_load(item):\n"
+    hidden = "src/teal/send.py:8:def pale_open(item):\n\nsrc/blue/open.py:61:def red_load(item):\n"
     found = cut_matches.hidden_lines(hidden, 2, shown, "Where is red_load defined?", 300)
-    assert "src/blue/open.py:61:def red_load(item):" in found
+    assert found == "src/blue/open.py:61:def red_load(item):"
+
+
+@pytest.mark.parametrize("own", ["a/b.py:61:", "C:\\a\\b.py:61:", "61:", "61-", "    61\t"])
+def test_a_line_with_its_own_number_gets_no_second_one(own):
+    def found(lead):
+        hidden = f"\n\n{lead}def red_load(item):\n"
+        return cut_matches.hidden_lines(hidden, 7, "", "Where is red_load defined?", 300)
+
+    assert found(own) == f"{own}def red_load(item):"
+    assert found("    ").startswith("[line 9]") and found("x: 61 ").startswith("[line 9]")

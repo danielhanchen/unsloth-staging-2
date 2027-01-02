@@ -19,6 +19,7 @@ _LEAST_CHARS = 60
 _SCAN_CHARS = 400_000
 _REQUEST_CHARS = 8000
 _MAX_ITEMS = 24
+_NUMBERED = re.compile(r"(?:\S*?[^\s:]:)?\d+[:-]|[ \t]*\d+\t")
 # src/red/load.py holds the words of red_load, not the name.
 _NAMED = re.compile(r"[^\W_]+(?:_+[^\W_]+)+")
 _ITEMS = re.compile(r"[,;\n،؛、，；。？！]|[.?!؟।](?=\s|$)|\b(?:and|or|then)\b", re.IGNORECASE)
@@ -258,6 +259,8 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
     lines, seen = [], 0
     for at, (end, quote) in sorted(found.items()):
         if at >= seen:
-            lines.append(f"[line {first + hidden.count(chr(10), 0, at)}] {quote}")
+            # Beside a line number of its own (grep -n, cat -n) ours gets reported instead.
+            number = "" if _NUMBERED.match(quote) else f"[line {first + hidden.count(chr(10), 0, at)}] "
+            lines.append(number + quote)
             seen = end
     return "\n".join(lines)
