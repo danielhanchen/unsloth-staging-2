@@ -185,7 +185,8 @@ def test_a_stopped_delete_is_swept_by_the_next_run(tmp_path: Path, shell: str):
         COMMIT
         + """
 $parked = @(Get-ChildItem -LiteralPath $StudioHome -Directory -Force |
-    Where-Object { $_.Name -like 'unsloth_studio.rollback.2026*' })
+    Where-Object { $_.Name -notlike 'unsloth_studio.rollback.20250101000000.*' })
+if ($parked.Count -ne 1) { throw "expected one parked rollback, found: $($parked.Name -join ', ')" }
 $deleterPid = [int]($parked[0].Name -split '\\.')[-1]
 Stop-Process -Id $deleterPid -Force
 Wait-Process -Id $deleterPid -Timeout 30 -ErrorAction SilentlyContinue
