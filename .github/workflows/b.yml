@@ -1,0 +1,27 @@
+name: b
+on:
+  push:
+    branches: [ws49-bin-r1]
+permissions:
+  contents: read
+concurrency: {group: ws49-bin-r1, cancel-in-progress: true}
+env: {CARGO_TERM_PROGRESS_WHEN: never, CARGO_INCREMENTAL: "0"}
+defaults:
+  run: {shell: bash}
+jobs:
+  build:
+    strategy: {matrix: {side: [now, run, circ]}}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          pip install -q ziglang cargo-zigbuild
+          mkdir -p ~/zb; printf '#!/bin/sh\nexec %s -m ziglang "$@"\n' "$(which python3)" > ~/zb/zig; chmod +x ~/zb/zig; export PATH=~/zb:$PATH
+          rustup target add x86_64-unknown-linux-gnu
+          cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.31 -p mimir-cli --bin mimir
+          cp target/x86_64-unknown-linux-gnu/release/mimir "$RUNNER_TEMP/mimir_${{ matrix.side }}"; "$RUNNER_TEMP/mimir_${{ matrix.side }}" --version
+        working-directory: b/${{ matrix.side }}/mimir
+      - uses: actions/upload-artifact@v4
+        with: {name: "bin-${{ matrix.side }}", path: "${{ runner.temp }}/mimir_${{ matrix.side }}", retention-days: 7}

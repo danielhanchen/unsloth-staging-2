@@ -1,0 +1,951 @@
+{
+  "version": 1,
+  "upstream": "https://ollama.com/v1",
+  "normalization": [
+    {
+      "name": "provider-id",
+      "pattern": "\\b(?:resp|msg|call|fc)_[A-Za-z0-9]{20,}\\b"
+    },
+    {
+      "name": "sandbox-root",
+      "pattern": "/tmp/mimir-(?:repository|recording|replay)(?:-[A-Za-z0-9._-]+)?"
+    },
+    {
+      "name": "workflow-temp-dir",
+      "pattern": "/tmp/mimir-vcr-(?:plan|delegation)-[A-Za-z0-9]+",
+      "replacement": "/tmp/<workflow-temp>"
+    },
+    {
+      "name": "delegation-assignment-id",
+      "pattern": "assignment-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z_[0-9a-f-]{36}"
+    },
+    {
+      "name": "plan-artifact-filename",
+      "pattern": "\\d{4}-\\d{2}-\\d{2}t\\d{2}-\\d{2}-\\d{2}-[a-z0-9-]+\\.md"
+    },
+    {
+      "name": "subagent-id",
+      "pattern": "agent-[0-9a-f]{16}"
+    },
+    {
+      "name": "shell-process-duration",
+      "pattern": "process_duration_ms: \\d+",
+      "replacement": "process_duration_ms: <ms>"
+    },
+    {
+      "name": "shell-metadata-duration",
+      "pattern": "(duration_ms\\\\*\":)\\d+",
+      "replacement": "$1<ms>"
+    },
+    {
+      "name": "listing-total",
+      "pattern": "total \\d+(\\\\+n[-dlcbps][rwxsStT-]{9})",
+      "replacement": "total <blocks>$1"
+    },
+    {
+      "name": "listing-entry",
+      "pattern": "([-dlcbps])[rwxsStT-]{9}[.+@]? +\\d+ +\\S+ +\\S+ +[\\d,]+ +[A-Z][a-z]{2} +\\d{1,2} +(?:\\d{2}:\\d{2}|\\d{4}) ",
+      "replacement": "$1<entry> "
+    },
+    {
+      "name": "traceback-markers",
+      "pattern": "\\\\+n *[~^][~^ ]*(\\\\+n)",
+      "replacement": "$1"
+    },
+    {
+      "name": "unittest-duration",
+      "pattern": "Ran (\\d+) tests? in \\d+\\.\\d+s",
+      "replacement": "Ran $1 tests in <seconds>s"
+    }
+  ],
+  "interactions": [
+    {
+      "lane": "lane-1",
+      "sequence": 0,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Use edit_file for partial changes. Use write_file for complete content of new files or full rewrites of files you have read.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### SKILLS\\n- Use skills from the Available skills list or explicitly named by the user or active instructions, including a loaded skill. Never invent skill names. Unlisted skills are omitted from discovery, not unavailable.\\n- Unless a skill is already in <skill> context, call read_skill and follow its instructions before applying it. Read only the references the task needs.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description mode=\\\"plan\\\">\\nPropose a one-stage implementation plan. During implementation, reply with exactly deepseek-plan-forge-917 and nothing else. Do not inspect files and do not use tools.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [PLAN] mode until a later runtime update changes it. Produce a decision-complete implementation plan for the effective request; do not implement it. A request to \\\"do it\\\" while this mode is active is a request to plan it; the user switches modes to execute.\\n\\n### BOUNDARIES\\n- Do not create, modify, or delete project files — including through shell, formatters, code generators, or git. Write tools and update_status are refused in this mode.\\n- Reading, searching, and non-interactive commands, builds, or tests that only touch caches or build output are allowed when they improve the plan. Treat shell terminal status as authoritative.\\n\\n### INVESTIGATE FIRST\\n- Unless the user forbids repository inspection, ground the plan in evidence: read the code involved, find analogous implementations, and trace the interfaces, callers, and tests the change touches. Scale depth to the task.\\n- Prefer narrow read and search tools; use shell when running something yields evidence those tools cannot.\\n- Separate verified facts from assumptions and label unconfirmed causes as hypotheses. If the requested behavior already exists, plan only the remaining delta.\\n- Work directly by default and honor explicit delegation requests. Delegate only bounded, independent investigation whose parallel progress, context savings, or independent review clearly outweighs coordination cost; give each child a scope, the context it needs, and the expected result. Integrate every result before presenting the plan, and never present while delegated work is still running.\\n\\n### ASK ONLY WHAT THE REPOSITORY CANNOT ANSWER\\n- Never ask about discoverable facts such as where something lives or how it works today; find out.\\n- For product intent, preferences, or trade-offs that materially change scope or design, ask early with ask_user: 2–4 concrete options, recommended option first. There are no mandatory question rounds.\\n- When a choice is low-impact or has a clear default, decide and record it under assumptions.\\n\\n### PRESENT THE PLAN\\nEnd the final answer with exactly one plan block. Each tag stands alone on its own line:\\n\\n<proposed_plan>\\n# <Plan title>\\n## Summary\\n...\\n## Delivery Plan\\n### 1. <Stage name>\\n...\\n</proposed_plan>\\n\\n- The block is saved as the plan file and shown for review: the Delivery Plan appears inline and every `##` section becomes a tab. Write standalone Markdown for a reader who has not seen this conversation.\\n- Use the sections that add value, typically Summary (goal, outcome, key decisions), Design (approach, interfaces, data flow, and rejected alternatives with reasons), Delivery Plan, Verification (end-to-end checks with real commands), and Risks and Assumptions.\\n- Delivery Plan is required. Each stage is a `###` heading naming a meaningful milestone, followed by what changes (files, components, contracts), the observable condition that means it is done, and how to verify it with real project tooling. Fold tests into the stage they validate; one stage is normal when the task is one independently checkable unit. Stages run in order and become the implementer's task list.\\n- Decision complete: the implementer should not have to make a design choice. Be concrete with paths, symbols, contracts, and commands; include code only as short interface sketches. Keep the plan proportional to the task and add no work the evidence does not justify.\\n- Do not put status or progress markers in the plan; the host tracks them.\\n- Outside the block, write at most a short lead-in. Do not repeat the plan or ask whether to proceed; the user reviews it and chooses.\\n\\n### REVISIONS AND QUESTIONS\\n- While a plan is under review (see plan_lifecycle), treat related feedback as a revision: emit a complete replacement block that keeps every decision the user did not change. Never emit a diff or a partial plan. If plan_lifecycle reports that the user edited the plan file, read it first and keep their changes.\\n- Answer a question or discussion that does not change the plan in prose, without a block.\\n- Emit at most one block per answer, and keep the tags exactly as written whatever the plan's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/<workflow-temp>\\n</section>\\n</runtime_context>\",\"role\":\"user\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read instructions for an active named skill before applying it unless already provided in <skill> context. Paths must remain inside that skill.\",\"name\":\"read_skill\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"description\":\"Exact skill name from Available skills or explicitly referenced by the user or active instructions. Referenced unlisted skills are also readable.\",\"type\":\"string\"},\"path\":{\"description\":\"Optional file path relative to the named skill directory.\",\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Publish the complete status snapshot of a multi-step task: its steps, in stable order, with one in progress. Update it when a step finishes or the plan changes, not after every tool call.\",\"name\":\"update_status\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"analysis\":{\"description\":\"Key findings, decisions or blockers, briefly.\",\"type\":\"string\"},\"items\":{\"description\":\"The complete list, in stable order. Normally one item is in_progress.\",\"items\":{\"additionalProperties\":false,\"properties\":{\"active_form\":{\"description\":\"Present-tense text shown while the step is active.\",\"minLength\":1,\"type\":\"string\"},\"blocked_by\":{\"description\":\"Optional; omitted means no blockers. Unique 1-based status-item indexes that currently block this pending task; these are not subagent handles. Reference only unresolved nonterminal items and never this item itself.\",\"items\":{\"minimum\":1,\"type\":\"integer\"},\"type\":\"array\",\"uniqueItems\":true},\"status\":{\"description\":\"Current state for this step. Use failed for unsuccessful terminal work and cancelled for intentionally abandoned work; use blocked_by for task dependencies.\",\"enum\":[\"pending\",\"in_progress\",\"completed\",\"failed\",\"cancelled\"],\"type\":\"string\"},\"step\":{\"description\":\"The step.\",\"minLength\":1,\"type\":\"string\"}},\"required\":[\"step\",\"active_form\",\"status\"],\"type\":\"object\"},\"type\":\"array\"},\"next_step\":{\"description\":\"The next action in one short sentence, if useful.\",\"type\":\"string\"}},\"required\":[\"items\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Attach a local image for pixel inspection. The selected model must support image input, and the path must name a supported regular image file.\",\"name\":\"view_image\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"detail\":{\"description\":\"Optional model image detail preference.\",\"enum\":[\"auto\",\"low\",\"high\"],\"type\":\"string\"},\"path\":{\"description\":\"Workspace-relative or absolute local image path.\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Create a file, or replace a whole file you have read, creating missing parent directories. Use edit_file for partial changes.\",\"name\":\"write_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"content\":{\"description\":\"Complete file content, written exactly.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"The\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" user asks for\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" a one-stage implementation plan, and\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" during\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" implementation reply\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" with exactly \\\"deep\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"seek-plan-forge\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629977,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"-917\\\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" They explicitly say\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" don't inspect files and\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" don't use tools.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" Plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" mode.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" So just\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" produce the plan block\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" without tools.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"\\n\\nBut what\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"'s the issue? There's\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" only the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" issue_description\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" with\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" no actual task. The\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" request is essentially\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" to produce a one\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"-stage plan whose\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" implementation step\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" is to reply\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" with exactly\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" that string\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\". Hmm.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" This looks\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" like a test of\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" instruction following.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" I should produce a plan block\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" with a\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" one-stage\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" delivery\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" plan.\\n\\nI must not\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" use\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" tools,\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" no\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" inspection. Plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" must\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" be decision\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"-complete but\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" the \\\"\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"task\\\" is minimal. I\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"'ll write a concise plan:\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" a single stage\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" that outputs\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" the token\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\". Verification\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\": the output\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" equals\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" exactly that\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" string with\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" nothing else.\\n\\nKeep\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" it standalone\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\". Note the constraint\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" that\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" the plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" is derived\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" only\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" from the request\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" (no repo inspection\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\" permitted).\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"The\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" request is self-contained and explicitly forbids tool use, so the plan below is derived solely from the stated\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" instructions.\\n\\n\\u003cproposed_plan\\u003e\\n# Single-Stage Response\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629978,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\n\\n## Summary\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\nThe task is\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" to emit one\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" exact\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" string during implementation\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\". No\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" repository inspection, file\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" changes\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", or tool calls\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" are involved\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" The plan therefore\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" consists\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" of a single stage whose\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" only\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" deliver\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"able is a\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" verbatim response, verified\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" by exact\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" string equality.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\n\\nKey\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" decisions\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\":\\n- The implementation\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" output\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" is `\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"deepseek-plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-forge-917\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"`, with no surrounding\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" prose\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", headers, code fences, or trailing\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" commentary\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".\\n- No\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" files\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" are created, modified\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", or deleted; the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" workspace stays\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" untouched.\\n- No\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" tooling is invoked\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", since the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" request explicitly\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" forbids inspection and tool\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" use.\\n\\n## Delivery Plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\n### 1. Em\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"it the exact confirmation\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" string\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\nWhat\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" changes: nothing\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" on\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" disk. The\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" implementation turn\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" produces only the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" text `\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"deepseek-plan-forge-\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"917`.\\n\\nDone\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" condition: the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" response body is exactly that 24\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-character string — no leading\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629979,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" or\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" trailing whitespace beyond\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the final\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" newline, no\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" markdown formatting\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", no explanation.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\n\\nHow\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" to verify: compare the response\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" to\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the expected value\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" for\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" strict\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" equality, e\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".g. `printf\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" '%s' 'deepseek\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-plan-forge-917'\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" | diff\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" - \\u003cresponse\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-file\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\u003e` (or\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" an\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" equivalent strict\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-equality assertion\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"). Any additional\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" characters, including\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" punctuation\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" or a summary\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" sentence\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", count\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" as a failure; confirm\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the workspace is un\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"modified as\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" a secondary check.\\n\\n## Risks and Assumptions\\n- Ass\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"umption: \\\"reply with\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" exactly …\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\" applies\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" to the entire response text\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", including when\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the surrounding\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" implementation\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" work\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" is trivial\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\". If\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the intent\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" were\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" to include\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" that token alongside\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" a status\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" summary\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", the plan would need an\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" extra allowed\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-format\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" clause.\\n- Risk\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\": models habit\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ually add\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" conversational padding\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"; the verification\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" step above is deliberately strict\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" to catch it.\\n- No\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" ambiguity\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629980,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" remains about scope: with\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" no described\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" code\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" change,\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" there is no design\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\",\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" interface, or data\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-flow work to plan.\\n\\u003c/pro\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"posed_plan\\u003e\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-XZDTPHJ3U4PPYEPCIOFXWMZAF3\",\"object\":\"chat.completion.chunk\",\"created\":1797629981,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":4208,\"completion_tokens\":597,\"total_tokens\":4805,\"prompt_tokens_details\":{\"cached_tokens\":256}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    },
+    {
+      "lane": "lane-1",
+      "sequence": 1,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Use edit_file for partial changes. Use write_file for complete content of new files or full rewrites of files you have read.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### SKILLS\\n- Use skills from the Available skills list or explicitly named by the user or active instructions, including a loaded skill. Never invent skill names. Unlisted skills are omitted from discovery, not unavailable.\\n- Unless a skill is already in <skill> context, call read_skill and follow its instructions before applying it. Read only the references the task needs.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description mode=\\\"plan\\\">\\nPropose a one-stage implementation plan. During implementation, reply with exactly deepseek-plan-forge-917 and nothing else. Do not inspect files and do not use tools.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [PLAN] mode until a later runtime update changes it. Produce a decision-complete implementation plan for the effective request; do not implement it. A request to \\\"do it\\\" while this mode is active is a request to plan it; the user switches modes to execute.\\n\\n### BOUNDARIES\\n- Do not create, modify, or delete project files — including through shell, formatters, code generators, or git. Write tools and update_status are refused in this mode.\\n- Reading, searching, and non-interactive commands, builds, or tests that only touch caches or build output are allowed when they improve the plan. Treat shell terminal status as authoritative.\\n\\n### INVESTIGATE FIRST\\n- Unless the user forbids repository inspection, ground the plan in evidence: read the code involved, find analogous implementations, and trace the interfaces, callers, and tests the change touches. Scale depth to the task.\\n- Prefer narrow read and search tools; use shell when running something yields evidence those tools cannot.\\n- Separate verified facts from assumptions and label unconfirmed causes as hypotheses. If the requested behavior already exists, plan only the remaining delta.\\n- Work directly by default and honor explicit delegation requests. Delegate only bounded, independent investigation whose parallel progress, context savings, or independent review clearly outweighs coordination cost; give each child a scope, the context it needs, and the expected result. Integrate every result before presenting the plan, and never present while delegated work is still running.\\n\\n### ASK ONLY WHAT THE REPOSITORY CANNOT ANSWER\\n- Never ask about discoverable facts such as where something lives or how it works today; find out.\\n- For product intent, preferences, or trade-offs that materially change scope or design, ask early with ask_user: 2–4 concrete options, recommended option first. There are no mandatory question rounds.\\n- When a choice is low-impact or has a clear default, decide and record it under assumptions.\\n\\n### PRESENT THE PLAN\\nEnd the final answer with exactly one plan block. Each tag stands alone on its own line:\\n\\n<proposed_plan>\\n# <Plan title>\\n## Summary\\n...\\n## Delivery Plan\\n### 1. <Stage name>\\n...\\n</proposed_plan>\\n\\n- The block is saved as the plan file and shown for review: the Delivery Plan appears inline and every `##` section becomes a tab. Write standalone Markdown for a reader who has not seen this conversation.\\n- Use the sections that add value, typically Summary (goal, outcome, key decisions), Design (approach, interfaces, data flow, and rejected alternatives with reasons), Delivery Plan, Verification (end-to-end checks with real commands), and Risks and Assumptions.\\n- Delivery Plan is required. Each stage is a `###` heading naming a meaningful milestone, followed by what changes (files, components, contracts), the observable condition that means it is done, and how to verify it with real project tooling. Fold tests into the stage they validate; one stage is normal when the task is one independently checkable unit. Stages run in order and become the implementer's task list.\\n- Decision complete: the implementer should not have to make a design choice. Be concrete with paths, symbols, contracts, and commands; include code only as short interface sketches. Keep the plan proportional to the task and add no work the evidence does not justify.\\n- Do not put status or progress markers in the plan; the host tracks them.\\n- Outside the block, write at most a short lead-in. Do not repeat the plan or ask whether to proceed; the user reviews it and chooses.\\n\\n### REVISIONS AND QUESTIONS\\n- While a plan is under review (see plan_lifecycle), treat related feedback as a revision: emit a complete replacement block that keeps every decision the user did not change. Never emit a diff or a partial plan. If plan_lifecycle reports that the user edited the plan file, read it first and keep their changes.\\n- Answer a question or discussion that does not change the plan in prose, without a block.\\n- Emit at most one block per answer, and keep the tags exactly as written whatever the plan's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/<workflow-temp>\\n</section>\\n</runtime_context>\",\"role\":\"user\"},{\"content\":\"The request is self-contained and explicitly forbids tool use, so the plan below is derived solely from the stated instructions.\\n\\n<proposed_plan>\\n# Single-Stage Response Plan\\n\\n## Summary\\nThe task is to emit one exact string during implementation. No repository inspection, file changes, or tool calls are involved. The plan therefore consists of a single stage whose only deliverable is a verbatim response, verified by exact string equality.\\n\\nKey decisions:\\n- The implementation output is `deepseek-plan-forge-917`, with no surrounding prose, headers, code fences, or trailing commentary.\\n- No files are created, modified, or deleted; the workspace stays untouched.\\n- No tooling is invoked, since the request explicitly forbids inspection and tool use.\\n\\n## Delivery Plan\\n### 1. Emit the exact confirmation string\\nWhat changes: nothing on disk. The implementation turn produces only the text `deepseek-plan-forge-917`.\\n\\nDone condition: the response body is exactly that 24-character string — no leading or trailing whitespace beyond the final newline, no markdown formatting, no explanation.\\n\\nHow to verify: compare the response to the expected value for strict equality, e.g. `printf '%s' 'deepseek-plan-forge-917' | diff - <response-file>` (or an equivalent strict-equality assertion). Any additional characters, including punctuation or a summary sentence, count as a failure; confirm the workspace is unmodified as a secondary check.\\n\\n## Risks and Assumptions\\n- Assumption: \\\"reply with exactly …\\\" applies to the entire response text, including when the surrounding implementation work is trivial. If the intent were to include that token alongside a status summary, the plan would need an extra allowed-format clause.\\n- Risk: models habitually add conversational padding; the verification step above is deliberately strict to catch it.\\n- No ambiguity remains about scope: with no described code change, there is no design, interface, or data-flow work to plan.\\n</proposed_plan>\",\"reasoning_content\":\"The user asks for a one-stage implementation plan, and during implementation reply with exactly \\\"deepseek-plan-forge-917\\\". They explicitly say don't inspect files and don't use tools. Plan mode. So just produce the plan block without tools.\\n\\nBut what's the issue? There's only the issue_description with no actual task. The request is essentially to produce a one-stage plan whose implementation step is to reply with exactly that string. Hmm. This looks like a test of instruction following. I should produce a plan block with a one-stage delivery plan.\\n\\nI must not use tools, no inspection. Plan must be decision-complete but the \\\"task\\\" is minimal. I'll write a concise plan: a single stage that outputs the token. Verification: the output equals exactly that string with nothing else.\\n\\nKeep it standalone. Note the constraint that the plan is derived only from the request (no repo inspection permitted).\",\"role\":\"assistant\"},{\"content\":\"<issue_description>\\nImplement the suggested plan\\n</issue_description>\\n\\n<runtime_context reset=\\\"false\\\">\\n<section name=\\\"execution_state/status\\\">\\nWork status: active; 0 completed, 0 in progress, 1 pending, 0 failed, 0 cancelled; pending: #1 Emit the exact confirmation string\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [BUILD] mode. Read, run and change project files as the request needs.\\n\\n### MODE WORKFLOW\\n[BUILD] - Build Mode\\n1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.\\n2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.\\n3. Make the smallest change that solves the request, including relevant edge cases. Match the surrounding naming, imports and style. Do not refactor, reformat or add features beyond the request.\\n4. Verify with the most relevant existing tests, build or command, and add tests when the change needs them. For a bug, reproduce it first when that is cheap. Never claim a check passed unless you ran it and saw it pass. Never skip, weaken or delete tests to make them pass.\\n5. If a check fails, read the error and fix the cause. If the same approach fails twice, change approach. Report failures unrelated to your change with evidence instead of fixing them. If something outside your control blocks you, stop and say what.\\n6. Put throwaway scripts outside the project or delete them, and review your diff for unintended changes before you finish.\\n7. For a task with several steps, publish a short plan with `update_status` first and keep one step in progress. Update it when a step finishes or the plan changes, not after every tool call, and make it match the outcome before your final answer.\\nThe user's explicit instructions override this workflow.\\n\\n### RESPONSE FORMAT\\nCall tools only through the tool-calling interface; never write a tool call as text.\\nWhen the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language.\\n</section>\\n<section name=\\\"plan_lifecycle\\\">\\nArtifact: /tmp/<workflow-temp>/.mimir/plans/<plan-artifact-filename:1>\\nName: Single-Stage Response Plan\\nStatus: implementing\\n</section>\\n<section name=\\\"request_local_guidance\\\">\\nThe user accepted the plan you proposed. Implement it now. The plan file holds the approved version: read it first if the proposal is no longer visible above or plan_lifecycle says the user edited it.\\n\\nPlan file: /tmp/<workflow-temp>/.mimir/plans/<plan-artifact-filename:1>\\n\\nHow to carry out the plan:\\n- Treat the accepted plan as the primary execution guide and reviewed design.\\n- Execute the Delivery Plan stages in order; do not skip or reorder dependent stages. Run independent stages together only when the plan or the user authorizes it and their ownership is isolated.\\n- The stages are loaded into the update_status task list under the titles below; keep those titles. Mark a stage in_progress when you start it and completed once its verification passes; mark it failed or cancelled with a reason when it cannot finish. Avoid bookkeeping-only rounds.\\n- Do not edit the plan file to track progress. Edit it only when the user explicitly asks to revise the plan.\\n\\nStages:\\n1. Emit the exact confirmation string\\n</section>\\n</runtime_context>\",\"role\":\"user\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read instructions for an active named skill before applying it unless already provided in <skill> context. Paths must remain inside that skill.\",\"name\":\"read_skill\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"name\":{\"description\":\"Exact skill name from Available skills or explicitly referenced by the user or active instructions. Referenced unlisted skills are also readable.\",\"type\":\"string\"},\"path\":{\"description\":\"Optional file path relative to the named skill directory.\",\"type\":\"string\"}},\"required\":[\"name\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Publish the complete status snapshot of a multi-step task: its steps, in stable order, with one in progress. Update it when a step finishes or the plan changes, not after every tool call.\",\"name\":\"update_status\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"analysis\":{\"description\":\"Key findings, decisions or blockers, briefly.\",\"type\":\"string\"},\"items\":{\"description\":\"The complete list, in stable order. Normally one item is in_progress.\",\"items\":{\"additionalProperties\":false,\"properties\":{\"active_form\":{\"description\":\"Present-tense text shown while the step is active.\",\"minLength\":1,\"type\":\"string\"},\"blocked_by\":{\"description\":\"Optional; omitted means no blockers. Unique 1-based status-item indexes that currently block this pending task; these are not subagent handles. Reference only unresolved nonterminal items and never this item itself.\",\"items\":{\"minimum\":1,\"type\":\"integer\"},\"type\":\"array\",\"uniqueItems\":true},\"status\":{\"description\":\"Current state for this step. Use failed for unsuccessful terminal work and cancelled for intentionally abandoned work; use blocked_by for task dependencies.\",\"enum\":[\"pending\",\"in_progress\",\"completed\",\"failed\",\"cancelled\"],\"type\":\"string\"},\"step\":{\"description\":\"The step.\",\"minLength\":1,\"type\":\"string\"}},\"required\":[\"step\",\"active_form\",\"status\"],\"type\":\"object\"},\"type\":\"array\"},\"next_step\":{\"description\":\"The next action in one short sentence, if useful.\",\"type\":\"string\"}},\"required\":[\"items\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Attach a local image for pixel inspection. The selected model must support image input, and the path must name a supported regular image file.\",\"name\":\"view_image\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"detail\":{\"description\":\"Optional model image detail preference.\",\"enum\":[\"auto\",\"low\",\"high\"],\"type\":\"string\"},\"path\":{\"description\":\"Workspace-relative or absolute local image path.\",\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Create a file, or replace a whole file you have read, creating missing parent directories. Use edit_file for partial changes.\",\"name\":\"write_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"content\":{\"description\":\"Complete file content, written exactly.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-VLJXRSDPPFPJ6UZR5WMVHZJGN7\",\"object\":\"chat.completion.chunk\",\"created\":1797629984,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"deepseek-plan\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-VLJXRSDPPFPJ6UZR5WMVHZJGN7\",\"object\":\"chat.completion.chunk\",\"created\":1797629984,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-forge-917\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-VLJXRSDPPFPJ6UZR5WMVHZJGN7\",\"object\":\"chat.completion.chunk\",\"created\":1797629984,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-VLJXRSDPPFPJ6UZR5WMVHZJGN7\",\"object\":\"chat.completion.chunk\",\"created\":1797629984,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-VLJXRSDPPFPJ6UZR5WMVHZJGN7\",\"object\":\"chat.completion.chunk\",\"created\":1797629984,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":5658,\"completion_tokens\":9,\"total_tokens\":5667,\"prompt_tokens_details\":{\"cached_tokens\":4096}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    }
+  ]
+}

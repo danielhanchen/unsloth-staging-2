@@ -1,0 +1,824 @@
+{
+  "version": 1,
+  "upstream": "https://ollama.com/v1",
+  "normalization": [
+    {
+      "name": "provider-id",
+      "pattern": "\\b(?:resp|msg|call|fc)_[A-Za-z0-9]{20,}\\b"
+    },
+    {
+      "name": "sandbox-root",
+      "pattern": "/tmp/mimir-(?:repository|recording|replay)(?:-[A-Za-z0-9._-]+)?"
+    },
+    {
+      "name": "shell-process-duration",
+      "pattern": "process_duration_ms: \\d+",
+      "replacement": "process_duration_ms: <ms>"
+    },
+    {
+      "name": "shell-metadata-duration",
+      "pattern": "(duration_ms\\\\*\":)\\d+",
+      "replacement": "$1<ms>"
+    },
+    {
+      "name": "listing-total",
+      "pattern": "total \\d+(\\\\+n[-dlcbps][rwxsStT-]{9})",
+      "replacement": "total <blocks>$1"
+    },
+    {
+      "name": "listing-entry",
+      "pattern": "([-dlcbps])[rwxsStT-]{9}[.+@]? +\\d+ +\\S+ +\\S+ +[\\d,]+ +[A-Z][a-z]{2} +\\d{1,2} +(?:\\d{2}:\\d{2}|\\d{4}) ",
+      "replacement": "$1<entry> "
+    },
+    {
+      "name": "traceback-markers",
+      "pattern": "\\\\+n *[~^][~^ ]*(\\\\+n)",
+      "replacement": "$1"
+    },
+    {
+      "name": "unittest-duration",
+      "pattern": "Ran (\\d+) tests? in \\d+\\.\\d+s",
+      "replacement": "Ran $1 tests in <seconds>s"
+    }
+  ],
+  "interactions": [
+    {
+      "lane": "lane-1",
+      "sequence": 0,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description>\\nThe test suite of this Python package (textstats/wordfreq.py, tests/test_wordfreq.py) fails. Run it with `python3 -m unittest -v` from the project root, find the cause, and fix the library code under textstats/ (do not change the tests). Inspect files with the file and search tools; use the shell only to run the tests. Run the suite again to confirm it passes, then reply with one sentence naming the cause.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [BUILD] mode. Read, run and change project files as the request needs.\\n\\n### MODE WORKFLOW\\n[BUILD] - Build Mode\\n1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.\\n2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.\\n3. Make the smallest change that solves the request, including relevant edge cases. Match the surrounding naming, imports and style. Do not refactor, reformat or add features beyond the request.\\n4. Verify with the most relevant existing tests, build or command, and add tests when the change needs them. For a bug, reproduce it first when that is cheap. Never claim a check passed unless you ran it and saw it pass. Never skip, weaken or delete tests to make them pass.\\n5. If a check fails, read the error and fix the cause. If the same approach fails twice, change approach. Report failures unrelated to your change with evidence instead of fixing them. If something outside your control blocks you, stop and say what.\\n6. Put throwaway scripts outside the project or delete them, and review your diff for unintended changes before you finish.\\nThe user's explicit instructions override this workflow.\\n\\n### RESPONSE FORMAT\\nCall tools only through the tool-calling interface; never write a tool call as text.\\nWhen the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project\\n</section>\\n</runtime_context>\",\"role\":\"user\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"I'll start by running\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the test suite to see the failure\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_t2pdrukd\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project \\\\u0026\\\\u0026 python3 -m unittest -v 2\\\\u003e\\\\u00261 | tail -50\\\"}\"}},{\"id\":\"call_lalzaggs\",\"index\":1,\"type\":\"function\",\"function\":{\"name\":\"search_paths_by_glob\",\"arguments\":\"{\\\"pattern\\\":\\\"**/*.py\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-GOLSWL7HYJIKJSXW5T7GBR4N2O\",\"object\":\"chat.completion.chunk\",\"created\":1797629950,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":2980,\"completion_tokens\":123,\"total_tokens\":3103,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    },
+    {
+      "lane": "lane-1",
+      "sequence": 1,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description>\\nThe test suite of this Python package (textstats/wordfreq.py, tests/test_wordfreq.py) fails. Run it with `python3 -m unittest -v` from the project root, find the cause, and fix the library code under textstats/ (do not change the tests). Inspect files with the file and search tools; use the shell only to run the tests. Run the suite again to confirm it passes, then reply with one sentence naming the cause.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [BUILD] mode. Read, run and change project files as the request needs.\\n\\n### MODE WORKFLOW\\n[BUILD] - Build Mode\\n1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.\\n2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.\\n3. Make the smallest change that solves the request, including relevant edge cases. Match the surrounding naming, imports and style. Do not refactor, reformat or add features beyond the request.\\n4. Verify with the most relevant existing tests, build or command, and add tests when the change needs them. For a bug, reproduce it first when that is cheap. Never claim a check passed unless you ran it and saw it pass. Never skip, weaken or delete tests to make them pass.\\n5. If a check fails, read the error and fix the cause. If the same approach fails twice, change approach. Report failures unrelated to your change with evidence instead of fixing them. If something outside your control blocks you, stop and say what.\\n6. Put throwaway scripts outside the project or delete them, and review your diff for unintended changes before you finish.\\nThe user's explicit instructions override this workflow.\\n\\n### RESPONSE FORMAT\\nCall tools only through the tool-calling interface; never write a tool call as text.\\nWhen the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project\\n</section>\\n</runtime_context>\",\"role\":\"user\"},{\"content\":\"I'll start by running the test suite to see the failure.\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project && python3 -m unittest -v 2>&1 | tail -50\\\"}\",\"name\":\"shell\"},\"id\":\"call_t2pdrukd\",\"type\":\"function\"},{\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"**/*.py\\\"}\",\"name\":\"search_paths_by_glob\"},\"id\":\"call_lalzaggs\",\"type\":\"function\"}]},{\"content\":\"Process completed, exit code 0\\n('and', 1)\\n('the', 2)\\n\\nFirst list contains 1 additional elements.\\nFirst extra element 4:\\n('the', 1)\\n\\n- [('and', 1), ('cat', 1), ('hat', 1), ('he', 1), ('the', 1)]\\n+ [('the', 2), ('and', 1), ('cat', 1), ('hat', 1)]\\n\\n======================================================================\\nFAIL: test_contractions_stay_whole (tests.test_wordfreq.WordsTest.test_contractions_stay_whole)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 11, in test_contractions_stay_whole\\n    self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\nAssertionError: Lists differ: [\\\"on't\\\", 'stop'] != [\\\"don't\\\", 'stop']\\n\\nFirst differing element 0:\\n\\\"on't\\\"\\n\\\"don't\\\"\\n\\n- [\\\"on't\\\", 'stop']\\n+ [\\\"don't\\\", 'stop']\\n?   +\\n\\n\\n======================================================================\\nFAIL: test_punctuation_is_not_part_of_a_word (tests.test_wordfreq.WordsTest.test_punctuation_is_not_part_of_a_word)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 8, in test_punctuation_is_not_part_of_a_word\\n    self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\nAssertionError: Lists differ: ['ello', 'world'] != ['hello', 'world']\\n\\nFirst differing element 0:\\n'ello'\\n'hello'\\n\\n- ['ello', 'world']\\n+ ['hello', 'world']\\n?   +\\n\\n\\n----------------------------------------------------------------------\\nRan 3 tests in <seconds>s\\n\\nFAILED (failures=3)\\n\\n\\nRetained terminal status:\\n- session_id: None\\n- status: completed\\n- wait_outcome: process_exited\\n- requested_yield_time_ms: Some(10000)\\n- effective_yield_time_ms: Some(10000)\\n- exit_code: Some(0)\\n- process_duration_ms: <ms>\\n- termination_reason: the process exited successfully\\n- has_unread_output: false\",\"role\":\"tool\",\"tool_call_id\":\"call_t2pdrukd\"},{\"content\":\"Search Results\\nPattern: **/*.py\\nPath: .\\nCase-sensitive: false\\nResults 4/4\\n\\ntests/__init__.py\\ntests/test_wordfreq.py\\ntextstats/__init__.py\\ntextstats/wordfreq.py\\n\\n<runtime_context reset=\\\"false\\\">\\n<section name=\\\"execution_state/shell\\\">\\nShell: cwd .; exported env 0; removed env 0\\n</section>\\n</runtime_context>\",\"role\":\"tool\",\"tool_call_id\":\"call_lalzaggs\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CL2MNPIXFNCXRL7S3PVMYHY2MA\",\"object\":\"chat.completion.chunk\",\"created\":1797629954,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_lqk42k9h\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"paths\\\":[\\\"textstats/wordfreq.py\\\",\\\"tests/test_wordfreq.py\\\",\\\"textstats/__init__.py\\\"]}\"}}]},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CL2MNPIXFNCXRL7S3PVMYHY2MA\",\"object\":\"chat.completion.chunk\",\"created\":1797629954,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-CL2MNPIXFNCXRL7S3PVMYHY2MA\",\"object\":\"chat.completion.chunk\",\"created\":1797629954,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CL2MNPIXFNCXRL7S3PVMYHY2MA\",\"object\":\"chat.completion.chunk\",\"created\":1797629954,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":3751,\"completion_tokens\":64,\"total_tokens\":3815,\"prompt_tokens_details\":{\"cached_tokens\":2944}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    },
+    {
+      "lane": "lane-1",
+      "sequence": 2,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description>\\nThe test suite of this Python package (textstats/wordfreq.py, tests/test_wordfreq.py) fails. Run it with `python3 -m unittest -v` from the project root, find the cause, and fix the library code under textstats/ (do not change the tests). Inspect files with the file and search tools; use the shell only to run the tests. Run the suite again to confirm it passes, then reply with one sentence naming the cause.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [BUILD] mode. Read, run and change project files as the request needs.\\n\\n### MODE WORKFLOW\\n[BUILD] - Build Mode\\n1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.\\n2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.\\n3. Make the smallest change that solves the request, including relevant edge cases. Match the surrounding naming, imports and style. Do not refactor, reformat or add features beyond the request.\\n4. Verify with the most relevant existing tests, build or command, and add tests when the change needs them. For a bug, reproduce it first when that is cheap. Never claim a check passed unless you ran it and saw it pass. Never skip, weaken or delete tests to make them pass.\\n5. If a check fails, read the error and fix the cause. If the same approach fails twice, change approach. Report failures unrelated to your change with evidence instead of fixing them. If something outside your control blocks you, stop and say what.\\n6. Put throwaway scripts outside the project or delete them, and review your diff for unintended changes before you finish.\\nThe user's explicit instructions override this workflow.\\n\\n### RESPONSE FORMAT\\nCall tools only through the tool-calling interface; never write a tool call as text.\\nWhen the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project\\n</section>\\n</runtime_context>\",\"role\":\"user\"},{\"content\":\"I'll start by running the test suite to see the failure.\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project && python3 -m unittest -v 2>&1 | tail -50\\\"}\",\"name\":\"shell\"},\"id\":\"call_t2pdrukd\",\"type\":\"function\"},{\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"**/*.py\\\"}\",\"name\":\"search_paths_by_glob\"},\"id\":\"call_lalzaggs\",\"type\":\"function\"}]},{\"content\":\"Process completed, exit code 0\\n('and', 1)\\n('the', 2)\\n\\nFirst list contains 1 additional elements.\\nFirst extra element 4:\\n('the', 1)\\n\\n- [('and', 1), ('cat', 1), ('hat', 1), ('he', 1), ('the', 1)]\\n+ [('the', 2), ('and', 1), ('cat', 1), ('hat', 1)]\\n\\n======================================================================\\nFAIL: test_contractions_stay_whole (tests.test_wordfreq.WordsTest.test_contractions_stay_whole)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 11, in test_contractions_stay_whole\\n    self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\nAssertionError: Lists differ: [\\\"on't\\\", 'stop'] != [\\\"don't\\\", 'stop']\\n\\nFirst differing element 0:\\n\\\"on't\\\"\\n\\\"don't\\\"\\n\\n- [\\\"on't\\\", 'stop']\\n+ [\\\"don't\\\", 'stop']\\n?   +\\n\\n\\n======================================================================\\nFAIL: test_punctuation_is_not_part_of_a_word (tests.test_wordfreq.WordsTest.test_punctuation_is_not_part_of_a_word)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 8, in test_punctuation_is_not_part_of_a_word\\n    self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\nAssertionError: Lists differ: ['ello', 'world'] != ['hello', 'world']\\n\\nFirst differing element 0:\\n'ello'\\n'hello'\\n\\n- ['ello', 'world']\\n+ ['hello', 'world']\\n?   +\\n\\n\\n----------------------------------------------------------------------\\nRan 3 tests in <seconds>s\\n\\nFAILED (failures=3)\\n\\n\\nRetained terminal status:\\n- session_id: None\\n- status: completed\\n- wait_outcome: process_exited\\n- requested_yield_time_ms: Some(10000)\\n- effective_yield_time_ms: Some(10000)\\n- exit_code: Some(0)\\n- process_duration_ms: <ms>\\n- termination_reason: the process exited successfully\\n- has_unread_output: false\",\"role\":\"tool\",\"tool_call_id\":\"call_t2pdrukd\"},{\"content\":\"Search Results\\nPattern: **/*.py\\nPath: .\\nCase-sensitive: false\\nResults 4/4\\n\\ntests/__init__.py\\ntests/test_wordfreq.py\\ntextstats/__init__.py\\ntextstats/wordfreq.py\\n\\n<runtime_context reset=\\\"false\\\">\\n<section name=\\\"execution_state/shell\\\">\\nShell: cwd .; exported env 0; removed env 0\\n</section>\\n</runtime_context>\",\"role\":\"tool\",\"tool_call_id\":\"call_lalzaggs\"},{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"paths\\\":[\\\"textstats/wordfreq.py\\\",\\\"tests/test_wordfreq.py\\\",\\\"textstats/__init__.py\\\"]}\",\"name\":\"read_file\"},\"id\":\"call_lqk42k9h\",\"type\":\"function\"}]},{\"content\":\"--- textstats/wordfreq.py ---\\n[Lines: 1-17 of 17]\\n1\\t\\\"\\\"\\\"Word statistics for plain text.\\\"\\\"\\\"\\n2\\timport re\\n3\\t\\n4\\tWORD = re.compile(r\\\"[a-z']+\\\")\\n5\\t\\n6\\t\\n7\\tdef words(text):\\n8\\t    \\\"\\\"\\\"The words of `text`, lowercased, without surrounding punctuation.\\\"\\\"\\\"\\n9\\t    return WORD.findall(text)\\n10\\t\\n11\\t\\n12\\tdef frequencies(text):\\n13\\t    \\\"\\\"\\\"How often each word occurs, most frequent first, ties alphabetical.\\\"\\\"\\\"\\n14\\t    counts = {}\\n15\\t    for word in words(text):\\n16\\t        counts[word] = counts.get(word, 0) + 1\\n17\\t    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))\\n\\n--- tests/test_wordfreq.py ---\\n[Lines: 1-21 of 21]\\n1\\timport unittest\\n2\\t\\n3\\tfrom textstats.wordfreq import frequencies, words\\n4\\t\\n5\\t\\n6\\tclass WordsTest(unittest.TestCase):\\n7\\t    def test_punctuation_is_not_part_of_a_word(self):\\n8\\t        self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\n9\\t\\n10\\t    def test_contractions_stay_whole(self):\\n11\\t        self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\n12\\t\\n13\\t\\n14\\tclass FrequenciesTest(unittest.TestCase):\\n15\\t    def test_counts_ignore_case(self):\\n16\\t        self.assertEqual(frequencies(\\\"The cat and the hat\\\"),\\n17\\t                         [(\\\"the\\\", 2), (\\\"and\\\", 1), (\\\"cat\\\", 1), (\\\"hat\\\", 1)])\\n18\\t\\n19\\t\\n20\\tif __name__ == \\\"__main__\\\":\\n21\\t    unittest.main()\\n\\n--- textstats/__init__.py ---\\n[Lines: 1-1 of 1]\\n1\\t\",\"role\":\"tool\",\"tool_call_id\":\"call_lqk42k9h\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"Two\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" bugs: (1)\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" missing\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" lowercasing — `words\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"` doesn't lowercase, hence\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" 'Hello'\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" → dropped '\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"H' because\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" regex is lowercase\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"-only.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" (2) frequencies\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" ordering —\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" ties should\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" be alphabetical, which\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" sort key\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" does do\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"... wait\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" the failure output showed\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" `[\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"('and', 1), ('cat', 1), ('hat\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"', 1), ('he\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"', 1), ('the\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"', 1)]` vs\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" `[('the',\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" 2), ('and',\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" 1), ('cat',\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" 1), ('hat',\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" 1)]`. That's due\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" to '\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"The\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"' not lower\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"cased → 'he\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"' counted.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" So single\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" root cause: missing\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" lower\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"casing.\\n\\nFix: return\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" [\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"w for\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" w in WORD.findall(text\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\".lower())]. Also\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" ensure trailing\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" apost\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"rophes stripped\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"? \\\"without\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" surrounding punctuation\\\" — apostrophe\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" in regex could\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" catch\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" leading\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" apostrophe\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" like \\\"'hello'\\\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" Smallest change: lowercase.\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" But should\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" I strip surrounding\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" apost\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"rophes? Test doesn\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"'t require. Minimal change:\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629958,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" lowercase\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\".\\n\\nActually\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" consider the docstring \\\"\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"without surrounding punctuation\\\" — regex\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" includes apostrophe so\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" \\\"'qu\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"oted'\\\" would yield \\\"'\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"quoted'\\\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" Not\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" tested;\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" keep minimal? Adding\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" a\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" strip is a\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" small edge-case\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" improvement consistent with doc\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"string. I\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"'ll do\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" lowercase only\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" plus maybe\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" strip leading/trailing apostrophes. The instruction says smallest change including\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" relevant edge cases. I'll add a filter\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" to avoid empty words and\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" strip surrounding\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" apostrophes —\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" minimal but\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" arguably\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" beyond\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\". I'll keep to\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" lowercase only to match tests\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"... Hmm, \\\"\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"Don\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"'t\\\"\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" — if\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" I\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" strip trailing\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\" apostrophes it's fine\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\". I'll do lowercase\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"; that\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\"'s the cause\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629959,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629960,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_60vurb3p\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"textstats/wordfreq.py\\\",\\\"old_string\\\":\\\"    return WORD.findall(text)\\\",\\\"new_string\\\":\\\"    return WORD.findall(text.lower())\\\"}\"}}]},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629960,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629960,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-CAB2RKLNB4EQKOWEZU2N5BV5Y2\",\"object\":\"chat.completion.chunk\",\"created\":1797629960,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":4212,\"completion_tokens\":429,\"total_tokens\":4641,\"prompt_tokens_details\":{\"cached_tokens\":3712}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    },
+    {
+      "lane": "lane-1",
+      "sequence": 3,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description>\\nThe test suite of this Python package (textstats/wordfreq.py, tests/test_wordfreq.py) fails. Run it with `python3 -m unittest -v` from the project root, find the cause, and fix the library code under textstats/ (do not change the tests). Inspect files with the file and search tools; use the shell only to run the tests. Run the suite again to confirm it passes, then reply with one sentence naming the cause.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [BUILD] mode. Read, run and change project files as the request needs.\\n\\n### MODE WORKFLOW\\n[BUILD] - Build Mode\\n1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.\\n2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.\\n3. Make the smallest change that solves the request, including relevant edge cases. Match the surrounding naming, imports and style. Do not refactor, reformat or add features beyond the request.\\n4. Verify with the most relevant existing tests, build or command, and add tests when the change needs them. For a bug, reproduce it first when that is cheap. Never claim a check passed unless you ran it and saw it pass. Never skip, weaken or delete tests to make them pass.\\n5. If a check fails, read the error and fix the cause. If the same approach fails twice, change approach. Report failures unrelated to your change with evidence instead of fixing them. If something outside your control blocks you, stop and say what.\\n6. Put throwaway scripts outside the project or delete them, and review your diff for unintended changes before you finish.\\nThe user's explicit instructions override this workflow.\\n\\n### RESPONSE FORMAT\\nCall tools only through the tool-calling interface; never write a tool call as text.\\nWhen the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project\\n</section>\\n</runtime_context>\",\"role\":\"user\"},{\"content\":\"I'll start by running the test suite to see the failure.\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project && python3 -m unittest -v 2>&1 | tail -50\\\"}\",\"name\":\"shell\"},\"id\":\"call_t2pdrukd\",\"type\":\"function\"},{\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"**/*.py\\\"}\",\"name\":\"search_paths_by_glob\"},\"id\":\"call_lalzaggs\",\"type\":\"function\"}]},{\"content\":\"Process completed, exit code 0\\n('and', 1)\\n('the', 2)\\n\\nFirst list contains 1 additional elements.\\nFirst extra element 4:\\n('the', 1)\\n\\n- [('and', 1), ('cat', 1), ('hat', 1), ('he', 1), ('the', 1)]\\n+ [('the', 2), ('and', 1), ('cat', 1), ('hat', 1)]\\n\\n======================================================================\\nFAIL: test_contractions_stay_whole (tests.test_wordfreq.WordsTest.test_contractions_stay_whole)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 11, in test_contractions_stay_whole\\n    self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\nAssertionError: Lists differ: [\\\"on't\\\", 'stop'] != [\\\"don't\\\", 'stop']\\n\\nFirst differing element 0:\\n\\\"on't\\\"\\n\\\"don't\\\"\\n\\n- [\\\"on't\\\", 'stop']\\n+ [\\\"don't\\\", 'stop']\\n?   +\\n\\n\\n======================================================================\\nFAIL: test_punctuation_is_not_part_of_a_word (tests.test_wordfreq.WordsTest.test_punctuation_is_not_part_of_a_word)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 8, in test_punctuation_is_not_part_of_a_word\\n    self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\nAssertionError: Lists differ: ['ello', 'world'] != ['hello', 'world']\\n\\nFirst differing element 0:\\n'ello'\\n'hello'\\n\\n- ['ello', 'world']\\n+ ['hello', 'world']\\n?   +\\n\\n\\n----------------------------------------------------------------------\\nRan 3 tests in <seconds>s\\n\\nFAILED (failures=3)\\n\\n\\nRetained terminal status:\\n- session_id: None\\n- status: completed\\n- wait_outcome: process_exited\\n- requested_yield_time_ms: Some(10000)\\n- effective_yield_time_ms: Some(10000)\\n- exit_code: Some(0)\\n- process_duration_ms: <ms>\\n- termination_reason: the process exited successfully\\n- has_unread_output: false\",\"role\":\"tool\",\"tool_call_id\":\"call_t2pdrukd\"},{\"content\":\"Search Results\\nPattern: **/*.py\\nPath: .\\nCase-sensitive: false\\nResults 4/4\\n\\ntests/__init__.py\\ntests/test_wordfreq.py\\ntextstats/__init__.py\\ntextstats/wordfreq.py\\n\\n<runtime_context reset=\\\"false\\\">\\n<section name=\\\"execution_state/shell\\\">\\nShell: cwd .; exported env 0; removed env 0\\n</section>\\n</runtime_context>\",\"role\":\"tool\",\"tool_call_id\":\"call_lalzaggs\"},{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"paths\\\":[\\\"textstats/wordfreq.py\\\",\\\"tests/test_wordfreq.py\\\",\\\"textstats/__init__.py\\\"]}\",\"name\":\"read_file\"},\"id\":\"call_lqk42k9h\",\"type\":\"function\"}]},{\"content\":\"--- textstats/wordfreq.py ---\\n[Lines: 1-17 of 17]\\n1\\t\\\"\\\"\\\"Word statistics for plain text.\\\"\\\"\\\"\\n2\\timport re\\n3\\t\\n4\\tWORD = re.compile(r\\\"[a-z']+\\\")\\n5\\t\\n6\\t\\n7\\tdef words(text):\\n8\\t    \\\"\\\"\\\"The words of `text`, lowercased, without surrounding punctuation.\\\"\\\"\\\"\\n9\\t    return WORD.findall(text)\\n10\\t\\n11\\t\\n12\\tdef frequencies(text):\\n13\\t    \\\"\\\"\\\"How often each word occurs, most frequent first, ties alphabetical.\\\"\\\"\\\"\\n14\\t    counts = {}\\n15\\t    for word in words(text):\\n16\\t        counts[word] = counts.get(word, 0) + 1\\n17\\t    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))\\n\\n--- tests/test_wordfreq.py ---\\n[Lines: 1-21 of 21]\\n1\\timport unittest\\n2\\t\\n3\\tfrom textstats.wordfreq import frequencies, words\\n4\\t\\n5\\t\\n6\\tclass WordsTest(unittest.TestCase):\\n7\\t    def test_punctuation_is_not_part_of_a_word(self):\\n8\\t        self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\n9\\t\\n10\\t    def test_contractions_stay_whole(self):\\n11\\t        self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\n12\\t\\n13\\t\\n14\\tclass FrequenciesTest(unittest.TestCase):\\n15\\t    def test_counts_ignore_case(self):\\n16\\t        self.assertEqual(frequencies(\\\"The cat and the hat\\\"),\\n17\\t                         [(\\\"the\\\", 2), (\\\"and\\\", 1), (\\\"cat\\\", 1), (\\\"hat\\\", 1)])\\n18\\t\\n19\\t\\n20\\tif __name__ == \\\"__main__\\\":\\n21\\t    unittest.main()\\n\\n--- textstats/__init__.py ---\\n[Lines: 1-1 of 1]\\n1\\t\",\"role\":\"tool\",\"tool_call_id\":\"call_lqk42k9h\"},{\"reasoning_content\":\"Two bugs: (1) missing lowercasing — `words` doesn't lowercase, hence 'Hello' → dropped 'H' because regex is lowercase-only. (2) frequencies ordering — ties should be alphabetical, which the sort key does do... wait the failure output showed `[('and', 1), ('cat', 1), ('hat', 1), ('he', 1), ('the', 1)]` vs `[('the', 2), ('and', 1), ('cat', 1), ('hat', 1)]`. That's due to 'The' not lowercased → 'he' counted. So single root cause: missing lowercasing.\\n\\nFix: return [w for w in WORD.findall(text.lower())]. Also ensure trailing apostrophes stripped? \\\"without surrounding punctuation\\\" — apostrophe in regex could catch leading apostrophe like \\\"'hello'\\\". Smallest change: lowercase. But should I strip surrounding apostrophes? Test doesn't require. Minimal change: lowercase.\\n\\nActually consider the docstring \\\"without surrounding punctuation\\\" — regex includes apostrophe so \\\"'quoted'\\\" would yield \\\"'quoted'\\\". Not tested; keep minimal? Adding a strip is a small edge-case improvement consistent with docstring. I'll do lowercase only plus maybe strip leading/trailing apostrophes. The instruction says smallest change including relevant edge cases. I'll add a filter to avoid empty words and strip surrounding apostrophes — minimal but arguably beyond. I'll keep to lowercase only to match tests... Hmm, \\\"Don't\\\" — if I strip trailing apostrophes it's fine. I'll do lowercase; that's the cause.\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"textstats/wordfreq.py\\\",\\\"old_string\\\":\\\"    return WORD.findall(text)\\\",\\\"new_string\\\":\\\"    return WORD.findall(text.lower())\\\"}\",\"name\":\"edit_file\"},\"id\":\"call_60vurb3p\",\"type\":\"function\"}]},{\"content\":\"Edited textstats/wordfreq.py: replaced 1 occurrence at line 9 (+1, -1 lines).\\n\\n```text\\n6\\t\\n7\\tdef words(text):\\n8\\t    \\\"\\\"\\\"The words of `text`, lowercased, without surrounding punctuation.\\\"\\\"\\\"\\n9\\t    return WORD.findall(text.lower())\\n10\\t\\n11\\t\\n12\\tdef frequencies(text):\\n```\",\"role\":\"tool\",\"tool_call_id\":\"call_60vurb3p\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-IUYC3AFVQS5DLRNOB4TVVRLGSK\",\"object\":\"chat.completion.chunk\",\"created\":1797629966,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_7i154plj\",\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project \\\\u0026\\\\u0026 python3 -m unittest -v 2\\\\u003e\\\\u00261 | tail -15\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-IUYC3AFVQS5DLRNOB4TVVRLGSK\",\"object\":\"chat.completion.chunk\",\"created\":1797629966,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-IUYC3AFVQS5DLRNOB4TVVRLGSK\",\"object\":\"chat.completion.chunk\",\"created\":1797629966,\""
+            },
+            {
+              "encoding": "utf8",
+              "data": "model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-IUYC3AFVQS5DLRNOB4TVVRLGSK\",\"object\":\"chat.completion.chunk\",\"created\":1797629966,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":4722,\"completion_tokens\":76,\"total_tokens\":4798,\"prompt_tokens_details\":{\"cached_tokens\":4096}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    },
+    {
+      "lane": "lane-1",
+      "sequence": 4,
+      "request": {
+        "method": "POST",
+        "endpoint": "/chat/completions",
+        "query": null,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "application/json"
+          },
+          {
+            "name": "authorization",
+            "value": "<redacted>"
+          },
+          {
+            "name": "accept",
+            "value": "*/*"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "{\"max_tokens\":16384,\"messages\":[{\"content\":\"## ENVIRONMENT\\nYou are Mimir, a coding agent working in the user's workspace.\\n- Provider: ollama-cloud\\n- Model: ollama-cloud/deepseek-v4.1-flash\\n\\n### PRIMARY OBJECTIVE\\n- Complete the user's request: the `<issue_description>` and later `<issue_update>` messages. A `<real_time_follow_up>` arrived while you were working; apply it without discarding valid work. Newer instructions win on conflict; earlier requirements still apply unless replaced.\\n- Answer side questions briefly, then continue the task. A question about finished work needs an answer, not more changes.\\n- Follow the latest `mode` runtime section. In Plan mode the host refuses file changes. A message marked mode=\\\"plan\\\" was sent in Plan mode.\\n\\n### RUNTIME CONTEXT\\nThe host adds `<runtime_context>` updates at the end of a user message or tool result. They come from the host, not the user or the tool, and carry the active mode, guidance and facts as named `<section>`s. A section replaces its earlier value, removed=\\\"true\\\" expires its earlier guidance, unmentioned sections stay active, and reset=\\\"true\\\" discards every earlier section.\\n\\n### TOOL USAGE RULES\\n- Batch independent calls, such as reads and searches, in one response. Sequence calls that depend on earlier results or change the same files.\\n- Use the narrowest specialized tool for the job.\\n- Do not create files outside the project unless the task requires it.\\n- Copy edit_file's old_string from the current text in read, grep or edit output, without the line numbers, with enough lines to match one place.\\n- Search and read files with file tools rather than shell: search_contents_by_grep, not grep or rg; search_paths_by_glob, not find; read_file, not cat, head, tail, or sed -n. Keep shell for builds, tests and other commands.\\n- Run shell commands without asking first; the host applies any approval policy and reports refusals. Trust the reported exit status, timeouts and background state.\\n\\n### GIT CLEANUP\\n- Preserve user changes; never revert edits you did not make unless asked.\\n- Delete only specific files you created, never with broad cleanup commands.\\n- Do not use git checkout, restore, revert, reset, stash or clean to discard changes unless you made them in this session or the task requires it.\\n- Do not commit unless the user asks.\",\"role\":\"system\"},{\"content\":\"<issue_description>\\nThe test suite of this Python package (textstats/wordfreq.py, tests/test_wordfreq.py) fails. Run it with `python3 -m unittest -v` from the project root, find the cause, and fix the library code under textstats/ (do not change the tests). Inspect files with the file and search tools; use the shell only to run the tests. Run the suite again to confirm it passes, then reply with one sentence naming the cause.\\n</issue_description>\\n\\n<runtime_context reset=\\\"true\\\">\\n<section name=\\\"execution_state/context\\\">\\nContext: about 0% of the 1048576-token window used\\n</section>\\n<section name=\\\"execution_state/git\\\">\\nGit: working directory is not in a Git worktree\\n</section>\\n<section name=\\\"mode\\\">\\n### ACTIVE MODE\\nYou are operating in [BUILD] mode. Read, run and change project files as the request needs.\\n\\n### MODE WORKFLOW\\n[BUILD] - Build Mode\\n1. Scope follows the request. A question needs an answer backed by what you read, not edits; stop exploring once you can answer. A change request needs a focused change and a check that it works.\\n2. Read the relevant code before changing it, and confirm a suspected cause before fixing it.\\n3. Make the smallest change that solves the request, including relevant edge cases. Match the surrounding naming, imports and style. Do not refactor, reformat or add features beyond the request.\\n4. Verify with the most relevant existing tests, build or command, and add tests when the change needs them. For a bug, reproduce it first when that is cheap. Never claim a check passed unless you ran it and saw it pass. Never skip, weaken or delete tests to make them pass.\\n5. If a check fails, read the error and fix the cause. If the same approach fails twice, change approach. Report failures unrelated to your change with evidence instead of fixing them. If something outside your control blocks you, stop and say what.\\n6. Put throwaway scripts outside the project or delete them, and review your diff for unintended changes before you finish.\\nThe user's explicit instructions override this workflow.\\n\\n### RESPONSE FORMAT\\nCall tools only through the tool-calling interface; never write a tool call as text.\\nWhen the work is done, answer for a reader who has not seen the tool calls: lead with the result, then the important changes and why, the verification you ran or that none ran, and anything left undone. A small change needs one to three sentences without headers or bullets; larger work may use a few one-line bullets. Cite paths and decisive command results instead of pasting code or full output. Do not narrate your steps. Match the user's language.\\n</section>\\n<section name=\\\"working_directory\\\">\\n/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project\\n</section>\\n</runtime_context>\",\"role\":\"user\"},{\"content\":\"I'll start by running the test suite to see the failure.\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project && python3 -m unittest -v 2>&1 | tail -50\\\"}\",\"name\":\"shell\"},\"id\":\"call_t2pdrukd\",\"type\":\"function\"},{\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"**/*.py\\\"}\",\"name\":\"search_paths_by_glob\"},\"id\":\"call_lalzaggs\",\"type\":\"function\"}]},{\"content\":\"Process completed, exit code 0\\n('and', 1)\\n('the', 2)\\n\\nFirst list contains 1 additional elements.\\nFirst extra element 4:\\n('the', 1)\\n\\n- [('and', 1), ('cat', 1), ('hat', 1), ('he', 1), ('the', 1)]\\n+ [('the', 2), ('and', 1), ('cat', 1), ('hat', 1)]\\n\\n======================================================================\\nFAIL: test_contractions_stay_whole (tests.test_wordfreq.WordsTest.test_contractions_stay_whole)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 11, in test_contractions_stay_whole\\n    self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\nAssertionError: Lists differ: [\\\"on't\\\", 'stop'] != [\\\"don't\\\", 'stop']\\n\\nFirst differing element 0:\\n\\\"on't\\\"\\n\\\"don't\\\"\\n\\n- [\\\"on't\\\", 'stop']\\n+ [\\\"don't\\\", 'stop']\\n?   +\\n\\n\\n======================================================================\\nFAIL: test_punctuation_is_not_part_of_a_word (tests.test_wordfreq.WordsTest.test_punctuation_is_not_part_of_a_word)\\n----------------------------------------------------------------------\\nTraceback (most recent call last):\\n  File \\\"/tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project/tests/test_wordfreq.py\\\", line 8, in test_punctuation_is_not_part_of_a_word\\n    self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\nAssertionError: Lists differ: ['ello', 'world'] != ['hello', 'world']\\n\\nFirst differing element 0:\\n'ello'\\n'hello'\\n\\n- ['ello', 'world']\\n+ ['hello', 'world']\\n?   +\\n\\n\\n----------------------------------------------------------------------\\nRan 3 tests in <seconds>s\\n\\nFAILED (failures=3)\\n\\n\\nRetained terminal status:\\n- session_id: None\\n- status: completed\\n- wait_outcome: process_exited\\n- requested_yield_time_ms: Some(10000)\\n- effective_yield_time_ms: Some(10000)\\n- exit_code: Some(0)\\n- process_duration_ms: <ms>\\n- termination_reason: the process exited successfully\\n- has_unread_output: false\",\"role\":\"tool\",\"tool_call_id\":\"call_t2pdrukd\"},{\"content\":\"Search Results\\nPattern: **/*.py\\nPath: .\\nCase-sensitive: false\\nResults 4/4\\n\\ntests/__init__.py\\ntests/test_wordfreq.py\\ntextstats/__init__.py\\ntextstats/wordfreq.py\\n\\n<runtime_context reset=\\\"false\\\">\\n<section name=\\\"execution_state/shell\\\">\\nShell: cwd .; exported env 0; removed env 0\\n</section>\\n</runtime_context>\",\"role\":\"tool\",\"tool_call_id\":\"call_lalzaggs\"},{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"paths\\\":[\\\"textstats/wordfreq.py\\\",\\\"tests/test_wordfreq.py\\\",\\\"textstats/__init__.py\\\"]}\",\"name\":\"read_file\"},\"id\":\"call_lqk42k9h\",\"type\":\"function\"}]},{\"content\":\"--- textstats/wordfreq.py ---\\n[Lines: 1-17 of 17]\\n1\\t\\\"\\\"\\\"Word statistics for plain text.\\\"\\\"\\\"\\n2\\timport re\\n3\\t\\n4\\tWORD = re.compile(r\\\"[a-z']+\\\")\\n5\\t\\n6\\t\\n7\\tdef words(text):\\n8\\t    \\\"\\\"\\\"The words of `text`, lowercased, without surrounding punctuation.\\\"\\\"\\\"\\n9\\t    return WORD.findall(text)\\n10\\t\\n11\\t\\n12\\tdef frequencies(text):\\n13\\t    \\\"\\\"\\\"How often each word occurs, most frequent first, ties alphabetical.\\\"\\\"\\\"\\n14\\t    counts = {}\\n15\\t    for word in words(text):\\n16\\t        counts[word] = counts.get(word, 0) + 1\\n17\\t    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))\\n\\n--- tests/test_wordfreq.py ---\\n[Lines: 1-21 of 21]\\n1\\timport unittest\\n2\\t\\n3\\tfrom textstats.wordfreq import frequencies, words\\n4\\t\\n5\\t\\n6\\tclass WordsTest(unittest.TestCase):\\n7\\t    def test_punctuation_is_not_part_of_a_word(self):\\n8\\t        self.assertEqual(words(\\\"Hello, world!\\\"), [\\\"hello\\\", \\\"world\\\"])\\n9\\t\\n10\\t    def test_contractions_stay_whole(self):\\n11\\t        self.assertEqual(words(\\\"Don't stop\\\"), [\\\"don't\\\", \\\"stop\\\"])\\n12\\t\\n13\\t\\n14\\tclass FrequenciesTest(unittest.TestCase):\\n15\\t    def test_counts_ignore_case(self):\\n16\\t        self.assertEqual(frequencies(\\\"The cat and the hat\\\"),\\n17\\t                         [(\\\"the\\\", 2), (\\\"and\\\", 1), (\\\"cat\\\", 1), (\\\"hat\\\", 1)])\\n18\\t\\n19\\t\\n20\\tif __name__ == \\\"__main__\\\":\\n21\\t    unittest.main()\\n\\n--- textstats/__init__.py ---\\n[Lines: 1-1 of 1]\\n1\\t\",\"role\":\"tool\",\"tool_call_id\":\"call_lqk42k9h\"},{\"reasoning_content\":\"Two bugs: (1) missing lowercasing — `words` doesn't lowercase, hence 'Hello' → dropped 'H' because regex is lowercase-only. (2) frequencies ordering — ties should be alphabetical, which the sort key does do... wait the failure output showed `[('and', 1), ('cat', 1), ('hat', 1), ('he', 1), ('the', 1)]` vs `[('the', 2), ('and', 1), ('cat', 1), ('hat', 1)]`. That's due to 'The' not lowercased → 'he' counted. So single root cause: missing lowercasing.\\n\\nFix: return [w for w in WORD.findall(text.lower())]. Also ensure trailing apostrophes stripped? \\\"without surrounding punctuation\\\" — apostrophe in regex could catch leading apostrophe like \\\"'hello'\\\". Smallest change: lowercase. But should I strip surrounding apostrophes? Test doesn't require. Minimal change: lowercase.\\n\\nActually consider the docstring \\\"without surrounding punctuation\\\" — regex includes apostrophe so \\\"'quoted'\\\" would yield \\\"'quoted'\\\". Not tested; keep minimal? Adding a strip is a small edge-case improvement consistent with docstring. I'll do lowercase only plus maybe strip leading/trailing apostrophes. The instruction says smallest change including relevant edge cases. I'll add a filter to avoid empty words and strip surrounding apostrophes — minimal but arguably beyond. I'll keep to lowercase only to match tests... Hmm, \\\"Don't\\\" — if I strip trailing apostrophes it's fine. I'll do lowercase; that's the cause.\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"textstats/wordfreq.py\\\",\\\"old_string\\\":\\\"    return WORD.findall(text)\\\",\\\"new_string\\\":\\\"    return WORD.findall(text.lower())\\\"}\",\"name\":\"edit_file\"},\"id\":\"call_60vurb3p\",\"type\":\"function\"}]},{\"content\":\"Edited textstats/wordfreq.py: replaced 1 occurrence at line 9 (+1, -1 lines).\\n\\n```text\\n6\\t\\n7\\tdef words(text):\\n8\\t    \\\"\\\"\\\"The words of `text`, lowercased, without surrounding punctuation.\\\"\\\"\\\"\\n9\\t    return WORD.findall(text.lower())\\n10\\t\\n11\\t\\n12\\tdef frequencies(text):\\n```\",\"role\":\"tool\",\"tool_call_id\":\"call_60vurb3p\"},{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"command\\\":\\\"cd /tmp/mimir-real-work-ollama-cloud-deepseek-v4.1-flash-high/project && python3 -m unittest -v 2>&1 | tail -15\\\"}\",\"name\":\"shell\"},\"id\":\"call_7i154plj\",\"type\":\"function\"}]},{\"content\":\"Process completed, exit code 0\\ntest_counts_ignore_case (tests.test_wordfreq.FrequenciesTest.test_counts_ignore_case) ... ok\\ntest_contractions_stay_whole (tests.test_wordfreq.WordsTest.test_contractions_stay_whole) ... ok\\ntest_punctuation_is_not_part_of_a_word (tests.test_wordfreq.WordsTest.test_punctuation_is_not_part_of_a_word) ... ok\\n\\n----------------------------------------------------------------------\\nRan 3 tests in <seconds>s\\n\\nOK\\n\\n\\nRetained terminal status:\\n- session_id: None\\n- status: completed\\n- wait_outcome: process_exited\\n- requested_yield_time_ms: Some(10000)\\n- effective_yield_time_ms: Some(10000)\\n- exit_code: Some(0)\\n- process_duration_ms: <ms>\\n- termination_reason: the process exited successfully\\n- has_unread_output: false\",\"role\":\"tool\",\"tool_call_id\":\"call_7i154plj\"}],\"model\":\"deepseek-v4.1-flash\",\"parallel_tool_calls\":true,\"reasoning_effort\":\"high\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[{\"function\":{\"description\":\"Description:\\nReplace text in an existing file.\\n\\nUsage:\\nCopy old_string from read, grep or edit output without the N<TAB>, N: or N- prefixes; include enough surrounding lines to match one place, or set replace_all. Several edit_file calls in one response apply in order. Use write_file to create or fully rewrite a file.\\n\\nExamples:\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"let enabled = false;\\\",\\\"new_string\\\":\\\"let enabled = true;\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"fn old() {\\\\n    work();\\\\n}\\\",\\\"new_string\\\":\\\"fn updated() {\\\\n    work();\\\\n}\\\"}`\\n- `{\\\"path\\\":\\\"src/lib.rs\\\",\\\"old_string\\\":\\\"old_name\\\",\\\"new_string\\\":\\\"new_name\\\",\\\"replace_all\\\":true}`\\n\\n\\nRecovery:\\nA failed edit changes nothing; most errors show the current rows to copy from.\",\"name\":\"edit_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"new_string\":{\"description\":\"Replacement text; \\\"\\\" deletes the match.\",\"type\":\"string\"},\"old_string\":{\"description\":\"Exact current text to replace, copied without the line numbers of read/grep rows.\",\"type\":\"string\"},\"path\":{\"description\":\"File path, workspace-relative or absolute. Copy paths exactly from earlier tool output.\",\"type\":\"string\"},\"replace_all\":{\"default\":false,\"description\":\"Replace every occurrence; otherwise old_string must match one place.\",\"type\":\"boolean\"}},\"required\":[\"path\",\"old_string\",\"new_string\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Read text files as numbered rows, `N<TAB>line`; the number and tab are not file content. Files of a few hundred lines come back whole and longer ones in pages; the result names the next range. Prefer one whole read over many small ranges, and read several files in one call. If a path is uncertain, find it with search_paths_by_glob instead of guessing. A line too long for a page shows only its start and length.\",\"name\":\"read_file\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"end_line\":{\"description\":\"1-based last line, inclusive (default the end of each file).\",\"minimum\":1,\"type\":\"integer\"},\"paths\":{\"description\":\"Files to read, workspace-relative or absolute. Not directories.\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"},\"start_line\":{\"description\":\"1-based first line (default 1).\",\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"paths\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Search file contents with a regex, like grep -rn. Matches return as N:line rows grouped by file (context rows use N-); the number and marker are not file content. Skips ignored, binary and .git files. A line over 2000 characters shows only its start and length.\",\"name\":\"search_contents_by_grep\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"description\":\"Default: case-insensitive unless the pattern has an uppercase letter.\",\"type\":\"boolean\"},\"context_lines\":{\"description\":\"Lines of context around each match.\",\"maximum\":5,\"minimum\":0,\"type\":\"integer\"},\"glob\":{\"description\":\"File filter such as *.py or **/*.{ts,tsx}; use {a,b}, not a|b.\",\"type\":\"string\"},\"include_ignored\":{\"default\":false,\"description\":\"Also search ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max matches (default 100).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"File or directory to search (default the workspace), without wildcards; filter files with glob.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Regex matched per line; an invalid regex is searched as literal text.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Find file paths by glob, sorted. Skips ignored files and .git.\",\"name\":\"search_paths_by_glob\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"case_sensitive\":{\"default\":false,\"description\":\"Default false.\",\"type\":\"boolean\"},\"include_ignored\":{\"default\":false,\"description\":\"Also list ignored files (default false).\",\"type\":\"boolean\"},\"limit\":{\"description\":\"Max paths (default 200).\",\"minimum\":1,\"type\":\"integer\"},\"path\":{\"description\":\"Directory to search (default the workspace), without wildcards.\",\"type\":\"string\"},\"pattern\":{\"description\":\"Glob such as **/*.py, src/**/test_*.py or **/{README,AGENTS}.md; use {a,b}, not a|b.\",\"type\":\"string\"}},\"required\":[\"pattern\"],\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"Description:\\nRun a non-interactive shell command in the project and return its status and output.\\n\\nUsage:\\nCommands get no input; pass non-interactive flags such as --yes. cd and exported variables carry over to later commands. A command still running after yield_time_ms keeps running and returns a session_id: inspect it to wait for new output, preferring one long wait (30000-60000) over repeated short polls, and terminate it when it is no longer needed. Do not start the same command again while it runs. For a server or watcher, set timeout_seconds to how long you need it; do not detach it with nohup, setsid or &. The reported status and exit code are authoritative. Long output from a finished command keeps its start and end and says how many lines were left out.\\n\\nExamples:\\n- `{\\\"command\\\":\\\"cargo test --workspace\\\",\\\"yield_time_ms\\\":30000}`\\n- `{\\\"action\\\":\\\"inspect\\\",\\\"session_id\\\":1234,\\\"yield_time_ms\\\":30000}`\",\"name\":\"shell\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"action\":{\"description\":\"Default run.\",\"enum\":[\"run\",\"inspect\",\"terminate\"],\"type\":\"string\"},\"command\":{\"description\":\"Command for action=run.\",\"type\":\"string\"},\"session_id\":{\"description\":\"Session to inspect or terminate.\",\"type\":\"integer\"},\"timeout_seconds\":{\"description\":\"Longest lifetime of the command, also after it returned a session_id (default 3600, 600 to 86400). It is not how long this call waits: that is yield_time_ms.\",\"type\":\"integer\"},\"yield_time_ms\":{\"description\":\"How long to wait for output before returning: run 250-30000 (default 10000); inspect 5000-300000 (default: as long as the command has run so far), returning early when the process exits.\",\"maximum\":300000,\"minimum\":0,\"type\":\"integer\"}},\"type\":\"object\"}},\"type\":\"function\"}]}"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/event-stream"
+          }
+        ],
+        "body": {
+          "chunks": [
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"The cause was\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" that `words()` matched\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" the lowercase-only regex\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" `[a\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-z']+` against un\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-lowercased text\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\", so capital letters inside words\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" were\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" silently dropped (\\\"Hello\\\" became\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \\\"ello\\\", and\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \\\"The\\\"/\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"the\\\" were\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" counted separately); lower\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"casing the input in `\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"textstats\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"/wordf\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"req.py` fixed\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" it, and `\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"python3 -m unittest -\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"v` now reports 3\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" tests OK\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".\"},\"finish_reason\":null}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            },
+            {
+              "encoding": "utf8",
+              "data": "data: {\"id\":\"chatcmpl-DB5QKTXPA4JAAXWWK2QPYRQ2KI\",\"object\":\"chat.completion.chunk\",\"created\":1797629971,\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"fp_ollama\",\"choices\":[],\"usage\":{\"prompt_tokens\":5001,\"completion_tokens\":90,\"total_tokens\":5091,\"prompt_tokens_details\":{\"cached_tokens\":4608}}}\n\ndata: [DONE]\n\n"
+            }
+          ]
+        },
+        "outcome": "complete"
+      },
+      "transport": "http"
+    }
+  ]
+}

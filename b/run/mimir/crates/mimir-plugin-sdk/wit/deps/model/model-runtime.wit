@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+/// Provider credentials and raw response bodies never cross this boundary.
+interface model-runtime {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:agent/agent-types@8.0.0.{model-request, model-stream-event, provider-failure, stop-reason, usage};
+
+    record capabilities {
+        streaming: bool,
+        tool-use: bool,
+        vision: bool,
+        thinking: bool,
+        system-prompt: bool,
+        caching: bool,
+    }
+
+    record model {
+        id: string,
+        name: option<string>,
+        context-window: option<u64>,
+        max-output-tokens: option<u32>,
+        capabilities: capabilities,
+    }
+
+    variant terminal {
+        end(stop-reason),
+        cancelled,
+        deadline,
+        failed(provider-failure),
+    }
+
+    record outcome {
+        terminal: terminal,
+        usage: option<usage>,
+    }
+
+    resource inference { cancel: func(); }
+    record response {
+        inference: inference,
+        events: stream<model-stream-event>,
+        completion: future<outcome>,
+    }
+
+    /// Failures after inference starts arrive as the outcome's `terminal`.
+    variant infer-error {
+        unknown-model,
+        cancelled,
+        deadline,
+        invalid(string),
+        /// The host could not start inference.
+        failed(string),
+    }
+
+    catalog: func() -> list<model>;
+    infer: func(context: borrow<call-context>, request: model-request) -> result<response, infer-error>;
+}

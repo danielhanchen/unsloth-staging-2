@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+# Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+[package]
+name = "mimir-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Mimir tool runtime primitives, built-in tools, and permission policy"
+
+[dependencies]
+mimir-types = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+jsonschema = { workspace = true }
+
+thiserror = { workspace = true }
+serde_yaml = "0.9"
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+rand = "0.9"
+regex = { workspace = true }
+ignore = { workspace = true }
+globset = { workspace = true }
+which = { workspace = true }
+nix = { workspace = true }
+similar = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+reqwest = { workspace = true }
+scraper = "0.27"
+encoding_rs = "0.8"
+
+image = { workspace = true }
+gif = { workspace = true }
+htmd = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+sha2 = { workspace = true }
+base64 = "0.22"
+
+
+[dev-dependencies]
+mimir-test-support = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+tempfile = { workspace = true }
