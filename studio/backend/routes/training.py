@@ -3541,6 +3541,12 @@ async def start_training(
                 logger.warning("Could not unload video model for training: %s", e)
 
             try:
+                from core.inference.gpu_arbiter import wait_for_late_release
+                wait_for_late_release()
+            except Exception as e:
+                logger.warning("Could not wait for late model release before training: %s", e)
+
+            try:
                 from core.systemone import laya_runtime
                 if laya_runtime.status()["holds_gpu"]:
                     logger.info("Unloading the Decision API model to free GPU memory for training")
@@ -4754,6 +4760,12 @@ def _free_gpu_for_diffusion_training() -> None:
         gpu_arbiter.release(gpu_arbiter.VIDEO)
     except Exception as e:  # noqa: BLE001
         logger.warning("Could not unload Video pipeline for diffusion training: %s", e)
+
+    try:
+        from core.inference.gpu_arbiter import wait_for_late_release
+        wait_for_late_release()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not wait for late model release before diffusion training: %s", e)
 
     try:
         # The SDXL footprint cannot be sized against resident chat, so always free chat.

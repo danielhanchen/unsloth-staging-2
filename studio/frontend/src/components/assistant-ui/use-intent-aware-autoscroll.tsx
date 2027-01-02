@@ -25,6 +25,7 @@ const TOUCH_MOVE_THRESHOLD_PX = 4;
 // Summed over events so 1px-per-event sources still detach.
 const UPWARD_DETACH_THRESHOLD_PX = 2;
 const SCROLL_KEY_WINDOW_MS = 500;
+const SCROLL_KEY_GRACE_MS = 200;
 const FOLLOW_SETTLE_MS = 600;
 const SETTLE_CHECK_MS = 100;
 const STABILIZER_MAX_PX = 64;
@@ -168,6 +169,7 @@ export function useIntentAwareAutoScroll(): {
       let pointerHeld = false;
       let insertionRemainder = 0;
       let rowsToggledSinceScroll = false;
+      let contentSwapped = false;
 
       const distanceFromBottom = (): number => {
         if (el.scrollHeight <= el.clientHeight) {
@@ -178,6 +180,13 @@ export function useIntentAwareAutoScroll(): {
       let lastDistanceFromBottom = distanceFromBottom();
       let lastScrollHeight = el.scrollHeight;
       let lastStabilizerPx = 0;
+      const syncScrollBaseline = (): void => {
+        lastScrollTop = el.scrollTop;
+        lastDistanceFromBottom = distanceFromBottom();
+        lastScrollHeight = el.scrollHeight;
+        lastStabilizerPx = stabilizerPx;
+        contentSwapped = false;
+      };
 
       const atBottomStrict = (): boolean =>
         distanceFromBottom() <= AT_BOTTOM_THRESHOLD_PX;
@@ -186,6 +195,9 @@ export function useIntentAwareAutoScroll(): {
       const setFollowing = (on: boolean): void => {
         el.toggleAttribute("data-aui-following", on);
       };
+
+      const scrollKeyPressed = (within = SCROLL_KEY_WINDOW_MS): boolean =>
+        performance.now() - scrollKeyAt < within;
 
       // Without room above, detaching kills auto-follow.
       const canScrollUp = (): boolean => el.scrollTop > 0;
@@ -235,6 +247,11 @@ export function useIntentAwareAutoScroll(): {
       const holdStill = (): boolean =>
         runStartedHereRef.current &&
         !useChatPreferencesStore.getState().autoScrollWhileGenerating &&
+        (aui.thread().getState().isRunning ||
+          performance.now() - runEndAtRef.current < FOLLOW_SETTLE_MS);
+
+      const runSettling = (): boolean =>
+        aui.thread.source != null &&
         (aui.thread().getState().isRunning ||
           performance.now() - runEndAtRef.current < FOLLOW_SETTLE_MS);
 
@@ -336,6 +353,20 @@ export function useIntentAwareAutoScroll(): {
             extendFollow();
           }
         }
+        // Chromium smooth scrolls off-thread: a key's first step can land after the scroll event.
+        if (
+          !userDetachedRef.current &&
+          scrollKeyPressed() &&
+          el.scrollTop < lastScrollTop &&
+          el.scrollHeight >= lastScrollHeight
+        ) {
+          detach();
+        }
+        if (!userDetachedRef.current && scrollKeyPressed(SCROLL_KEY_GRACE_MS)) {
+          settleCheckDue = settling;
+          requestTick();
+          return;
+        }
         const following =
           !userDetachedRef.current &&
           (settling || performance.now() < followUntilRef.current);
@@ -347,6 +378,7 @@ export function useIntentAwareAutoScroll(): {
           if (!pinned && scrollHeight > el.clientHeight) {
             el.scrollTo({ top: scrollHeight, behavior: "instant" });
           }
+          syncScrollBaseline();
           setIsAtBottom(true);
           if (layoutChanged || !pinned) {
             layoutChanged = false;
@@ -484,13 +516,15 @@ export function useIntentAwareAutoScroll(): {
         } else if (delta < 0 && !userDetachedRef.current) {
           // Anchoring moves scrollTop: use bottom distance.
           const distanceDelta = distanceNow - lastDistanceFromBottom;
-          const keyed =
-            performance.now() - scrollKeyAt < SCROLL_KEY_WINDOW_MS;
+          const keyed = scrollKeyPressed();
           const clamped =
             lastDistanceFromBottom <= AT_BOTTOM_THRESHOLD_PX &&
             (scrollHeight !== lastScrollHeight ||
               stabilizerPx !== lastStabilizerPx ||
-              rowsToggledSinceScroll) &&
+              rowsToggledSinceScroll ||
+              (contentSwapped &&
+                -delta <= clientHeight / 4 &&
+                runSettling())) &&
             !keyed &&
             !pointerHeld;
           if (
@@ -508,6 +542,7 @@ export function useIntentAwareAutoScroll(): {
         }
 
         rowsToggledSinceScroll = false;
+        contentSwapped = false;
         lastScrollTop = scrollTop;
         lastClientWidth = clientWidth;
         lastClientHeight = clientHeight;
@@ -527,12 +562,8 @@ export function useIntentAwareAutoScroll(): {
           return currentContent;
         }
         // Pad only around runs, or spacers stick under replies on open.
-        const runSettling =
-          aui.thread.source != null &&
-          (aui.thread().getState().isRunning ||
-            performance.now() - runEndAtRef.current < FOLLOW_SETTLE_MS);
         const followActive =
-          runSettling &&
+          runSettling() &&
           !userDetachedRef.current &&
           performance.now() < followUntilRef.current;
         if (!followActive) {
@@ -560,7 +591,7 @@ export function useIntentAwareAutoScroll(): {
       };
 
       const pinIfFollowing = (scrollHeight: number): void => {
-        if (userDetachedRef.current) {
+        if (userDetachedRef.current || scrollKeyPressed(SCROLL_KEY_GRACE_MS)) {
           return;
         }
         if (performance.now() >= followUntilRef.current) {
@@ -570,6 +601,7 @@ export function useIntentAwareAutoScroll(): {
           return;
         }
         el.scrollTo({ top: scrollHeight, behavior: "instant" });
+        syncScrollBaseline();
       };
 
       // Extend follow first so stabilize sees it active.
@@ -587,6 +619,9 @@ export function useIntentAwareAutoScroll(): {
         if (records.some((record) => record.attributeName === ROW_DISTANT_ATTRIBUTE)) {
           rowsToggledSinceScroll = true;
         }
+        contentSwapped ||= records.some(
+          (record) => record.attributeName !== null || record.removedNodes.length > 0,
+        );
         if (el.ownerDocument.hidden) {
           onLayoutChange();
           return;

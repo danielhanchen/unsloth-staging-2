@@ -251,7 +251,7 @@ from . import diffusion_bg_compile
 from . import media_load_ids
 from . import video_lora, video_lora_swap, video_sd_cpp
 from .torch_free import torch_absent
-from . import load_tail
+from . import late_release, load_tail
 from . import diffusion_render_thread as render_thread
 from .rocm_card_room import (
     ask_again,
@@ -12991,6 +12991,7 @@ class VideoBackend:
                     commit_load_budget_fraction("video")
                 finally:
                     self._teardown_waiters -= 1
+        late_release.wait()
         if native_device == "cpu":
             # Committed to the CPU build, so drop the stale VIDEO claim; release_if keeps the token check atomic.
             from .gpu_arbiter import VIDEO, release_if
@@ -16309,6 +16310,7 @@ class VideoBackend:
                     # Released here so a raising teardown cannot leave the fence up forever.
                     self._teardown_waiters -= 1
 
+        late_release.wait()
         from .._triton_guard import card_after_unload
 
         card_after_unload(logger, gpu_ordinal, "video")
@@ -25625,6 +25627,7 @@ class VideoBackend:
                 model = getattr(getattr(state, "pipe", None), attr, None)
                 if model is not None:
                     diffusion_gguf_dense_cache.uninstall(model)
+            held_parts = late_release.held_parts(getattr(state, "pipe", None))
             release_pipe_references(getattr(state, "pipe", None))
             # A bound model would keep clear_gpu_cache() from freeing it.
             del state, model
@@ -25637,6 +25640,7 @@ class VideoBackend:
             finally:
                 # A sticky CUDA fault must not keep the pinned chunks locked.
                 release_pinned_host_memory()
+            late_release.after_unload(held_parts, logger)
             reclaim_host_memory(logger = logger)
             numpy_huge_pages.refresh()
 

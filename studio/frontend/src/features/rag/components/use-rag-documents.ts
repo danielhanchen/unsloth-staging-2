@@ -195,6 +195,7 @@ export function useRagDocuments(
   // A stale list would drop the indexing state that gates sends.
   const refreshSeq = useRef(0);
   const refreshInFlight = useRef(false);
+  const completedSeq = useRef<Map<string, number>>(new Map());
 
   const scopeKey = scope
     ? scope.type === "kb"
@@ -211,10 +212,14 @@ export function useRagDocuments(
 
   const refreshRef = useRef<(opts: { quiet: boolean; silentErrors: boolean }) => unknown>(() => {});
   const patchDoc = useCallback(
-    (documentId: string, patch: Partial<TrackedDocument>) => {
+    (
+      documentId: string,
+      patch: Partial<TrackedDocument>,
+      onlyIf?: (row: TrackedDocument) => boolean,
+    ) => {
       setDocuments((rows) => {
         const was = rows.find((row) => row.id === documentId);
-        if (!was) return rows;
+        if (!was || (onlyIf && !onlyIf(was))) return rows;
         const next = { ...was, ...patch };
         return sameDocument(was, next)
           ? rows
@@ -242,6 +247,13 @@ export function useRagDocuments(
           trackedJobs.current.delete(jobId);
       };
 
+      const patchProgress = (patch: Partial<TrackedDocument>) =>
+        patchDoc(
+          documentId,
+          patch,
+          (row) => row.status === "pending" || row.status === "running",
+        );
+
       const finish = (
         status: TerminalJobStatus,
         error?: string | null,
@@ -266,6 +278,9 @@ export function useRagDocuments(
             description: error ?? "Indexing failed",
           });
         } else {
+          if (refreshInFlight.current) {
+            completedSeq.current.set(documentId, refreshSeq.current);
+          }
           patchDoc(documentId, {
             status,
             error: null,
@@ -279,7 +294,7 @@ export function useRagDocuments(
             });
           }
         }
-        if (replaced || (status === "failed" && refreshInFlight.current)) {
+        if (replaced || (status !== "completed" && refreshInFlight.current)) {
           void refreshRef.current({ quiet: true, silentErrors: true });
         }
         forget();
@@ -290,7 +305,7 @@ export function useRagDocuments(
           for await (const ev of streamJobEvents(jobId, controller.signal)) {
             if (stale()) return forget();
             if (ev.type === "progress") {
-              patchDoc(documentId, {
+              patchProgress({
                 status: "running",
                 progress: ev.progress ?? null,
                 stage: ev.stage ?? null,
@@ -343,7 +358,7 @@ export function useRagDocuments(
                 job.unreadPages,
               );
             }
-            patchDoc(documentId, {
+            patchProgress({
               status: job.status === "running" ? "running" : "pending",
               progress: job.progress ?? null,
               stage: job.stage ?? null,
@@ -383,6 +398,11 @@ export function useRagDocuments(
         if (refreshSeq.current !== requestId) return true;
         const failed = (failures.current ??= createDocumentFailures()).listed(listed);
         if (failed) onFailedRef.current?.(failed.filename, failed.id);
+        const staleRunning = new Set<string>();
+        for (const [id, seq] of completedSeq.current) {
+          if (requestId <= seq) staleRunning.add(id);
+        }
+        completedSeq.current.clear();
         const waiting = new Map(waitingJobs.current);
         for (const row of listed) {
           if (row.status === "completed" || row.status === "failed") waiting.get(row.id)?.(true);
@@ -391,11 +411,29 @@ export function useRagDocuments(
           const prevById = new Map(prev.map((p) => [p.id, p]));
           const merged = rows.map(({ job, ...row }) => {
             const tracked = prevById.get(row.id);
+            const completed =
+              tracked?.status === "completed" &&
+              (row.status === "pending" || row.status === "running") &&
+              staleRunning.has(row.id);
+            const base = completed
+              ? {
+                  ...row,
+                  status: tracked.status,
+                  error: tracked.error,
+                  progress: tracked.progress,
+                  ...(tracked.numChunks !== undefined
+                    ? { numChunks: tracked.numChunks }
+                    : {}),
+                  ...(tracked.unreadPages !== undefined
+                    ? { unreadPages: tracked.unreadPages }
+                    : {}),
+                }
+              : row;
             const seen = job && waiting.has(row.id) ? job : tracked;
             const next =
-              seen && seen.progress != null && row.status !== "completed"
-                ? { ...row, progress: seen.progress, stage: seen.stage }
-                : row;
+              seen && seen.progress != null && base.status !== "completed"
+                ? { ...base, progress: seen.progress, stage: seen.stage }
+                : base;
             return tracked && sameDocument(tracked, next) ? tracked : next;
           });
           const serverIds = new Set(rows.map((row) => row.id));
@@ -403,7 +441,8 @@ export function useRagDocuments(
             (row) =>
               !serverIds.has(row.id) &&
               (row.id.startsWith("pending_") ||
-                (row.status === "failed" && retryItems.current.has(row.id))),
+                (row.status === "failed" && retryItems.current.has(row.id)) ||
+                (row.status === "completed" && staleRunning.has(row.id))),
           );
           const next = [...merged, ...pendingLocal];
           return next.length === prev.length &&
@@ -481,6 +520,7 @@ export function useRagDocuments(
       uploadInFlightRef.current = false;
       retryItems.current.clear();
       replacing.current.clear();
+      completedSeq.current.clear();
       failures.current = null;
       setUploading(false);
       // Keep synchronous so StrictMode's effect replay cannot cancel the only refresh.

@@ -2040,7 +2040,11 @@ def _inline_reasoning_as_field(conversations, turns):
     return result
 
 
-def _reasoning_under_template_names(conversations, fields):
+def _reasoning_under_template_names(
+    conversations,
+    fields,
+    beside_text_and_call = False,
+):
     changed = False
     result = []
     for conversation in conversations:
@@ -2058,8 +2062,13 @@ def _reasoning_under_template_names(conversations, fields):
             if reasoning is None:
                 continue
             missing = [name for name in fields if not message.get(name)]
-            # gpt-oss refuses a tool call that has both content and thinking.
-            if "thinking" in missing and message.get("tool_calls") and message.get("content"):
+            # An unrepaired gpt-oss template refuses a tool call that has both content and thinking.
+            if (
+                not beside_text_and_call
+                and "thinking" in missing
+                and message.get("tool_calls")
+                and message.get("content")
+            ):
                 missing.remove("thinking")
             if not missing or _has_inline_reasoning(message.get("content")):
                 continue
@@ -2479,7 +2488,10 @@ def _decode_tool_schemas(tools):
 
 
 def fix_gemma4_string_tool_arguments():
-    from unsloth._chat_template_repairs import repaired_chat_template
+    from unsloth._chat_template_repairs import (
+        GPT_OSS_REFUSES_TEXT_AND_REASONING,
+        repaired_chat_template,
+    )
 
     try:
         from jinja2.exceptions import UndefinedError
@@ -2562,11 +2574,15 @@ def fix_gemma4_string_tool_arguments():
                 kwargs["conversations"] = _inline_reasoning_as_field(kwargs["conversations"], turns)
         fields = _reasoning_fields_read_by(chat_template) if isinstance(chat_template, str) else ()
         if fields:
+            both = (
+                _reads_harmony_thinking(chat_template)
+                and GPT_OSS_REFUSES_TEXT_AND_REASONING not in chat_template
+            )
             if args:
-                args = (_reasoning_under_template_names(args[0], fields),) + args[1:]
+                args = (_reasoning_under_template_names(args[0], fields, both),) + args[1:]
             elif "conversations" in kwargs:
                 kwargs["conversations"] = _reasoning_under_template_names(
-                    kwargs["conversations"], fields
+                    kwargs["conversations"], fields, both
                 )
         filled = _with_empty_call_content(args[0] if args else kwargs.get("conversations"))
         if filled is not None:

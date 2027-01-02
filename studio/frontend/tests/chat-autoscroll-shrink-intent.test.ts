@@ -33,7 +33,7 @@ test("leaving a pinned bottom as the page changes height, with no key or pointer
   const body = between("const onScroll = () => {", "\n      };");
   assert.match(
     body,
-    /const clamped =\s*lastDistanceFromBottom <= AT_BOTTOM_THRESHOLD_PX &&\s*\(scrollHeight !== lastScrollHeight \|\|\s*stabilizerPx !== lastStabilizerPx \|\|\s*rowsToggledSinceScroll\) &&\s*!keyed &&\s*!pointerHeld;/,
+    /const clamped =\s*lastDistanceFromBottom <= AT_BOTTOM_THRESHOLD_PX &&\s*\(scrollHeight !== lastScrollHeight \|\|\s*stabilizerPx !== lastStabilizerPx \|\|\s*rowsToggledSinceScroll \|\|[^&]*\(contentSwapped &&\s*-delta <= clientHeight \/ 4 &&\s*runSettling\(\)\)\) &&\s*!keyed &&\s*!pointerHeld;/,
     "a row below shrinking as the next one lands pulls scrollTop up in the same event; detaching there stops the stream following",
   );
   assert.match(HOOK, /el\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\);/, "a scrollbar drag starts with a pointerdown on the viewport");
@@ -53,7 +53,7 @@ test("a distant row skipped or released at a pinned bottom is a clamp, even when
     /if \(records\.some\(\(record\) => record\.attributeName === ROW_DISTANT_ATTRIBUTE\)\) \{\s*rowsToggledSinceScroll = true;\s*\}/,
   );
   const body = between("const onScroll = () => {", "\n      };");
-  assert.match(body, /rowsToggledSinceScroll = false;\s*lastScrollTop = scrollTop;/, "one scroll event consumes the toggle");
+  assert.match(body, /rowsToggledSinceScroll = false;\s*contentSwapped = false;\s*lastScrollTop = scrollTop;/, "one scroll event consumes the toggle");
 });
 
 test("the correction resyncs the height baseline with the others", () => {
@@ -91,7 +91,7 @@ function followedViewport() {
   const source = ts.createSourceFile("hook.tsx", HOOK, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const names = [
     "AT_BOTTOM_THRESHOLD_PX", "RE_ATTACH_THRESHOLD_PX", "TOUCH_MOVE_THRESHOLD_PX", "UPWARD_DETACH_THRESHOLD_PX",
-    "SCROLL_KEY_WINDOW_MS", "FOLLOW_SETTLE_MS", "SETTLE_CHECK_MS", "STABILIZER_MAX_PX", "useIntentAwareAutoScroll",
+    "SCROLL_KEY_WINDOW_MS", "SCROLL_KEY_GRACE_MS", "FOLLOW_SETTLE_MS", "SETTLE_CHECK_MS", "STABILIZER_MAX_PX", "useIntentAwareAutoScroll",
   ];
   const parts = names.map((name) => {
     const node = source.statements.find(
@@ -111,7 +111,7 @@ function followedViewport() {
   let frames: (() => void)[] = [];
   const timers = new Map<number, { at: number; run: () => void }>();
   let timerId = 0;
-  let mutate: (records: { attributeName: string | null }[]) => void = () => undefined;
+  let mutate: (records: { attributeName: string | null; removedNodes: { length: number } }[]) => void = () => undefined;
   const noop = () => undefined;
   const globals = {
     useRef: <T>(current: T) => ({ current }),
@@ -132,6 +132,7 @@ function followedViewport() {
         return timerId;
       },
     },
+    HTMLElement: class {},
     ResizeObserver: class { observe = noop; disconnect = noop; },
     MutationObserver: class {
       constructor(callback: typeof mutate) { mutate = callback; }
@@ -142,12 +143,12 @@ function followedViewport() {
   const runHook = new Function(...Object.keys(globals), code)(...Object.values(globals));
 
   const clientHeight = 800;
-  const page = { hidden: false, addEventListener: noop, removeEventListener: noop };
+  const page = { hidden: false, addEventListener: (type: string, listener: (event?: unknown) => void) => listeners.set(type, listener), removeEventListener: noop };
   let content = 4000;
   let stabilizer = 0;
   let top = 0;
   let scrolled = false;
-  const listeners = new Map<string, () => void>();
+  const listeners = new Map<string, (event?: unknown) => void>();
   const max = () => Math.max(0, content + stabilizer - clientHeight);
   const layout = () => {
     if (top > max()) {
@@ -176,7 +177,7 @@ function followedViewport() {
     },
     toggleAttribute: noop,
     querySelector: (selector: string) => (selector.includes("aui-scroll-stabilizer") ? spacer : {}),
-    addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+    addEventListener: (type: string, listener: (event?: unknown) => void) => listeners.set(type, listener),
     removeEventListener: noop,
     ownerDocument: page,
   };
@@ -211,8 +212,11 @@ function followedViewport() {
     page,
     frame,
     distance,
-    mutate: (attributeName: string | null) => mutate([{ attributeName }]),
+    mutate: (attributeName: string | null, removed = 0) => mutate([{ attributeName, removedNodes: { length: removed } }]),
     grow: (px: number) => { content += px; },
+    layout,
+    jump: (px: number) => el.scrollTo({ top: top - px }),
+    key: (key: string) => listeners.get("keydown")?.({ key }),
     spacer: () => stabilizer,
   };
 }
@@ -256,4 +260,102 @@ test("a reply that settles shorter on a hidden page leaves no blank space under 
   }
   assert.equal(view.spacer(), 0);
   assert.equal(view.distance(), 0);
+});
+
+test("a card that closes and regrows before the pin's own scroll event keeps the stream followed", () => {
+  const view = followedViewport();
+  view.grow(40);
+  view.mutate(null);
+  view.frame();
+  view.grow(28);
+  view.mutate(null);
+  view.frame();
+  view.grow(-100);
+  view.layout();
+  view.grow(150);
+  view.mutate(null);
+  for (let i = 0; i < 4; i++) {
+    view.frame();
+  }
+  assert.ok(view.distance() <= 2, `the new text stayed ${view.distance()}px below the fold`);
+});
+
+test("a card replaced by one of the same height keeps the stream followed", () => {
+  const view = followedViewport();
+  view.grow(-84);
+  view.layout();
+  view.grow(84);
+  view.mutate(null, 1);
+  for (let i = 0; i < 4; i++) {
+    view.frame();
+  }
+  assert.ok(view.distance() <= 2, `the view stayed ${view.distance()}px above the bottom`);
+});
+
+test("a scroll up that no card explains still leaves the bottom mid-run", () => {
+  const still = followedViewport();
+  still.jump(84);
+  for (let i = 0; i < 4; i++) {
+    still.frame();
+  }
+  assert.equal(still.distance(), 84, "nothing in the page changed, so the reader scrolled");
+  const found = followedViewport();
+  found.mutate(null, 1);
+  found.jump(400);
+  for (let i = 0; i < 4; i++) {
+    found.frame();
+  }
+  assert.equal(found.distance(), 400, "find in page moves further than a swapped card");
+  const streaming = followedViewport();
+  streaming.mutate(null);
+  streaming.jump(84);
+  for (let i = 0; i < 4; i++) {
+    streaming.frame();
+  }
+  assert.equal(streaming.distance(), 84, "streamed text on the same line cannot move the view up");
+  const later = followedViewport();
+  later.mutate("data-state");
+  for (let i = 0; i < 4; i++) {
+    later.frame();
+  }
+  later.jump(84);
+  for (let i = 0; i < 4; i++) {
+    later.frame();
+  }
+  assert.equal(later.distance(), 84, "a card that changed before the last pin explains nothing");
+});
+
+test("a scroll key leaves the bottom when its smooth scroll lands between the scroll event and the pin", () => {
+  for (const key of ["ArrowUp", "a"]) {
+    const view = followedViewport();
+    view.key(key);
+    view.mutate(null);
+    view.frame(() => view.jump(5));
+    view.grow(24);
+    view.mutate(null);
+    for (let i = 0; i < 4; i++) {
+      view.frame();
+    }
+    assert.equal(view.distance(), key === "a" ? 0 : 29);
+  }
+});
+
+test("a scroll key holds the pin until its smooth scroll can start, and a key that scrolls nothing keeps the stream followed", () => {
+  for (const moves of [true, false]) {
+    const view = followedViewport();
+    view.key("PageUp");
+    for (let i = 0; i < 4; i++) {
+      view.grow(24);
+      view.mutate(null);
+      view.frame();
+    }
+    assert.equal(view.distance(), 96, "a pin here would cancel the smooth scroll");
+    if (moves) {
+      view.jump(5);
+    }
+    for (let i = 0; i < 20; i++) {
+      view.frame();
+    }
+    assert.equal(view.distance(), moves ? 101 : 0);
+  }
 });

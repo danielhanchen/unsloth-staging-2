@@ -131,8 +131,13 @@ def _distributed_backend(device: str) -> tuple[Optional[str], Optional[str]]:
             f"Multi-process training needs NVIDIA or AMD GPUs (this host trains on {device}).",
         )
     try:
-        import torch.distributed as dist
-        if not dist.is_available() or not dist.is_nccl_available():
+        from utils.hardware import hardware as hw
+
+        nccl = hw.nccl_without_torch()
+        if nccl is None:
+            import torch.distributed as dist
+            nccl = dist.is_available() and dist.is_nccl_available()
+        if not nccl:
             return None, (
                 "This PyTorch build has no NCCL / RCCL, which multi-process training needs. "
                 "Layer split still trains one model across several GPUs."
@@ -248,8 +253,9 @@ def _host_available_gb() -> Optional[float]:
 
 
 def _torch_version() -> tuple:
-    torch = sys.modules.get("torch")
+    from utils.hardware.torch_facts import unloaded_torch
     try:
+        torch = sys.modules.get("torch") or unloaded_torch()
         major, minor = str(torch.__version__).split("+")[0].split(".")[:2]
         return (int(major), int(minor))
     except Exception:  # noqa: BLE001

@@ -2287,10 +2287,12 @@ def free_for(
     media_only: bool = False,
 ) -> list[str]:
     from utils.account_context import current_account_id
+
     acting = current_account_id()
+    arb.wait_for_late_release()
     with arb._lock:
         arb._sync_from_view()
-        return _free_steps(
+        freed = _free_steps(
             owner,
             gpu_ids,
             reason,
@@ -2300,6 +2302,9 @@ def free_for(
             acting = acting,
             media_only = media_only,
         )
+    if freed:
+        arb.wait_for_late_release()
+    return freed
 
 
 def _claim_holds_anything(name: str) -> bool:

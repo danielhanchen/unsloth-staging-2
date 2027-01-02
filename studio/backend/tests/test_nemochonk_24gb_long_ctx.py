@@ -29,10 +29,21 @@ def _card(
     return {"cuda_card": (name, cc), "total_mib": total, "free_mib": free, **FILES, **more}
 
 
+RTX_4090 = ("NVIDIA GeForce RTX 4090", "8.9", 24564)
 CHANGES = {
     "linux_20200": ("cuda-linux", _card(20200)),
     "linux_22600": ("cuda-linux", _card(22600)),
-    "linux_4090": ("cuda-linux", _card(23800, "NVIDIA GeForce RTX 4090", "8.9", 24564)),
+    "linux_4090": ("cuda-linux", _card(23800, *RTX_4090)),
+    "linux_ram_just_enough": ("cuda-linux", _card(23800, avail_mib = 49152)),
+}
+# Available RAM in MiB, and the expert cache of the launch with the shorter context. The longer one got less or none.
+LITTLE_RAM = {
+    "ram_48100": (_card(20200, avail_mib = 48128), "2048"),
+    "ram_49100": (_card(20200, avail_mib = 49152), "auto"),
+    "ram_47100": (_card(23800, avail_mib = 47104), "2816"),
+    "ram_47100_4090": (_card(23800, *RTX_4090, avail_mib = 47104), "2816"),
+    "ram_48200": (_card(23800, avail_mib = 48192), "4096"),
+    "ram_40000_no_cache": (_card(22600, avail_mib = 40000), None),
 }
 STAYS = {
     "win_20800": ("cuda-win", _card(20800)),
@@ -56,7 +67,7 @@ STAYS = {
 @pytest.fixture(scope = "module")
 def plans(tmp_path_factory):
     H.needs_fork()
-    cells = {**CHANGES, **STAYS}
+    cells = {**CHANGES, **STAYS, **{k: ("cuda-linux", p) for k, (p, _c) in LITTLE_RAM.items()}}
     ids = {k: f"{group}|{NEMO}|nemo24_{k}" for k, (group, _p) in cells.items()}
     release = {"LAUNCH_PLAN_RELEASE": "1"}
     runs = H.plan_variants(
@@ -87,6 +98,16 @@ def test_the_context_grows_by_up_to_131072_tokens(plans, name):
 @pytest.mark.parametrize("name", STAYS)
 def test_other_launches_stay(plans, name):
     on, off = (p[name] for p in plans)
+    assert on[2] == off[2] and on[0]["env_added"] == off[0]["env_added"]
+
+
+@linux_only
+@pytest.mark.parametrize("name", LITTLE_RAM)
+def test_a_longer_context_never_costs_the_expert_cache(plans, name):
+    on, off = (p[name] for p in plans)
+    cache = LITTLE_RAM[name][1]
+    assert "draft-mtp" in H.flag(on[2], "--spec-type")
+    assert ("--moe-cache-mib" in on[2] and H.flag(on[2], "--moe-cache-mib")) == (cache or False)
     assert on[2] == off[2] and on[0]["env_added"] == off[0]["env_added"]
 
 

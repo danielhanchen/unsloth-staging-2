@@ -13,71 +13,69 @@ import {
 } from "@/components/update/update-notes-layout";
 import { useReleaseNotes } from "@/hooks/use-release-notes";
 import { useT } from "@/i18n";
+import { onceLoader } from "@/lib/once-loader";
 import { openLink } from "@/lib/open-link";
-import { resolveReleaseBodyLinks } from "@/lib/release-body-links";
-import {
-  type ReleaseNotesLink,
+import type {
+  ReleaseNotesLink,
   releaseNotesPreview,
 } from "@/lib/release-notes-preview";
 import {
   type MouseEvent,
   type ReactElement,
   type ReactNode,
-  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 
-type MarkdownPreviewComponent =
-  typeof import("@/components/markdown/markdown-preview")["MarkdownPreview"];
-
-let markdownPreviewModule: Promise<MarkdownPreviewComponent> | null = null;
-let loadedMarkdownPreview: MarkdownPreviewComponent | null = null;
-
-function loadMarkdownPreview(): Promise<MarkdownPreviewComponent> {
-  if (!markdownPreviewModule) {
-    markdownPreviewModule = import("@/components/markdown/markdown-preview").then(
-      (module) => {
-        loadedMarkdownPreview = module.MarkdownPreview;
-        return module.MarkdownPreview;
-      },
-      (error: unknown) => {
-        markdownPreviewModule = null;
-        throw error;
-      },
-    );
-  }
-  return markdownPreviewModule;
+interface Loaded<T> {
+  value: T | null;
+  failed: boolean;
 }
 
-function useMarkdownPreview(): {
-  Preview: MarkdownPreviewComponent | null;
-  failed: boolean;
-  retry: () => void;
-} {
-  const [Preview, setPreview] = useState(() => loadedMarkdownPreview);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    if (Preview || failed) return;
-    let live = true;
-    loadMarkdownPreview().then(
-      (component) => {
-        if (live) setPreview(() => component);
-      },
-      () => {
-        if (live) setFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [Preview, failed]);
-  const retry = useCallback(() => {
-    window.location.reload();
-  }, []);
-  return { Preview, failed, retry };
+function loadedOnUse<T>(load: () => Promise<T>): () => Loaded<T> {
+  const loader = onceLoader(load);
+  return function useLoaded() {
+    const [value, setValue] = useState<T | null>(loader.current);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+      if (value !== null || failed) return;
+      let live = true;
+      loader.load().then(
+        (next) => {
+          if (live) setValue(() => next);
+        },
+        () => {
+          if (live) setFailed(true);
+        },
+      );
+      return () => {
+        live = false;
+      };
+    }, [value, failed]);
+    return { value, failed };
+  };
+}
+
+const useMarkdownPreview = loadedOnUse(() =>
+  import("@/components/markdown/markdown-preview").then(
+    (module) => module.MarkdownPreview,
+  ),
+);
+
+const useNotesText = loadedOnUse(() =>
+  Promise.all([
+    import("@/lib/release-body-links"),
+    import("@/lib/release-notes-preview"),
+  ]).then(([links, preview]) => ({
+    resolveLinks: links.resolveReleaseBodyLinks,
+    summarize: preview.releaseNotesPreview,
+  })),
+);
+
+function reloadPage(): void {
+  window.location.reload();
 }
 
 interface ReleaseNotesPanelProps {
@@ -139,21 +137,23 @@ export function ReleaseNotesPanel({
   // The collapsed preview needs the notes too.
   const { state, notes, retry } = useReleaseNotes({ version, enabled: true });
   const renderer = useMarkdownPreview();
+  const text = useNotesText();
   const scrollRef = useRef<HTMLElement | null>(null);
 
   // The updater's `notes` is install boilerplate: no fallback.
   const source = notes?.matched ? notes.markdown : null;
   const markdown = useMemo(
-    () => (source === null ? null : resolveReleaseBodyLinks(source)),
-    [source],
+    () => (source === null ? null : (text.value?.resolveLinks(source) ?? null)),
+    [source, text.value],
   );
 
   const preview = useMemo(
-    () => (markdown === null ? null : releaseNotesPreview(markdown)),
-    [markdown],
+    () =>
+      markdown === null ? null : (text.value?.summarize(markdown) ?? null),
+    [markdown, text.value],
   );
 
-  const Preview = renderer.Preview;
+  const Preview = renderer.value;
   useEffect(() => {
     if (open && markdown && Preview && scrollRef.current) {
       scrollRef.current.scrollTop = 0;
@@ -210,7 +210,7 @@ export function ReleaseNotesPanel({
                   state={renderer.failed ? "error" : "loading"}
                   release={notes?.tag ?? null}
                   link={link}
-                  retry={renderer.retry}
+                  retry={reloadPage}
                   retryLabel={t("settings.dialog.panelReload")}
                 />
               )}
@@ -223,6 +223,14 @@ export function ReleaseNotesPanel({
           ) : (
             <ReleaseNotesSummary preview={preview} />
           )
+        ) : source && !text.value ? (
+          <NotesStatus
+            state={text.failed ? "error" : "loading"}
+            release={notes?.tag ?? null}
+            link={link}
+            retry={reloadPage}
+            retryLabel={t("settings.dialog.panelReload")}
+          />
         ) : (
           <NotesStatus
             state={state}

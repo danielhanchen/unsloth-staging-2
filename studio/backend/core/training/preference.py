@@ -23,6 +23,7 @@ from .grpo import (
     _turn_keys,
     map_rows,
     reading_column,
+    rendered_history,
     row_tools_kwargs,
     text_token_count,
     tools_cell,
@@ -244,7 +245,7 @@ def _tool_call_form(render):
     adapted = form
     if refuses(form, any_ids):
         adapted = lambda turns: _nine_char_call_ids(form(turns))
-    # gpt-oss raises on text and thinking next to a call; transformers 5 fills in thinking itself.
+    # An unrepaired gpt-oss template raises on text and thinking next to a call. transformers 5 fills in thinking.
     if refuses(adapted, calls, content = "text", reasoning_content = "why", thinking = "why"):
         return lambda turns: adapted(_call_reasoning_in_content(turns))
     return adapted
@@ -716,14 +717,23 @@ def build_preference_dataset(
             cols["context"] = text
     system_prompt = (settings.get("system_prompt") or "").strip() or None
     desc = f"Building {method_label(method)} pairs"
+    replies = [cols[key] for key in ("chosen", "rejected", "completion") if key in cols]
+    found_prompt = not (
+        settings.get("prompt_column") or cols["prompt"] is None or "context" in cols
+    )
 
     # `datasets` keys its cache on this function's code, not its callees: edit it when the rows change.
     def _rows(example):
         system = _row_system_prompt(example, system_prompt, cols.values())
-        if method == "kto" and "completion" in cols:
-            return [_kto_row(example, cols, system)]
-        row = _paired_row(example, cols, system)
-        if method != "kto":
+        history = found_prompt and rendered_history(
+            example[cols["prompt"]], system, *map(example.get, replies)
+        )
+        read = {**cols, "prompt": None} if history else cols
+        graded = method == "kto" and "completion" in cols
+        row = (_kto_row if graded else _paired_row)(example, read, system)
+        if history:
+            row["prompt"] = _prompt_messages(history, system)
+        if graded or method != "kto":
             return [row]
         return [
             {"prompt": row["prompt"], "completion": row[key], "label": label}

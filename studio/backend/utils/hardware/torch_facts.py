@@ -62,39 +62,70 @@ def unloaded_torch() -> Optional[Any]:
     )
 
 
+_TORCH_SAYS = """
+def torch_says():
+    import json, torch
+    cuda, xpu = torch.cuda.is_available(), getattr(torch, "xpu", None)
+    print("TORCH " + json.dumps([torch.__version__, cuda, torch.cuda.device_count() if cuda else 0, bool(xpu and xpu.is_available())]))
+    try:
+        import torch.distributed as dist
+        nccl = bool(dist.is_available() and dist.is_nccl_available())
+    except Exception:
+        nccl = None
+    print("NCCL " + json.dumps(nccl), flush = True)
+"""
 # `-c` puts the user's folder first on sys.path, where their own json.py or torch/ would win.
-_ASK_TORCH_SCRIPT = """
+_ASK_TORCH_SCRIPT = f"""
 import sys
 sys.path[:] = [entry for entry in sys.path if entry]
-import json, torch
-cuda, xpu = torch.cuda.is_available(), getattr(torch, "xpu", None)
-print("TORCH " + json.dumps([torch.__version__, cuda, torch.cuda.device_count() if cuda else 0, bool(xpu and xpu.is_available())]))
+{_TORCH_SAYS}
+torch_says()
 """
+_NCCL: Optional[bool] = None
+
+
+def helper_said_nccl() -> Optional[bool]:
+    return _NCCL
 
 
 def torch_agrees_in_a_helper(facts: Any) -> bool:
     """Import torch in a process of its own, so that the server does not keep its 150 to 500 MB."""
+    global _NCCL
+    _NCCL = None
+    count = facts.cuda.device_count()
+    try:
+        said = {}
+        for line in _ask_torch(stays = count > 1 and sys.platform == "linux").splitlines():
+            about, _, answer = line.partition(" ")
+            if about in ("TORCH", "NCCL"):
+                said[about] = json.loads(answer)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if said.get("TORCH") != [facts.__version__, count > 0, count, False]:
+        return False
+    _NCCL = said.get("NCCL")
+    return True
+
+
+def _ask_torch(stays: bool) -> str:
     from utils.child_stdio import utf8_child_env
     from utils.native_path_leases import child_env_without_native_path_secret
     from utils.subprocess_compat import windows_hidden_subprocess_kwargs
 
-    try:
-        child = subprocess.run(
-            [sys.executable, "-c", _ASK_TORCH_SCRIPT],
-            capture_output = True,
-            text = True,
-            encoding = "utf-8",
-            errors = "replace",
-            timeout = 120,
-            env = utf8_child_env(child_env_without_native_path_secret()),
-            **windows_hidden_subprocess_kwargs(),
-        )
-        answer = next(line for line in child.stdout.splitlines() if line.startswith("TORCH "))
-        said = json.loads(answer.removeprefix("TORCH "))
-    except (OSError, subprocess.TimeoutExpired, StopIteration, ValueError):
-        return False
-    count = facts.cuda.device_count()
-    return child.returncode == 0 and said == [facts.__version__, count > 0, count, False]
+    if stays:
+        from .attention_facts import torch_says_in_the_helper
+        return torch_says_in_the_helper()
+    child = subprocess.run(
+        [sys.executable, "-c", _ASK_TORCH_SCRIPT],
+        capture_output = True,
+        text = True,
+        encoding = "utf-8",
+        errors = "replace",
+        timeout = 120,
+        env = utf8_child_env(child_env_without_native_path_secret()),
+        **windows_hidden_subprocess_kwargs(),
+    )
+    return child.stdout if child.returncode == 0 else ""
 
 
 def torch_facts() -> Any:

@@ -1755,6 +1755,60 @@ def test_numeric_match_keeps_subscripts_that_are_not_a_base():
     assert _score({"type": "numeric_match"}, completions, ["7", "3", "10", "2", "2"]) == [1] * 5
 
 
+def _pmatrix(*rows, kind = "pmatrix"):
+    return rf"\begin{{{kind}}} " + r" \\ ".join(rows) + rf" \end{{{kind}}}"
+
+
+_SHEAR = r"The power is $\boxed{" + _pmatrix(r"1 & \frac{1}{2}", "0 & 1") + "}$."
+_ARRAY = r"\boxed{\left(\begin{array}{c} 4 \\ -3 \end{array}\right)}"
+_VECTOR = r"So $\mathbf{v} = \boxed{" + _pmatrix("4", "-3") + "}.$"
+
+
+@pytest.mark.parametrize(
+    "solution, reply, score",
+    [
+        (_SHEAR, rf"\boxed{{{_pmatrix('1 & .5', '0 & 1', kind = 'bmatrix')}}}", 1),
+        (_SHEAR, r"\boxed{\left[\begin{array}{cc} 1 & 1/2 \\[2mm] 0 & 1 \end{array}\right]}", 1),
+        (_SHEAR, r"It is" + "\n" + r"\[ A^2 = " + _pmatrix(r"1 & \dfrac12", "0 & 1") + r". \]", 1),
+        (_SHEAR, r"\boxed{\begin{pmatrix} 1 & 0.5 \\ 0 & 1", 1),
+        (_SHEAR, r"\boxed{\begin{pmatrix} 1 & 0.5 \\ 0 & 1 \en", 1),
+        (_SHEAR, rf"\boxed{{{_pmatrix('1 & 0', '0 & 1')}}}", 0),
+        (_SHEAR, rf"It is {_pmatrix('1 & 0', '0 & 1')}.", 0),
+        (_SHEAR, rf"\boxed{{{_pmatrix('1 & 0.5 & 0', '0 & 1 & 1')}}}", 0),
+        (_SHEAR, r"\boxed{1}", 0),
+        (_SHEAR, r"First \[ \begin{pmatrix} 1 &", 0),
+        (_SHEAR, r"With 1 we get \[ \begin", 0),
+        (_VECTOR, rf"\boxed{{{_pmatrix('4.0000001', '-3')}}}", 1),
+        (_VECTOR, r"\boxed{(4, -3)}", 1),
+        (_VECTOR, rf"\boxed{{{_pmatrix('5', '-3')}}}", 0),
+        (_VECTOR, rf"\boxed{{{_pmatrix('4 & -3')}}}", 0),
+        (_VECTOR, r"\boxed{(5, -3)}", 0),
+        (_VECTOR, r"\begin{align*} \mathbf{v} &= (4, -3)", 1),
+        (_ARRAY, r"\boxed{" + _pmatrix("4", "-3") + "}", 1),
+        (_ARRAY, r"\boxed{" + _pmatrix("5", "-3") + "}", 0),
+        (_ARRAY, r"\boxed{-3}", 0),
+    ],
+)
+def test_numeric_match_compares_every_entry_of_a_matrix(solution, reply, score):
+    assert _score({"type": "numeric_match"}, [_chat(reply)], [solution]) == [score]
+
+
+def test_numeric_match_grades_what_is_no_plain_matrix_as_before():
+    eye = _pmatrix("1 & 0", "0 & 1")
+    cases = [
+        (_SHEAR, rf"\boxed{{2 {eye}}}"),
+        (_SHEAR, rf"\boxed{{{eye}^2 = 1}}"),
+        (_VECTOR, r"$x = \boxed{4}$ and $y = \boxed{-3}$"),
+        (r"\boxed{" + _pmatrix(r"\sqrt{2}", "7") + "}", rf"\boxed{{{_pmatrix('1', '7')}}}"),
+        (r"\boxed{2 " + eye + "}", r"\boxed{" + _pmatrix("2 & 0", "0 & 1") + "}"),
+    ]
+    solutions, replies = zip(*cases)
+    spec = {"type": "numeric_match"}
+    assert _score(spec, list(replies), list(solutions)) == [1] * len(cases)
+    spec["extract"] = "last_number"
+    assert _score(spec, [rf"\boxed{{{eye}}}"], [_SHEAR]) == [1]
+
+
 def test_auto_answer_ignores_reasoning():
     draft = r"<think>Try \boxed{5}.</think>"
     completions = [
