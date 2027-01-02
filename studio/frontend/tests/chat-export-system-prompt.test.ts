@@ -29,6 +29,10 @@ import {
   createConversationMarkdownBuilder,
   createConversationMarkdownExporter,
 } from "../src/features/chat/utils/conversation-markdown-export.ts";
+import {
+  unfinishedAnswersNote,
+  withoutUnfinishedAnswers,
+} from "../src/features/chat/utils/unfinished-answers.ts";
 import { csvDocument, csvEscape, CSV_MIME } from "../src/features/chat/utils/csv-export.ts";
 import * as liveThreadHead from "../src/features/chat/utils/live-thread-head.ts";
 import { orderByParentChain } from "../src/features/chat/utils/message-order.ts";
@@ -214,6 +218,8 @@ function loadExporters(
     savedBranchHead: () => undefined,
     orderByParentChain,
     characterChatTranscript,
+    unfinishedAnswersNote,
+    withoutUnfinishedAnswers,
     numberedSourceMarks,
     withoutSourceMarks,
     unwrapPastedTextContent,

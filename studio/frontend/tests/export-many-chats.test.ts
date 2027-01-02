@@ -16,6 +16,10 @@ import {
 import { planChatItemSources } from "../src/features/chat/utils/project-source-plan.ts";
 import { runWithConcurrency } from "../src/features/chat/utils/run-with-concurrency.ts";
 import { zipFiles } from "../src/features/chat/utils/zip-files.ts";
+import {
+  unfinishedAnswersNote,
+  withoutUnfinishedAnswers,
+} from "../src/features/chat/utils/unfinished-answers.ts";
 import { readSrc } from "./helpers/kit.ts";
 import ts from "./helpers/typescript.mjs";
 
@@ -102,6 +106,8 @@ async function exportZip(
     liveThreadBranch: () => null,
     savedBranchHead: () => undefined,
     orderByParentChain: (rows: unknown) => rows,
+    unfinishedAnswersNote,
+    withoutUnfinishedAnswers,
     characterChatTranscript: () => null,
     createConversationMarkdownBuilder,
     messageToMarkdown: (msg: { content: unknown }) =>

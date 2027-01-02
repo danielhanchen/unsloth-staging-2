@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-import { type FineTuneFormat, buildFineTuneJsonl } from "@/features/chat";
+import {
+  type FineTuneFormat,
+  buildFineTuneJsonl,
+  notifyNoFineTuneChats,
+  notifyUnfinishedLeftOut,
+} from "@/features/chat";
 import { saveRecipe } from "@/features/data-recipes/data/recipes-db";
 import { createEmptyRecipePayload } from "@/features/recipe-studio";
 import { inspectSeedUpload } from "@/features/recipe-studio/api";
 import { uploadTrainingDataset } from "@/features/training/api/datasets-api";
 import { useTrainingConfigStore } from "@/features/training/stores/training-config-store";
-import { toast } from "@/lib/toast";
 
 function base64FromString(value: string): string {
   const bytes = new TextEncoder().encode(value);
@@ -23,9 +27,9 @@ function base64FromString(value: string): string {
 export async function createFineTuneRecipeFromChats(
   format: FineTuneFormat = "openai",
 ): Promise<string | null> {
-  const { lines, conversations } = await buildFineTuneJsonl(format);
+  const { lines, conversations, unfinished } = await buildFineTuneJsonl(format);
   if (conversations === 0) {
-    toast.info("No chats with a user and assistant exchange to export.");
+    notifyNoFineTuneChats({ unfinished });
     return null;
   }
 
@@ -57,15 +61,16 @@ export async function createFineTuneRecipeFromChats(
     name: `Chat fine-tuning ${dateLabel}`,
     payload,
   });
+  notifyUnfinishedLeftOut({ unfinished });
   return record.id;
 }
 
 export async function loadFineTuneDatasetInTrainTab(
   format: FineTuneFormat = "openai",
 ): Promise<boolean> {
-  const { lines, conversations } = await buildFineTuneJsonl(format);
+  const { lines, conversations, unfinished } = await buildFineTuneJsonl(format);
   if (conversations === 0) {
-    toast.info("No chats with a user and assistant exchange to export.");
+    notifyNoFineTuneChats({ unfinished });
     return false;
   }
 
@@ -78,5 +83,6 @@ export async function loadFineTuneDatasetInTrainTab(
   );
   const uploaded = await uploadTrainingDataset(file);
   useTrainingConfigStore.getState().selectLocalDataset(uploaded.stored_path);
+  notifyUnfinishedLeftOut({ unfinished });
   return true;
 }

@@ -127,6 +127,7 @@ import { orderByParentChain } from "../utils/message-order";
 import { liveThreadBranch } from "../utils/live-thread-head";
 import { unwrapPastedTextContent } from "../utils/pasted-text.ts";
 import { trainingToolPart } from "../utils/training-tool-part";
+import { unfinishedAnswersNote, withoutUnfinishedAnswers } from "../utils/unfinished-answers";
 import {
   CONVERSATION_MARKDOWN_MIME_TYPE,
   buildConversationMarkdown,
@@ -289,6 +290,8 @@ async function loadConversationMessages(
     liveBranch?: string[] | null;
     /** Training formats: a chat template must see user and assistant turns alternate. */
     alternating?: boolean;
+    /** Training formats: drops unfinished answers and adds up how many. */
+    leftOut?: LeftOut;
   } = {},
 ) {
   const {
@@ -298,6 +301,7 @@ async function loadConversationMessages(
     stored,
     liveBranch = stored ? stored.liveBranch : liveThreadBranch(threadId),
     alternating = false,
+    leftOut,
   } = options;
   const [raw, instructions] = stored
     ? [stored.raw, stored.instructions]
@@ -311,15 +315,24 @@ async function loadConversationMessages(
   }
   // preserve DB order for legacy flat threads because parent-chain traversal would reverse it
   const hasParentIds = raw.some((m) => (m as { parentId?: unknown }).parentId != null);
-  const ordered = hasParentIds
+  let ordered = hasParentIds
     ? (orderByParentChain(raw, {
         includeSiblings,
         headId: branchHeadId(threadId, liveBranch, raw),
       }) as typeof raw)
     : raw;
+  if (leftOut) {
+    const { messages, unfinished } = withoutUnfinishedAnswers(ordered);
+    leftOut.unfinished += unfinished;
+    // Instructions alone are no conversation.
+    if (unfinished > 0 && !messages.some((m) => m.role === "assistant")) return [];
+    ordered = messages;
+  }
   // A character chat never sent the chat's instructions: its prompt was built from the cards.
   return characterChatTranscript(ordered, alternating) ?? [...instructions, ...ordered];
 }
+
+type LeftOut = { unfinished: number };
 
 type StoredChat = {
   raw: MessageRecord[];
@@ -933,22 +946,40 @@ async function buildThreadContent(
   threadId: string,
   format: ConvExportFormat,
   stored?: StoredChat,
+  leftOut?: LeftOut,
 ): Promise<string | null> {
   if (format === "markdown") return storedChatMarkdown(threadId, stored);
-  const messages = await loadMessagesForFormat(threadId, format, { stored });
+  const messages = await loadMessagesForFormat(threadId, format, { stored, leftOut });
   return messages && messagesAsFormat(messages, format);
 }
 
 const loadMessagesForFormat = (
   threadId: string,
   format: ConvExportFormat,
-  from: { stored?: StoredChat; liveBranch?: string[] | null },
+  {
+    leftOut = { unfinished: 0 },
+    ...from
+  }: { stored?: StoredChat; liveBranch?: string[] | null; leftOut?: LeftOut },
 ) =>
   loadConversationMessages(threadId, {
     ...from,
+    // Every other format is a copy of the chat and keeps all of it.
+    ...(format === "jsonl-raw" || format === "sharegpt" ? { leftOut } : {}),
     includeSiblings: exportFormatIncludesSiblings(format),
     alternating: format !== "csv",
   });
+
+function notifyNothingToExport({ unfinished }: LeftOut): void {
+  toast.info(
+    unfinished > 0
+      ? `No finished answers to export (${unfinishedAnswersNote(unfinished)}).`
+      : "No exportable content.",
+  );
+}
+
+export function notifyUnfinishedLeftOut({ unfinished }: LeftOut): void {
+  if (unfinished > 0) toast.info(`${unfinishedAnswersNote(unfinished)} of the training data.`);
+}
 
 function messagesAsFormat(
   messages: MessageRecord[],
@@ -983,16 +1014,18 @@ async function exportConversation(
   format: ConvExportFormat,
   liveBranch?: string[] | null,
 ): Promise<void> {
-  const messages = await loadMessagesForFormat(threadId, format, { liveBranch });
+  const leftOut: LeftOut = { unfinished: 0 };
+  const messages = await loadMessagesForFormat(threadId, format, { liveBranch, leftOut });
   if (!messages) return;
   const content = messagesAsFormat(messages, format);
-  if (!content) { toast.info("No exportable content."); return; }
+  if (!content) { notifyNothingToExport(leftOut); return; }
   const header = csvHeader(format);
   await downloadBlob(
     header ? csvDocument([header, content]) : ndjsonBody([content]),
     `${await conversationBasename(threadId)}${format === "jsonl-messages" ? " messages" : ""}.${exportExt(format)}`,
     exportMime(format),
   );
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 function csvMessageRows(messages: MessageRecord[]): string[] {
@@ -1102,15 +1135,16 @@ export async function exportBulkConversationsMerged(
   }
 
   const parts: string[] = [];
+  const leftOut: LeftOut = { unfinished: 0 };
   const header = csvHeader(format);
   const read = readAhead(threadIds);
 
   for (const id of threadIds) {
-    const content = await buildThreadContent(id, format, await read(id));
+    const content = await buildThreadContent(id, format, await read(id), leftOut);
     if (content) parts.push(content);
   }
 
-  if (parts.length === 0) { toast.info("No exportable content."); return; }
+  if (parts.length === 0) { notifyNothingToExport(leftOut); return; }
 
   const body = header
     ? csvDocument([header, ...parts])
@@ -1123,6 +1157,7 @@ export async function exportBulkConversationsMerged(
     `${basename}.${exportExt(format)}`,
     exportMime(format),
   );
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 /** Thread titles, with compare halves named by model so the two can be told apart. */
@@ -1201,6 +1236,7 @@ export async function exportBulkConversationsSeparate(
   const ext = exportExt(format);
   const header = csvHeader(format);
   const files: Record<string, Uint8Array> = {};
+  const leftOut: LeftOut = { unfinished: 0 };
   const paths = await zipPathsByChat(threadIds, ext, known);
   const read = readAhead(threadIds);
 
@@ -1217,16 +1253,17 @@ export async function exportBulkConversationsSeparate(
           : await pdfBytes(conversation.title, body, conversation.model);
       continue;
     }
-    const content = await buildThreadContent(id, format, stored);
+    const content = await buildThreadContent(id, format, stored, leftOut);
     if (!content) continue;
     const body = header ? csvDocument([header, content]) : ndjsonBody([content]);
     files[path] = strToU8(body);
   }
 
-  if (Object.keys(files).length === 0) { toast.info("No exportable content."); return; }
+  if (Object.keys(files).length === 0) { notifyNothingToExport(leftOut); return; }
 
   const zipped = await zipFiles(files);
   await downloadBlob(zipped, `${basename}.zip`, "application/zip");
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 const SCOPE_BASENAMES = {
@@ -1437,6 +1474,7 @@ export type FineTuneExportResult = {
   conversations: number;
   skipped: number;
   mediaOnlyExchanges: number;
+  unfinished: number;
 };
 
 export type FineTuneFormat = "openai" | "sharegpt" | "alpaca";
@@ -1505,6 +1543,7 @@ export async function buildFineTuneJsonl(
   let conversations = 0;
   let skipped = 0;
   let mediaOnlyExchanges = 0;
+  let unfinished = 0;
   const read = readAhead(ids);
   for (const id of ids) {
     const { raw, instructions, liveBranch } = await read(id);
@@ -1523,9 +1562,11 @@ export async function buildFineTuneJsonl(
           headId: branchHeadId(id, liveBranch, raw),
         }) as typeof raw)
       : raw;
+    const finished = withoutUnfinishedAnswers(ordered);
+    unfinished += finished.unfinished;
     // ShareGPT and Alpaca have no shape for tool calls, so they stay text only.
     const { turns, mediaOnlyExchanges: mediaOnly } = messagesToFineTuneTurns(
-      [...instructions, ...ordered],
+      [...instructions, ...finished.messages],
       format === "openai",
     );
     const converted = turns ? turnsToFineTuneLines(turns, format) : [];
@@ -1537,17 +1578,25 @@ export async function buildFineTuneJsonl(
     conversations += 1;
     lines.push(...converted);
   }
-  return { lines, conversations, skipped, mediaOnlyExchanges };
+  return { lines, conversations, skipped, mediaOnlyExchanges, unfinished };
+}
+
+export function notifyNoFineTuneChats({ unfinished }: LeftOut): void {
+  toast.info(
+    unfinished > 0
+      ? `No chats with a finished exchange to export (${unfinishedAnswersNote(unfinished)}).`
+      : "No chats with a user and assistant exchange to export.",
+  );
 }
 
 /** Download the fine-tuning JSONL; returns the conversation count. */
 export async function exportFineTuneJsonl(
   format: FineTuneFormat = "openai",
 ): Promise<number> {
-  const { lines, conversations, skipped, mediaOnlyExchanges } =
+  const { lines, conversations, skipped, mediaOnlyExchanges, unfinished } =
     await buildFineTuneJsonl(format);
   if (conversations === 0) {
-    toast.info("No chats with a user and assistant exchange to export.");
+    notifyNoFineTuneChats({ unfinished });
     return 0;
   }
   const suffix = format === "openai" ? "" : `-${format}`;
@@ -1565,6 +1614,7 @@ export async function exportFineTuneJsonl(
       `${mediaOnlyExchanges} media-only exchange${mediaOnlyExchanges === 1 ? "" : "s"} left out`,
     );
   }
+  if (unfinished > 0) notes.push(unfinishedAnswersNote(unfinished));
   if (notes.length > 0) {
     toast.success(
       `Exported ${conversations} conversation${conversations === 1 ? "" : "s"} (${notes.join(", ")}).`,

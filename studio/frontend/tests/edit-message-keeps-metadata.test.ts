@@ -10,6 +10,7 @@ import ts from "./helpers/typescript.mjs";
 import * as claudeSteps from "../src/features/chat/claude-steps.ts";
 import * as geminiReplay from "../src/features/chat/gemini-thought-replay.ts";
 import type { MessageRecord } from "../src/features/chat/types.ts";
+import * as continuation from "../src/features/chat/utils/continuation.ts";
 import * as researchSync from "../src/features/chat/utils/research-message-sync.ts";
 import * as savedUsage from "../src/features/chat/utils/saved-context-usage.ts";
 import {
@@ -71,6 +72,8 @@ const CUSTOM = {
   contextTruncation: { dropped: 4, fits: true },
 };
 
+const EDITED_CUSTOM = { ...CUSTOM, incomplete: { reason: "length", edited: true } };
+
 const provider = ts.createSourceFile(
   "runtime-provider.tsx",
   readSrc("features/chat/runtime-provider.tsx"),
@@ -107,6 +110,7 @@ function harness(persist?: () => Promise<void>, savedRevision?: number) {
       },
       "../claude-steps": claudeSteps,
       "../gemini-thought-replay": geminiReplay,
+      "./continuation": continuation,
       "./delete-thread-message": RECORD_MODULE,
       "./research-message-sync": researchSync,
       "./saved-context-usage": savedUsage,
@@ -191,7 +195,17 @@ function withoutRevision(metadata: unknown): Record<string, unknown> {
 test("an edited reply keeps the metadata the turn was stored with", async () => {
   const record = await save("an edited reply");
 
-  assert.deepEqual(withoutRevision(record.metadata), CUSTOM);
+  assert.deepEqual(withoutRevision(record.metadata), EDITED_CUSTOM);
+});
+
+test("only a changed answer text marks a cut reply as edited", async () => {
+  const content = [{ type: "reasoning", text: "let me think" }, { type: "text", text: "the reply" }];
+  const tagged = harness().module.extractTaggedText(content);
+  const mark = async (text: string) =>
+    ((await save(text, content)).metadata as typeof CUSTOM).incomplete;
+  assert.deepEqual(await mark(tagged), { reason: "length" });
+  assert.deepEqual(await mark(tagged.replace("let me think", "hm")), { reason: "length" });
+  assert.deepEqual(await mark(`${tagged} is whole now.`), { reason: "length", edited: true });
 });
 
 test("saving a reply unchanged does not mark it revised, however the parts were stored", async () => {
@@ -299,7 +313,7 @@ test("editing clears stale Gemini continuation replay and keeps other metadata",
     },
   });
 
-  assert.deepEqual(withoutRevision(record.metadata), CUSTOM);
+  assert.deepEqual(withoutRevision(record.metadata), EDITED_CUSTOM);
   assert.equal(
     "geminiContinuationReplay" in (record.metadata as Record<string, unknown>),
     false,
@@ -536,7 +550,7 @@ async function saveOwnedReply(custom: Record<string, unknown>) {
 test("editing a generated reply drops the run's claim on the turn", async () => {
   const record = await saveOwnedReply({ ...CUSTOM, ...GENERATION_OWNERSHIP });
 
-  assert.deepEqual(withoutRevision(record.metadata), CUSTOM);
+  assert.deepEqual(withoutRevision(record.metadata), EDITED_CUSTOM);
   assert.deepEqual(
     Object.keys(GENERATION_OWNERSHIP).filter(
       (key) => key in (record.metadata as Record<string, unknown>),
@@ -556,7 +570,7 @@ test("the strip covers the backend's whole server-managed key set", async () => 
     researchRun: { id: "research-1" },
   });
 
-  assert.deepEqual(withoutRevision(record.metadata), CUSTOM);
+  assert.deepEqual(withoutRevision(record.metadata), EDITED_CUSTOM);
 });
 
 test("a reply whose only metadata was the run's claim writes only its revision", async () => {

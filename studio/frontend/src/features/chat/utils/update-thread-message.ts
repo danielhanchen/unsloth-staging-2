@@ -3,6 +3,7 @@ import { saveChatMessage } from "../api/chat-api";
 import { withoutClaudeSteps } from "../claude-steps";
 import { withoutGeminiContinuationReplay } from "../gemini-thought-replay";
 import type { MessageRecord } from "../types";
+import { readIncompleteInfo } from "./continuation";
 import { exportedItemToRecord } from "./delete-thread-message";
 import { RESEARCH_METADATA_KEYS } from "./research-message-sync";
 import { revisionOf, withMessageRevision } from "./saved-context-usage";
@@ -91,6 +92,18 @@ export function extractTaggedText(content: any): string {
     })
     .filter(Boolean)
     .join('\n\n');
+}
+
+const answerText = (content: unknown): string =>
+  extractTaggedText(
+    Array.isArray(content) ? content.filter((part) => part?.type !== "reasoning") : content,
+  );
+
+/** Training exports keep a cut answer only if its text was edited afterwards. */
+function withEditedAnswerMark<T extends { custom?: Record<string, unknown> } | undefined>(metadata: T): T {
+  const incomplete = readIncompleteInfo(metadata);
+  if (!incomplete) return metadata;
+  return { ...metadata, custom: { ...metadata?.custom, incomplete: { ...incomplete, edited: true } } } as T;
 }
 
 // Remove only the separator; trimming would eat meaningful leading whitespace.
@@ -215,6 +228,10 @@ export async function updateThreadMessage(args: {
     // Not `unchanged`: tagged text trims reasoning, dropping whitespace-only edits.
     const untouched = newText === previousText && Array.isArray(previousContent);
 
+    const metadata = answerText(finalContent) === answerText(previousContent)
+      ? m.message.metadata
+      : withEditedAnswerMark(m.message.metadata);
+
     return {
       ...m,
       message: {
@@ -222,8 +239,8 @@ export async function updateThreadMessage(args: {
         content: untouched ? previousContent : finalContent,
         metadata:
           unchanged
-            ? withoutGeminiContinuationReplay(m.message.metadata)
-            : withMessageRevision(withoutClaudeSteps(withoutGeminiContinuationReplay(m.message.metadata))),
+            ? withoutGeminiContinuationReplay(metadata)
+            : withMessageRevision(withoutClaudeSteps(withoutGeminiContinuationReplay(metadata))),
       },
     };
   }) as typeof currentExport.messages;

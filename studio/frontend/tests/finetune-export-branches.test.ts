@@ -19,6 +19,10 @@ import {
   orderByParentChain,
   resolveSavedBranchHead,
 } from "../src/features/chat/utils/message-order.ts";
+import {
+  unfinishedAnswersNote,
+  withoutUnfinishedAnswers,
+} from "../src/features/chat/utils/unfinished-answers.ts";
 import { unwrapPastedTextContent } from "../src/features/chat/utils/pasted-text.ts";
 import { readSrc } from "./helpers/kit.ts";
 
@@ -36,6 +40,7 @@ type FineTuneExport = {
   conversations: number;
   skipped: number;
   mediaOnlyExchanges: number;
+  unfinished: number;
 };
 
 const SOURCE = readSrc(
@@ -99,6 +104,8 @@ function loadBuilder(
       resolveSavedBranchHead(raw, savedHeads[id]),
     orderByParentChain,
     characterChatTranscript,
+    unfinishedAnswersNote,
+    withoutUnfinishedAnswers,
     numberedSourceMarks,
     withoutSourceMarks,
     unwrapPastedTextContent,
@@ -449,4 +456,132 @@ test("chat fine-tune data keeps a prompt with text and an attached image", async
     { role: "assistant", content: "A white pixel." },
   ]);
   assert.equal(result.mediaOnlyExchanges, 0);
+});
+
+const flowerChat = (cut: Record<string, unknown>) => {
+  const chat = storedMessages([
+    ["u1", null, "user", "Name a fruit."],
+    ["a1", "u1", "assistant", "Pear."],
+    ["u2", "a1", "user", "Name a flower."],
+    ["a2", "u2", "assistant", "A sunfl"],
+    ["u3", "a2", "user", "What is 2+2?"],
+    ["a3", "u3", "assistant", "4"],
+  ]);
+  Object.assign(chat[3], cut);
+  return chat;
+};
+
+const withoutFlower = [
+  { role: "user", content: "Name a fruit." },
+  { role: "assistant", content: "Pear." },
+  { role: "user", content: "What is 2+2?" },
+  { role: "assistant", content: "4" },
+];
+
+for (const [name, metadata] of Object.entries({
+  "the user stopped": { incomplete: { reason: "cancelled" } },
+  "hit Max Tokens": { generationStatus: "completed", incomplete: { reason: "length" } },
+  "filled the context window": { incomplete: { reason: "context_window" } },
+  "hit the account's token limit": { incomplete: { reason: "token_limit" } },
+  "repeated itself": { incomplete: { reason: "repeating" } },
+  "came back empty": { incomplete: { reason: "empty" } },
+  "failed": { generationStatus: "failed", incomplete: { reason: "interrupted" } },
+  "is still being written": { serverManaged: true, generationStatus: "running" },
+  "was finished by the server after the tab closed, so the saved text is only its start": {
+    generationRunId: "g", serverManaged: true, generationStatus: "completed", generationSettled: false,
+  },
+  "is a stopped research run": { researchRunId: "r", researchStatus: "cancelled" },
+})) {
+  test(`chat fine-tune data leaves out an answer that ${name}, with its question`, async () => {
+    for (const content of [
+      "A sunfl",
+      "",
+      [{ type: "reasoning", text: "Let me think" }],
+      [
+        { type: "text", text: "Let me look." },
+        { type: "tool-call", toolCallId: "c1", toolName: "search", args: {}, result: "Rose" },
+        { type: "tool-call", toolCallId: "c2", toolName: "search", args: {} },
+      ],
+    ]) {
+      const build = loadBuilder({ chat: flowerChat({ content, metadata }) });
+      const result = await build("openai");
+      assert.deepEqual(JSON.parse(result.lines[0]), { messages: withoutFlower });
+      assert.equal(result.unfinished, 1);
+      assert.deepEqual(
+        JSON.parse((await build("sharegpt")).lines[0]).conversations.map((t: { value: string }) => t.value),
+        withoutFlower.map((t) => t.content),
+      );
+      assert.deepEqual(
+        [...(await build("alpaca")).lines].map((line) => JSON.parse(line).output),
+        ["Pear.", "4"],
+      );
+    }
+  });
+}
+
+test("chat fine-tune data keeps an answer that only may have ended early or has an unknown mark", async () => {
+  const plain = await loadBuilder({ chat: flowerChat({}) })("openai");
+  for (const metadata of [
+    {},
+    { generationStatus: "completed" },
+    { incomplete: { reason: "quote_cut" } },
+    { incomplete: { reason: "from_a_newer_version" } },
+    { incomplete: { reason: "cancelled", edited: true }, revision: 1 },
+    { generationRunId: "g", serverManaged: true, generationStatus: "completed", generationSettled: true },
+    { researchRunId: "r", researchStatus: "completed" },
+  ]) {
+    const result = await loadBuilder({ chat: flowerChat({ metadata }) })("openai");
+    assert.deepEqual([...result.lines], [...plain.lines]);
+    assert.equal(result.unfinished, 0);
+  }
+});
+
+test("chat fine-tune data leaves out a stopped answer whose text was edited away or only moved in the chat", async () => {
+  for (const cut of [
+    { content: [{ type: "text", text: " " }], metadata: { incomplete: { reason: "cancelled", edited: true }, revision: 1 } },
+    { content: "A sunfl", metadata: { incomplete: { reason: "cancelled" }, revision: 1 } },
+  ]) {
+    const result = await loadBuilder({ chat: flowerChat(cut) })("openai");
+    assert.deepEqual(JSON.parse(result.lines[0]), { messages: withoutFlower });
+    assert.equal(result.unfinished, 1);
+  }
+});
+
+test("chat fine-tune data keeps an answer that Resume finished after a stop", async () => {
+  const chat = flowerChat({ metadata: { incomplete: { reason: "cancelled" } } });
+  // Resume writes a sibling of the stopped answer; the chat goes on from there.
+  chat.splice(4, 0, { ...chat[3], id: "a2-resumed", createdAt: 4.5, content: "A sunflower.", metadata: {} } as StoredMessage);
+  chat[5].parentId = "a2-resumed";
+  const finished = flowerChat({ content: "A sunflower." });
+  const expected = [...(await loadBuilder({ chat: finished })("openai")).lines];
+  const result = await loadBuilder({ chat })("openai");
+  assert.deepEqual([...result.lines], expected);
+  assert.equal(result.unfinished, 0);
+  // Chats saved before messages had parents list both answers in a row.
+  const flat = chat.map((message) => ({ ...message, parentId: null }));
+  assert.deepEqual([...(await loadBuilder({ chat: flat })("openai")).lines], expected);
+});
+
+test("an answer that was continued and cut again is left out once per cut, until it is finished", async () => {
+  const chat = flowerChat({ metadata: { incomplete: { reason: "length" } } });
+  const again = { ...chat[3], id: "a2-again", createdAt: 4.5, content: "A sunflower is", metadata: { incomplete: { reason: "length" } } } as StoredMessage;
+  chat.splice(4, 0, again);
+  chat[5].parentId = "a2-again";
+  const result = await loadBuilder({ chat })("openai");
+  assert.deepEqual(JSON.parse(result.lines[0]), { messages: withoutFlower });
+  assert.equal(result.unfinished, 1);
+  const flat = chat.map((message) => ({ ...message, parentId: null }));
+  const old = await loadBuilder({ chat: flat })("openai");
+  assert.deepEqual(JSON.parse(old.lines[0]), { messages: withoutFlower });
+  assert.equal(old.unfinished, 2);
+});
+
+test("a chat with only unfinished answers is skipped and counted", async () => {
+  const result = await loadBuilder({
+    cut: flowerChat({ metadata: { incomplete: { reason: "length" } } }).slice(2, 4)
+      .map((message, index) => (index === 0 ? { ...message, parentId: null } : message)),
+  })("openai");
+  assert.deepEqual([...result.lines], []);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.unfinished, 1);
 });

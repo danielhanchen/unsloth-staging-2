@@ -207,6 +207,21 @@ test("a restored reply still advances the other window's edit revision", () => {
   assert.equal(messages[0].message.metadata.custom.revision, 2);
 });
 
+test("another window takes over that a stopped reply was edited", () => {
+  const runtime = assistantRuntime("assistant-1", "Blue is a col");
+  const message = {
+    ...runtime,
+    metadata: { ...runtime.metadata, custom: { incomplete: { reason: "cancelled" } } },
+  };
+  const incomplete = { reason: "cancelled", edited: true };
+  const { messages } = reconcileOrdinarySavedMessagesInExport(
+    { messages: [{ parentId: "user-1", message }] },
+    [{ ...storedAssistant("assistant-1", "Blue is a color."), metadata: { incomplete, revision: 1 } }],
+    { editingMessageId: null },
+  );
+  assert.deepEqual(messages[0].message.metadata.custom, { incomplete, revision: 1 });
+});
+
 test("a saved edit drops the previous Gemini continuation replay", () => {
   const runtime = assistantRuntime("assistant-1", "Blue is a color. Violet is another.");
   const message = {

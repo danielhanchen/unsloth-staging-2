@@ -16,6 +16,10 @@ import {
   exportFormatIncludesSiblings,
   ndjsonBody,
 } from "../src/features/chat/utils/ndjson.ts";
+import {
+  unfinishedAnswersNote,
+  withoutUnfinishedAnswers,
+} from "../src/features/chat/utils/unfinished-answers.ts";
 import { readSrc } from "./helpers/kit.ts";
 
 type StoredMessage = {
@@ -72,6 +76,7 @@ function loadExporters(
   downloads: string[] = [],
   onRead: () => void = () => {},
   names: string[] = [],
+  toasts: string[] = [],
 ) {
   const javascript = ts.transpileModule(
     [
@@ -95,7 +100,7 @@ function loadExporters(
   ).outputText;
   const context = {
     exports: {},
-    toast: { info: () => {} },
+    toast: { info: (text: string) => toasts.push(text) },
     listStoredChatMessages: async () => {
       onRead();
       return stored;
@@ -106,6 +111,8 @@ function loadExporters(
     savedBranchHead: () => undefined,
     orderByParentChain,
     characterChatTranscript,
+    unfinishedAnswersNote,
+    withoutUnfinishedAnswers,
     exportFormatIncludesSiblings,
     ndjsonBody,
     csvDocument,
@@ -311,3 +318,41 @@ for (const [format, single, name, roles] of [
     );
   });
 }
+
+const stopped = storedMessages([
+  ["u1", null, "user", "Name a fruit."],
+  ["a1", "u1", "assistant", "Pear."],
+  ["u2", "a1", "user", "Name a flower."],
+  ["a2", "u2", "assistant", "A sunfl"],
+]);
+Object.assign(stopped[3], { metadata: { incomplete: { reason: "cancelled" } } });
+
+test("Training and ShareGPT JSONL leave out a stopped answer, every other export keeps it", async () => {
+  for (const [format, single, trains] of [
+    ["jsonl-raw", "exportConversationRawJsonl", true],
+    ["sharegpt", "exportConversationShareGPT", true],
+    ["jsonl-messages", "exportConversationMessagesJsonl", false],
+    ["csv", "exportConversationCsv", false],
+  ] as const) {
+    const downloads: string[] = [];
+    const toasts: string[] = [];
+    const exporters = loadExporters(stopped, downloads, undefined, [], toasts);
+    await exporters[single]("thread");
+    const bulk = await exporters.buildThreadContent("thread", format);
+    for (const body of [downloads[0], bulk]) {
+      assert.match(body ?? "", /Pear/);
+      assert.equal(/flower|sunfl/.test(body ?? ""), !trains, format);
+    }
+    assert.deepEqual(toasts, trains ? ["1 unfinished answer left out of the training data."] : []);
+  }
+});
+
+test("a chat with nothing but a stopped answer says why there is no file", async () => {
+  const downloads: string[] = [];
+  const toasts: string[] = [];
+  const only = [{ ...stopped[2], parentId: null }, stopped[3]];
+  const exporters = loadExporters(only, downloads, undefined, [], toasts);
+  await exporters.exportConversationRawJsonl("thread");
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(toasts, ["No finished answers to export (1 unfinished answer left out)."]);
+});

@@ -161,7 +161,7 @@ export function reconcileOrdinarySavedMessagesInExport(
     const nextCustom = {
       ...custom,
       ...statistics,
-      ...(statusChanged && { incomplete: incomplete ?? undefined }),
+      ...((statusChanged || incomplete?.edited) && { incomplete: incomplete ?? undefined }),
       ...(edited && { revision: storedRevision }),
       ...(edited && savedSteps !== undefined && { claudeSteps: savedSteps, claudeParent: stored.metadata?.claudeParent }),
       ...(edited && savedReplay !== undefined && { geminiContinuationReplay: savedReplay }),

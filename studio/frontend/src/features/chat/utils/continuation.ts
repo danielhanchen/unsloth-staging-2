@@ -40,6 +40,8 @@ export type IncompleteReason =
 
 export type IncompleteInfo = {
   reason: IncompleteReason;
+  /** The user rewrote the text after it was cut. */
+  edited?: true;
 };
 
 export function hasRenderableContent(
@@ -96,13 +98,16 @@ export function isProviderReportedReason(
 export function readIncompleteInfo(metadata: unknown): IncompleteInfo | null {
   const custom = (metadata as { custom?: Record<string, unknown> } | undefined)
     ?.custom;
-  const incomplete = custom?.incomplete as { reason?: unknown } | undefined;
+  const incomplete = custom?.incomplete as { reason?: unknown; edited?: unknown } | undefined;
   const reason = incomplete?.reason;
   if (
     typeof reason === "string" &&
     (INCOMPLETE_REASONS as readonly string[]).includes(reason)
   ) {
-    return { reason: reason as IncompleteReason };
+    return {
+      reason: reason as IncompleteReason,
+      ...(incomplete?.edited === true && { edited: true as const }),
+    };
   }
   return null;
 }
