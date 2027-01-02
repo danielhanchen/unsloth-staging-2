@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:tools@15.0.0;
+
+/// Invoke the tools of an owned conversation through its normal execution path.
+interface tool-invocation {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:sessions/session-control@17.0.0.{session};
+    use mimir:json/types@1.0.0.{json-value};
+    use mimir:agent/agent-types@8.0.0.{tool-result, tool-definition};
+    use mimir:presentation/types@4.0.0.{tool-row-style, subagent-run-presentation};
+    variant update {
+        progress(string),
+        stdout(list<u8>),
+        stderr(list<u8>),
+        /// Worker state; settles from the call's result unless that sets its own run. Text fields are single lines.
+        run(subagent-run-presentation),
+    }
+
+    resource snapshot {
+        %list: func() -> list<tool-definition>;
+        invoke: async func(name: string, input: json-value) -> result<tool-result, string>;
+    }
+    resource predecessor {
+        invoke: async func(input: json-value) -> result<tool-result, string>;
+    }
+    report: func(context: borrow<call-context>, update: update) -> result<_, string>;
+    /// One non-blank line each, in characters: title 120, key 64, label 60, item 80 at most.
+    style-row: func(context: borrow<call-context>, style: tool-row-style) -> result<_, string>;
+
+    acquire: async func(context: borrow<call-context>, target: option<borrow<session>>) -> result<snapshot, string>;
+    pinned-predecessor: func(context: borrow<call-context>) -> result<option<predecessor>, string>;
+}

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:input@2.0.0;
+
+interface types {
+    record image { media-type: string, data: list<u8> }
+    /// A half-open UTF-8 byte range in the input text.
+    record text-range { start: u64, end: u64 }
+    record skill-selection {
+        name: string,
+        path: option<string>,
+        visible-text: string,
+        text-range: option<text-range>,
+    }
+    /// Selects subagent context; never launches a child or grants permissions.
+    record subagent-selection {
+        name: string,
+        text-range: text-range,
+    }
+    enum reference-kind { file, directory }
+    record file-selection {
+        path: string,
+        kind: reference-kind,
+        text-range: text-range,
+    }
+    record input {
+        text: string,
+        references: list<file-selection>,
+        images: list<image>,
+        skills: list<skill-selection>,
+        subagent-mentions: list<subagent-selection>,
+    }
+    enum delivery { start, follow-up }
+}
