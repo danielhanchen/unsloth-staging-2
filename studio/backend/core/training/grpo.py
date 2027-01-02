@@ -1269,6 +1269,62 @@ def _infinity_sign(text: str, is_reference: bool) -> Optional[int]:
     return (-1 if found[1] else 1) if found else None
 
 
+_MATRIX_KIND = _re.compile(r"[bBp]?(?:small)?matrix|array")
+_MATRIX_ROW = _re.compile(r"\\\\(?:\s*\[[^\[\]]*\])?")
+_MATRIX_ENTRY = _re.compile(_COORDINATE)
+_MATRIX_FACTOR = _re.compile(
+    r"(?:[\d)}\]^+/·×-]|(?<!\*)\*|(?<![A-Za-z])[A-Za-z]|\\(?:cdot|times|pi))\s*(?:\\left\s*)?[(\[]?\s*$"
+)
+
+
+def _matrix(text: str) -> tuple[str, Optional[list[list[float]]], str, bool]:
+    before, _, rest = text.rpartition("\\begin")
+    kind, named, rest = rest.partition("}")
+    body, closed, after = rest.partition("\\end")
+    if not _MATRIX_KIND.fullmatch(kind.strip("{ ")):
+        return before, None, after, bool(named)
+    if len(body) > 2048:
+        return before, None, after, bool(closed)
+    if not closed:
+        body = _re.sub(r"(?<!\\)\\(?:en?)?$", "", body)
+    if "array" in kind:
+        body = body.partition("}")[2]
+    rows = _MATRIX_ROW.split(_plain_math(body).replace("\N{MINUS SIGN}", "-").strip())
+    cells = [[cell.strip() for cell in row.split("&")] for row in rows if row.strip()]
+    if not cells or not all(_MATRIX_ENTRY.fullmatch(cell) for row in cells for cell in row):
+        return before, None, after, bool(closed)
+    numbers = [[parse_number("".join(cell.split())) for cell in row] for row in cells]
+    if None in sum(numbers, []):
+        return before, None, after, bool(closed)
+    return before, numbers, after.partition("}")[2], bool(closed)
+
+
+def _matrix_match(reference: str, text: str, completion: Any, tolerance: float) -> Optional[bool]:
+    before, want, after, closed = _matrix(_without_math_marks(reference.strip(" .\n")))
+    layout = (r"\left", r"\right", "(", ")", "[", "]")
+    for mark in layout:
+        before, after = before.replace(mark, ""), after.replace(mark, "")
+    if not want or before.strip() or after.strip() or not closed or sum(map(len, want)) < 2:
+        return None
+    if "\\begin" in text:
+        before, got, after, closed = _matrix(text)
+        if got is None:
+            return None if closed else False
+        if "^" in after or any(map(str.isdecimal, after)) or _MATRIX_FACTOR.search(before[-64:]):
+            return None
+        return len(got) == len(want) and all(
+            _all_close(row, values, tolerance) for row, values in zip(got, want)
+        )
+    values = sum(want, [])
+    if 1 in (len(want), len(want[0])):
+        found = _coordinates(text, False)
+        if found and len(found) == len(values):
+            return _all_close(found, values, tolerance)
+    # One number is no matrix, unless other boxes hold the other entries.
+    alone = _MATRIX_ENTRY.fullmatch(_without_math_marks(text.strip(" .\n")))
+    return False if alone and _completion_text(completion).count("\\boxed{") < 2 else None
+
+
 def _numeric_match(spec: dict) -> Callable:
     mode = spec.get("extract") or "auto"
     tolerance = float(spec.get("tolerance", DEFAULT_TOLERANCE) or 0.0)
@@ -1294,6 +1350,11 @@ def _numeric_match(spec: dict) -> Callable:
             if same is not None:
                 scores.append(1.0 if same else 0.0)
                 continue
+            if mode != "last_number" and "\\begin" in reference:
+                same = _matrix_match(reference, text, completion, tolerance)
+                if same is not None:
+                    scores.append(1.0 if same else 0.0)
+                    continue
             pair = _coordinates(reference, True) if mode != "last_number" else None
             if pair is not None:
                 found = _coordinates(text, False) or []
