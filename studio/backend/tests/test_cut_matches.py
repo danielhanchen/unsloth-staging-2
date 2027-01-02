@@ -423,3 +423,126 @@ def test_lines_that_make_way_for_the_matches_are_still_found():
         tools._REQUEST_TEXT.reset(token)
     assert [out.count(code) for code in ("1111", "2222", "3333")] == [1, 1, 1]
     assert len(out.split("\n\n... (truncated")[0]) <= 4000
+
+
+def _client(names):
+    return "".join(
+        f"def {name}(item):\n    for attempt in range(3):\n        reply = get(item, attempt)\n\n"
+        f"        if reply.ok:\n            return reply\n    sleep({1000 + n})\n"
+        f'    raise TimeoutError("{name}")\n\n\n'
+        for n, name in enumerate(names)
+    )
+
+
+@pytest.mark.parametrize("limit", [4000, 8000, 16000])
+def test_a_function_is_shown_whole_wherever_the_cut_goes_through_it(limit):
+    colors = "red blue pale dark teal gray pink gold lime navy rust jade".split()
+    names = [f"{c}_{a}" for c in colors for a in ("load", "send", "check", "open", "close")]
+    names += [f"{name}_all" for name in names]
+    text = _client(names)
+    for n, name in enumerate(names):
+        token = tools._REQUEST_TEXT.set(f"In client.py, how long does {name} sleep?")
+        try:
+            out = tools._truncate(text, limit, show_end = True)
+        finally:
+            tools._REQUEST_TEXT.reset(token)
+        assert f"sleep({1000 + n})" in out, name
+        assert len(out.split("\n\n... (truncated")[0]) <= limit
+
+
+def test_a_path_with_the_words_of_a_name_does_not_hide_the_name():
+    shown = "src/red/load.py:3:def blue_send(item):\n"
+    hidden = "src/teal/send.py:8:def pale_open(item):\n\nsrc/blue/open.py:61:def red_load(item):\n"
+    found = cut_matches.hidden_lines(hidden, 2, shown, "Where is red_load defined?", 300)
+    assert found == "src/blue/open.py:61:def red_load(item):"
+
+
+@pytest.mark.parametrize("own", ["a/b.py:61:", "C:\\a\\b.py:61:", "61:", "61-", "    61\t"])
+def test_a_line_with_its_own_number_gets_no_second_one(own):
+    def found(lead):
+        hidden = f"\n\n{lead}def red_load(item):\n"
+        return cut_matches.hidden_lines(hidden, 7, "", "Where is red_load defined?", 300)
+
+    assert found(own) == f"{own}def red_load(item):"
+    assert found("    ").startswith("[line 9]") and found("x: 61 ").startswith("[line 9]")
+    assert found("2027-01-02 12:00:00 ").startswith("[line 9]")
+    assert found("12:34:56 INFO ").startswith("[line 9]")
+
+
+def test_enclosing_pass_two_match_does_not_truncate_best_match():
+    hidden = (
+        "class Client:\n"
+        "    x = 1\n\n"
+        "    def red_load(item):\n"
+        "        for attempt in range(3):\n"
+        "            reply = get(item, attempt)\n"
+        "            if reply.ok:\n"
+        "                return reply\n"
+        "        sleep(1050)\n"
+        '        raise TimeoutError("timed out")\n'
+    )
+    shown = "def red_open(item):\n    pass\ndef blue_load(item):\n    pass\n"
+    for budget in (240, 300, 350, 400):
+        out = cut_matches.hidden_lines(
+            hidden, 10, shown, "In client.py, how long does red_load sleep?", budget
+        )
+        assert "sleep(1050)" in out, budget
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+def test_broken_tail_with_blank_lines_and_nested_indent_does_not_hide_function(nl):
+    colors = "red blue pale dark teal gray pink gold lime navy rust jade".split()
+    names = [f"{c}_{a}" for c in colors for a in ("load", "send", "check", "open", "close")]
+    names += [f"{name}_all" for name in names]
+    text = "".join(
+        f"def {name}(item):{nl}    sleep({1000 + n}){nl}    for attempt in range(3):{nl}"
+        f"        reply = get(item, attempt){nl}{nl}"
+        f"        if reply.ok:{nl}            return reply{nl}"
+        f'    raise TimeoutError("{name}"){nl}{nl}{nl}'
+        for n, name in enumerate(names)
+    )
+    for limit in (4000, 8000, 16000):
+        cut_end = len(text) - limit // 4
+        for n, name in enumerate(names):
+            pos = text.index(f"def {name}(")
+            if abs(pos - cut_end) > 600:
+                continue
+            token = tools._REQUEST_TEXT.set(f"In client.py, how long does {name} sleep?")
+            try:
+                out = tools._truncate(text, limit, show_end = True)
+            finally:
+                tools._REQUEST_TEXT.reset(token)
+            assert f"sleep({1000 + n})" in out, (nl, limit, name)
+
+
+def test_cut_block_finds_outer_and_multiline_function_headers():
+    code = (
+        "def filler_a(item):\n    for attempt in range(3):\n        pass\n    sleep(1)\n    return 1\n\n"
+        * 40
+        + "def target_fn(\n    item,\n    retry=3,\n):\n"
+        + "    for attempt in range(retry):\n"
+        + "        x = fetch(item)\n"
+        + "        if x:\n"
+        + "            return x\n"
+        + "    sleep(9876)\n"
+        + "    return None\n\n"
+        + "def filler_z(item):\n    sleep(2)\n    return 2\n\n" * 80
+    )
+    req = "After 3 attempts, how long does target_fn sleep?"
+    for lim in range(4400, 5200, 10):
+        token = tools._REQUEST_TEXT.set(req)
+        try:
+            out = tools._truncate(code, lim, show_end = True)
+        finally:
+            tools._REQUEST_TEXT.reset(token)
+        assert "sleep(9876)" in out, lim
+
+
+def test_named_identifier_does_not_leak_into_other_request_items():
+    shown = "The north crane was built by Harlan and Sons in 1920.\n\n" + "Plain filler. " * 60
+    page = shown + "\n\nThe harbour cranes were painted blue.\n\nThe function red_load returns 42."
+    cols = cut_matches._best(
+        page, len(shown), "Who built the north crane, and what does red_load return?"
+    )
+    assert cols[0] == []
+    assert [p[2] for p in cols[1]] == ["The function red_load returns 42."]
