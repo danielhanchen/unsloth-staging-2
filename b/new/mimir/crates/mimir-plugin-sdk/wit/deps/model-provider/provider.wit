@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+/// Callback identity is carried by a resource rather than a string dispatch key.
+interface provider-handlers {
+    resource provider { constructor(); }
+}
+
+interface provider-catalog {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:model/model-runtime@5.0.0.{model};
+
+    use mimir:agent/agent-types@8.0.0.{reasoning-effort};
+    use mimir:json/types@1.0.0.{json-value};
+
+    enum native-api-format {
+        anthropic-messages,
+        openai-chat-completions,
+        openai-responses,
+        google-generative-ai,
+    }
+
+    record native-header {
+        name: string,
+        value: string,
+    }
+
+    /// No value disables the effort; omitted efforts keep the transport's standard label.
+    record native-thinking-level {
+        effort: reasoning-effort,
+        value: option<string>,
+    }
+
+    record native-model {
+        descriptor: model,
+        api-model-id: option<string>,
+        thinking-levels: list<native-thinking-level>,
+        thinking-toggle: bool,
+        headers: list<native-header>,
+        body-params: json-value,
+    }
+
+    record native-cache-hints {
+        enabled: bool,
+        prompt-cache-key: bool,
+        session-id: bool,
+        system-cache-control: bool,
+        local-cache-prompt: bool,
+        prompt-cache-breakpoint: bool,
+    }
+
+    /// `api-key-env` names a host environment variable; it never carries the secret.
+    record native-provider {
+        name: string,
+        api-format: native-api-format,
+        base-url: string,
+        api-key-env: option<string>,
+        headers: list<native-header>,
+        /// Omit to use the native API format's defaults; `enabled: false` disables automatic cache hints.
+        cache-hints: option<native-cache-hints>,
+        models: list<native-model>,
+    }
+
+    /// Retain to keep the provider discoverable; replacements keep the stable provider ID.
+    resource registration {
+        /// Atomically replace a callback provider's complete model snapshot.
+        replace-models: async func(models: list<model>) -> result<_, string>;
+        /// In-flight requests keep their admitted transport and model snapshot.
+        replace-native: async func(provider: native-provider) -> result<_, string>;
+        /// Cancels admitted calls and awaits cleanup; cancelling this wait leaves cleanup running.
+        close: async func(context: borrow<call-context>) -> result<_, string>;
+    }
+
+    add: async func(provider-id: string, models: list<model>) -> result<registration, string>;
+    add-native: async func(provider-id: string, provider: native-provider) -> result<registration, string>;
+}
+
+/// Stream EOF is not success; `completion` is the sole terminal outcome.
+interface provider-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:agent/agent-types@8.0.0.{model-request, model-stream-event};
+    use mimir:model/model-runtime@5.0.0.{outcome};
+    use provider-handlers.{provider};
+
+    record invocation {
+        workspace-id: string,
+        session-id: option<string>,
+        conversation-revision: option<u64>,
+        operation-id: string,
+    }
+
+    record response {
+        events: stream<model-stream-event>,
+        completion: future<outcome>,
+    }
+
+    get-provider: func() -> provider;
+    infer: async func(handler: borrow<provider>, context: borrow<call-context>, invocation: invocation, request: model-request) -> result<response, string>;
+}

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:compat-commands@2.0.0;
+interface host-api { register: func(id: u64) -> result<_, string>; }
+interface callback { execute: func(tail: list<u8>) -> result<string, string>; }

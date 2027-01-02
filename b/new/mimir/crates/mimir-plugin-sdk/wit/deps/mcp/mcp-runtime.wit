@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+/// Connections, OAuth and credentials remain host-owned.
+interface mcp-runtime {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:json/types@1.0.0.{json-value};
+
+    record capabilities {
+        tools: bool,
+        resources: bool,
+        resource-subscriptions: bool,
+        prompts: bool,
+        completion: bool,
+        logging: bool,
+    }
+
+    record server {
+        name: string,
+        connected: bool,
+        capabilities: option<capabilities>,
+    }
+
+    variant response {
+        tools(json-value),
+        tool(json-value),
+        resources(json-value),
+        resource-templates(json-value),
+        resource-result(json-value),
+        subscribed,
+        unsubscribed,
+        prompts(json-value),
+        prompt(json-value),
+        direct(json-value),
+    }
+
+    variant terminal {
+        complete(response),
+        cancelled,
+        deadline,
+        failed(string),
+    }
+
+    record progress {
+        progress: f64,
+        total: option<f64>,
+        message: option<string>,
+    }
+
+    resource operation { cancel: func(); }
+    record pending-operation {
+        operation: operation,
+        progress: stream<progress>,
+        completion: future<terminal>,
+    }
+
+    servers: func() -> list<server>;
+    list-tools: func(context: borrow<call-context>, server: string, cursor: option<string>) -> result<pending-operation, string>;
+    call-tool: func(context: borrow<call-context>, server: string, name: string, arguments: json-value) -> result<pending-operation, string>;
+    list-resources: func(context: borrow<call-context>, server: string, cursor: option<string>) -> result<pending-operation, string>;
+    list-resource-templates: func(context: borrow<call-context>, server: string, cursor: option<string>) -> result<pending-operation, string>;
+    read-resource: func(context: borrow<call-context>, server: string, uri: string) -> result<pending-operation, string>;
+    subscribe-resource: func(context: borrow<call-context>, server: string, uri: string) -> result<pending-operation, string>;
+    unsubscribe-resource: func(context: borrow<call-context>, server: string, uri: string) -> result<pending-operation, string>;
+    list-prompts: func(context: borrow<call-context>, server: string, cursor: option<string>) -> result<pending-operation, string>;
+    get-prompt: func(context: borrow<call-context>, server: string, name: string, arguments: json-value) -> result<pending-operation, string>;
+    direct-call: func(context: borrow<call-context>, server: string, method: string, parameters: json-value) -> result<pending-operation, string>;
+}

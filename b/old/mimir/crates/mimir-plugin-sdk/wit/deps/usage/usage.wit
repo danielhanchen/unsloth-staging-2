@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+interface aggregate-usage {
+    enum scope { current-root, global }
+    record query-request {
+        scope: scope,
+        /// Omit for all-time totals. Daily buckets are returned only for bounded ranges.
+        start-date: option<string>,
+        end-date: string,
+        as-of: string,
+        timezone-offset-minutes: s16,
+    }
+    record totals {
+        input-tokens: u64,
+        output-tokens: u64,
+        reasoning-tokens: u64,
+        cache-read-tokens: u64,
+        cache-write-tokens: u64,
+        requests: u64,
+        sessions: u64,
+        active-days: u64,
+    }
+    record model-usage { provider: string, model: string, totals: totals }
+    record daily-usage { date: string, tokens: u64, requests: u64 }
+    record snapshot {
+        totals: totals,
+        models: list<model-usage>,
+        daily: list<daily-usage>,
+    }
+
+    /// Returns bounded aggregates only. The host checks the calling plugin's grant every time.
+    query: async func(request: query-request) -> result<snapshot, string>;
+}
