@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:tool-catalog@6.0.0;
+
+interface tool-catalog {
+    use mimir:json/types@1.0.0.{json-value};
+    use mimir:presentation/types@4.0.0.{tool-presentation};
+    use mimir:agent/agent-handlers@8.0.0.{agent-interceptor};
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    enum permission-level { none, read-only, write, execute }
+    record descriptor {
+        name: string,
+        summary: string,
+        usage: string,
+        input-schema: json-value,
+        examples: list<string>,
+        recovery: string,
+        permission-level: permission-level,
+        presentation: tool-presentation,
+    }
+    record contribution {
+        callback: agent-interceptor,
+        descriptor: descriptor,
+        /// Exact generation to take over; omitting it adds a vacant name.
+        expected-generation: option<u64>,
+        pin-predecessor: bool,
+    }
+    record inspection { generation: u64 }
+    inspect: func(name: string) -> option<inspection>;
+
+    /// One atomically published, activation-owned set of tool generations.
+    resource registration {
+        generations: func() -> list<u64>;
+        /// A rejected replacement leaves the previous set live.
+        replace: func(contributions: list<contribution>) -> result<registration, string>;
+        /// Closes admission and waits for calls pinned to these generations.
+        close: async func(context: borrow<call-context>) -> result<_, string>;
+    }
+    publish: func(contributions: list<contribution>) -> result<registration, string>;
+
+    resource suppression {
+        close: async func(context: borrow<call-context>) -> result<_, string>;
+    }
+    suppress: func(name: string) -> result<suppression, string>;
+}

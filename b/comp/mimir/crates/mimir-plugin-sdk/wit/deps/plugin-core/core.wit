@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:plugin-core@3.0.0;
+
+interface plugin-runtime {
+    enum frontend { tui, headless }
+    record operation {
+        frontend: frontend,
+        /// Absent in a runtime activation or service; a runtime Human Command gets the session that accepted it.
+        session-id: option<string>,
+        workspace-id: string,
+        operation-id: string,
+        deadline-remaining-ms: option<u64>,
+        cancelled: bool,
+    }
+    enum severity { info, warning, error }
+    /// A plugin activates without these and reactivates when one appears or goes away.
+    enum capability {
+        tui,
+        tool-catalog,
+        agent-runtime,
+        model-runtime,
+        provider-catalog,
+        mcp-runtime,
+        prompt-context,
+        human-commands,
+        usage-query,
+    }
+    configuration: func() -> string;
+    capabilities: func() -> list<capability>;
+    resource call-context {
+        snapshot: func() -> result<operation, string>;
+        is-cancelled: func() -> bool;
+        /// Async callbacks must stop their work and return when this completes.
+        cancelled: async func();
+        emit-diagnostic: func(severity: severity, code: string, message: string) -> result<_, string>;
+    }
+}
+
+interface lifecycle {
+    use plugin-runtime.{call-context};
+    activate: async func(context: borrow<call-context>);
+}

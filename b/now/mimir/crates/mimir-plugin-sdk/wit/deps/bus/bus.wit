@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:bus@1.0.0;
+
+/// Manifest `[services]`: `requires` needs a provider to activate; consumers reactivate with their provider.
+interface bus {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:json/types@1.0.0.{json-value};
+
+    /// Fails if undeclared or without a provider.
+    call: async func(context: borrow<call-context>, service: string, method: string, input: json-value) -> result<json-value, string>;
+}
+
+interface bus-provider {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use mimir:json/types@1.0.0.{json-value};
+
+    handle: async func(context: borrow<call-context>, service: string, method: string, input: json-value) -> result<json-value, string>;
+}

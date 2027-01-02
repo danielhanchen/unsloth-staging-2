@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+/// Mimir assigns run identity, resolves capabilities, persists work, and normalizes terminal outcomes.
+interface agent-runtime {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    enum background-hint { either, prefer-foreground, prefer-background }
+    enum isolation { shared-workspace, isolated-workspace }
+
+    record requirements {
+        tools: list<string>,
+        skills: list<string>,
+        mcp-servers: list<string>,
+        trusted-project: bool,
+    }
+
+    record profile {
+        name: string,
+        description: string,
+        instructions: string,
+        allowed-tools: option<list<string>>,
+        denied-tools: list<string>,
+        mcp-servers: list<string>,
+        model-class: option<string>,
+        reasoning-level: option<string>,
+        timeout-seconds: option<u64>,
+        skills: list<string>,
+        background: background-hint,
+        isolation: isolation,
+        requirements: requirements,
+    }
+
+    record brief {
+        objective: string,
+        scope: option<string>,
+        known-findings: list<string>,
+        constraints: list<string>,
+        acceptance-criteria: list<string>,
+        verification: list<string>,
+    }
+
+    record start-request {
+        profile: string,
+        brief: brief,
+        description: string,
+        background: bool,
+        model: option<string>,
+        reasoning-level: option<string>,
+    }
+
+    record continuation {
+        brief: brief,
+        description: string,
+        background: bool,
+    }
+
+    enum run-status { queued, running, completed, failed, deadline, cancelled, interrupted }
+
+    record observation {
+        run-id: string,
+        attempt: u32,
+        profile: string,
+        description: string,
+        status: run-status,
+        background: bool,
+        turns: u32,
+        tool-uses: u32,
+        tokens: u64,
+        activity: string,
+    }
+
+    record usage {
+        input-tokens: u64,
+        output-tokens: u64,
+        reasoning-tokens: u64,
+        cache-read-tokens: u64,
+        cache-write-tokens: u64,
+        total-tokens: u64,
+    }
+
+    record outcome {
+        run-id: string,
+        status: run-status,
+        output: option<string>,
+        error: option<string>,
+        changed-files: list<string>,
+        usage: usage,
+    }
+
+    resource run {
+        id: func() -> string;
+        observe: func() -> result<observation, string>;
+        continue-run: func(context: borrow<call-context>, request: continuation) -> result<_, string>;
+        /// `attempt` is the one `observe` returned; if it has changed, reassess rather than blindly retrying.
+        steer: func(attempt: u32, message: string) -> result<_, string>;
+        cancel: func() -> result<_, string>;
+        /// Wait cancellation leaves the run alive; cancel or drop stops its work.
+        wait: async func() -> result<outcome, string>;
+    }
+
+    /// Counts are observations, not reservations; capacity may be consumed before start.
+    record capacity-snapshot {
+        max-concurrent: u64,
+        running: u64,
+        queued: u64,
+    }
+    capacity: func(context: borrow<call-context>) -> result<capacity-snapshot, string>;
+
+    contribute-profile: func(profile: profile) -> result<_, string>;
+    start: func(context: borrow<call-context>, request: start-request) -> result<run, string>;
+}
