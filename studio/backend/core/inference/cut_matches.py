@@ -174,6 +174,25 @@ def _under(text: str, start: int, end: int, room: int) -> int:
     return end
 
 
+def cut_block(text: str, cut: int, request: str, chars: int) -> int:
+    """Where the nearest block that text[:cut] breaks off and the request names starts, at most chars back, else cut."""
+    after = next((line for line in text[cut : cut + chars].split("\n") if line.strip()), "")
+    indent = len(after) - len(after.lstrip())
+    terms_of = _Terms().of
+    asked = set(terms_of(_URL.sub(" ", request)[:_REQUEST_CHARS])) if indent else ()
+    at = cut
+    while asked and indent and at > max(0, cut - chars):
+        start = text.rfind("\n", 0, at - 1) + 1
+        line = text[start:at]
+        own = len(line) - len(line.lstrip())
+        if line.strip() and own < indent:
+            indent = own
+            if start >= cut - chars and not asked.isdisjoint(terms_of(line)):
+                return start
+        at = start
+    return cut
+
+
 def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) -> str:
     """Lines of the hidden text, numbered from first, that hold a word or word pair of the request the shown text lacks."""
     if chars < _LEAST_CHARS or len(hidden) > _SCAN_CHARS:
@@ -201,16 +220,31 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
         or [place for place in column if place[1].startswith("##") and tells(place[1])]
         for column in _best(hidden, 0, request)
     ]
-    quotes = _joined(hidden, _picked(hidden, columns, chars))
-    left = chars - sum(len(quote) + 20 for _, quote in quotes)
+    # What names the most of it goes first, with the lines under it; what stands in those needs no quote.
+    most = []
+    for column in columns:
+        named = [len(new & held(passage)) for _, _, passage in column]
+        best, end = [], 0
+        for place, count in sorted(zip(column, named)):
+            if count == max(named) and place[0] >= end:
+                best.append(place)
+                end = _under(hidden, place[0], place[0] + len(place[2]), chars)
+        most.append(sorted(best, key = column.index))
+    left, found = chars, {}
+    for part in (most, columns):
+        part = [[x for x in column if not any(a <= x[0] < b for a, (b, _) in found.items())] for column in part]
+        quotes = _joined(hidden, _picked(hidden, part, left))
+        left -= sum(len(quote) + 20 for _, quote in quotes)
+        for at, quote in quotes:
+            end = at + len(_headed(quote)[1])
+            if hidden.startswith(quote, at):
+                end = _under(hidden, at, end, len(quote) + left)
+                left -= end - at - len(quote)
+                quote = hidden[at:end]
+            found[at] = (end, quote)
     lines, seen = [], 0
-    for at, quote in quotes:
-        if at < seen:
-            continue
-        start, seen = at, at + len(_headed(quote)[1])
-        if hidden.startswith(quote, at):
-            seen = _under(hidden, at, seen, len(quote) + left)
-            left -= seen - at - len(quote)
-            quote = hidden[start:seen]
-        lines.append(f"[line {first + hidden.count(chr(10), 0, at)}] {quote}")
+    for at, (end, quote) in sorted(found.items()):
+        if at >= seen:
+            lines.append(f"[line {first + hidden.count(chr(10), 0, at)}] {quote}")
+            seen = end
     return "\n".join(lines)
