@@ -1575,3 +1575,70 @@ def test_a_hub_that_sends_the_whole_file_or_trickles_does_not_hold_a_pick(monkey
         stop.set()
         server.shutdown()
         server.server_close()
+
+
+def test_the_hub_page_offers_a_video_file_that_the_loader_takes(hub_header, monkeypatch):
+    import json
+
+    import huggingface_hub
+
+    from hub.routes.inventory import get_checkpoint_page
+
+    def parse(self, repo_id, filename, **_kw):
+        raw = hub_header.files[(repo_id, filename)].read_bytes()
+        header = json.loads(raw[8 : 8 + int.from_bytes(raw[:8], "little")])
+        meta = header.pop("__metadata__", None)
+        tensors = {
+            k: types.SimpleNamespace(shape = v["shape"], dtype = v["dtype"]) for k, v in header.items()
+        }
+        return types.SimpleNamespace(tensors = tensors, metadata = meta)
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "parse_safetensors_file_metadata", parse)
+    page = lambda repo, name: get_checkpoint_page(repo, name, None, False, "u")
+    repo, wan = (
+        "someone/FastClips",
+        {
+            "patch_embedding.weight": torch.zeros(1536, 16, 1, 2, 2),
+            "blocks.0.self_attn.q.weight": torch.zeros(4, 4),
+            "head.head.weight": torch.zeros(4, 4),
+        },
+    )
+    hub_header.add(repo, "fast_8step.safetensors", "int8_tensorwise")
+    hub_header.add(repo, "packed.safetensors", "nvfp4")
+    hub_header.add(repo, "wan.safetensors", None, wan)
+    assert page(repo, "fast_8step.safetensors") == "video"
+    assert page(repo, "packed.safetensors") is None and page(repo, "wan.safetensors") is None
+    hub_header.add("Comfy-Org/MiniMax-H3", "minimax_h3_fl2va_fp8.safetensors", "nvfp4")
+    assert page("Comfy-Org/MiniMax-H3", "minimax_h3_fl2va_fp8.safetensors") is None
+    assert hub_header.asked == []
+    prefixed = {
+        "model.diffusion_model.patch_embedding.weight": torch.zeros(1536, 16, 1, 2, 2),
+        "model.diffusion_model.blocks.0.self_attn.q.weight": torch.zeros(4, 4, dtype = torch.int8),
+        "model.diffusion_model.blocks.0.self_attn.q.weight_scale": torch.ones(1),
+        "blocks.0.self_attn.q.comfy_quant": torch.zeros(2, dtype = torch.uint8),
+        "model.diffusion_model.head.head.weight": torch.zeros(4, 4),
+    }
+    hub_header.add("someone/Wan2.1-T2V-1.3B", "wan2.1_t2v_1.3B_int8.safetensors", None, prefixed)
+    assert page("someone/Wan2.1-T2V-1.3B", "wan2.1_t2v_1.3B_int8.safetensors") == "video"
+    ovi = {"video_model.patch_embedding.weight": torch.zeros(4, 4), "audio_model.w": torch.zeros(4)}
+    hub_header.add(repo, "pair.safetensors", None, ovi)
+    assert page(repo, "pair.safetensors") is None
+    assert page("someone/wan-packed", "TI2V/Ovi/Wan2_2-5B-Ovi_960x960.safetensors") is None
+
+    from core.inference.prequant_safetensors import UNSLOTH_FORMAT_KEY, UNSLOTH_METADATA_KEY
+
+    hosted = types.SimpleNamespace(
+        tensors = {
+            k: types.SimpleNamespace(shape = list(v.shape), dtype = "F8_E4M3") for k, v in wan.items()
+        },
+        metadata = {
+            UNSLOTH_FORMAT_KEY: "1",
+            UNSLOTH_METADATA_KEY: json.dumps(
+                {"base_model_id": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "scheme": "fp8"}
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        huggingface_hub.HfApi, "parse_safetensors_file_metadata", lambda *_a, **_k: hosted
+    )
+    assert page("someone/Wan2.1-T2V-1.3B", "wan2.1_t2v_1.3B_fp8.safetensors") is None

@@ -36,6 +36,12 @@ GGUFS = {
 }
 
 
+def _hub_meta(version):
+    shapes = shared._header_shapes(version)
+    tensors = {k: types.SimpleNamespace(shape = v, dtype = "BF16") for k, v in shapes.items()}
+    return types.SimpleNamespace(tensors = tensors, metadata = None)
+
+
 @pytest.mark.parametrize(
     "picked, files, second",
     [
@@ -87,10 +93,9 @@ def test_a_second_file_is_not_offered_and_says_which_one_to_pick(monkeypatch, tm
     assert not _offer_loose_checkpoint(fallback_uncond)
     gguf = shared._header_file(tmp_path / "ideogram4_uncond-Q4_0.gguf", "4")
     assert cc._ideogram_gguf_task(gguf) == cc._UNSUPPORTED_DIFFUSION_TASK
-    info = shared.dc.classify_tensors(shared._header_shapes("4"))
     monkeypatch.setattr(evidence, "_HEADER_VERDICTS", {})
-    monkeypatch.setattr(evidence, "_read_hub_header", lambda *a, **k: info)
-    assert not evidence.hub_checkpoint_loads_as_sdxl("someone/Ideogram-4", path.name, None)
+    monkeypatch.setattr(evidence, "_hub_metadata", lambda *a, **k: _hub_meta("4"))
+    assert evidence.hub_checkpoint_page("someone/Ideogram-4", path.name, None) is None
     from core.inference.llama_cpp import LlamaCppBackend
 
     assert not LlamaCppBackend._ambiguous_image_arch_is_pickable(str(gguf), "someone/Ideogram-4")
@@ -643,12 +648,12 @@ def test_declared_gguf_bytes_and_ideogram46_uncond_invariance(monkeypatch, tmp_p
 
     g46 = shared._header_file(tmp_path / "ideogram4_6_uncond-Q4_0.gguf", "4.6")
     assert cc._ideogram_gguf_task(g46) == "text-to-image"
-    info46 = shared.dc.classify_tensors(shared._header_shapes("4.6"))
     monkeypatch.setattr(evidence, "_HEADER_VERDICTS", {})
-    monkeypatch.setattr(evidence, "_read_hub_header", lambda *a, **k: info46)
-    assert evidence.hub_checkpoint_loads_as_sdxl(
+    monkeypatch.setattr(evidence, "_hub_metadata", lambda *a, **k: _hub_meta("4.6"))
+    page = evidence.hub_checkpoint_page(
         "someone/Ideogram-4.6", "ideogram4_6_uncond.safetensors", None
     )
+    assert page == "images"
 
 
 def test_ideogram4_second_scan_forwards_plain_fp8(tmp_path):

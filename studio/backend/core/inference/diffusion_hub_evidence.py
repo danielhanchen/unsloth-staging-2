@@ -108,15 +108,21 @@ def _read_hub_header(
     hf_token: Any,
     revision: Optional[str] = None,
 ) -> Any:
-    from huggingface_hub import HfApi
+    return _classified(_hub_metadata(repo_id, filename, hf_token, revision))
 
-    from .diffusion_content import classify_tensors
+
+def _hub_metadata(
+    repo_id: str,
+    filename: str,
+    hf_token: Any,
+    revision: Optional[str] = None,
+) -> Any:
+    from huggingface_hub import HfApi
 
     from hub.utils.hf_tokens import normalize_token
 
-    token = normalize_token(hf_token)
     meta = HfApi().parse_safetensors_file_metadata(
-        repo_id, filename, token = token, revision = revision
+        repo_id, filename, token = normalize_token(hf_token), revision = revision
     )
     if revision is None:
         from .diffusion_compat import remember_safetensors_header
@@ -127,6 +133,36 @@ def _read_hub_header(
         remember_safetensors_header(
             repo_id, filename, hf_token, tensors, getattr(meta, "metadata", None) or {}
         )
+    return meta
+
+
+def _quantization_is_refused(meta: Any, filename: str = "") -> bool:
+    from .diffusion_comfy_quant import (
+        _SCALE_SUFFIXES,
+        FP8_FORMATS,
+        QUANT_METADATA_KEY,
+        foreign_quant_error,
+        legacy_marker_key,
+        without_container_prefix,
+    )
+
+    keys = set(meta.tensors)
+    if foreign_quant_error(keys, filename, meta.metadata) is not None:
+        return True
+    if QUANT_METADATA_KEY in (meta.metadata or {}) or legacy_marker_key(keys) is not None:
+        return False
+    scaled = {k[: -len(s)] for k in keys for s in _SCALE_SUFFIXES if k.endswith(s)}
+    return any(
+        name + ".weight" in keys
+        and name + ".comfy_quant" not in keys
+        and without_container_prefix(name) + ".comfy_quant" not in keys
+        and getattr(meta.tensors[name + ".weight"], "dtype", None) not in FP8_FORMATS.values()
+        for name in scaled
+    )
+
+
+def _classified(meta: Any) -> Any:
+    from .diffusion_content import classify_tensors
     shapes = {name: list(info.shape) for name, info in meta.tensors.items()}
     return classify_tensors(shapes, meta.metadata)
 
@@ -235,19 +271,59 @@ def _remember(
         verdicts[_key(repo_id, filename)] = (time.monotonic(), family)
 
 
-def hub_checkpoint_loads_as_sdxl(
+def hub_checkpoint_page(
     repo_id: str,
     filename: str,
     hf_token: Any,
     revision: Optional[str] = None,
-) -> bool:
-    """The loader's own verdict also applies, so name-vetoed variants (inpaint, edit) are not offered."""
-    from .diffusion_content import PAGE_IMAGE, ROLE_DIT, SAME_ARCH_VARIANTS
+) -> Optional[str]:
+    """The page the loader accepts this file for, or None; its own checks decide, not the header alone."""
+    from .diffusion_content import PAGE_IMAGE, PAGE_VIDEO, ROLE_DIT
+    from .diffusion_families import detect_family_for_pick
+    from .video_families import unsupported_video_checkpoint_reason
+
+    if unsupported_video_checkpoint_reason(
+        repo_id, *filename.split("/")
+    ) and not detect_family_for_pick(repo_id, filename, None):
+        return None
+    meta = _hub_metadata(repo_id, filename, hf_token, revision)
+    info = _classified(meta)
+    if _quantization_is_refused(meta, filename):
+        return None
+    if info.role != ROLE_DIT or not info.family:
+        return None
+    if info.page == PAGE_IMAGE and _loads_as_image(repo_id, filename, info):
+        return "images"
+    if info.page == PAGE_VIDEO and _loads_as_video(repo_id, filename, info, meta):
+        return "video"
+    return None
+
+
+def _loads_as_video(repo_id: str, filename: str, info: Any, meta: Any) -> bool:
+    from .diffusion_content import SAME_ARCH_VARIANTS
+    from .video import get_video_backend
+
+    if info.family == "minimax-h3":
+        header = {
+            name: {"dtype": str(getattr(entry, "dtype", "")), "shape": entry.shape}
+            for name, entry in meta.tensors.items()
+        }
+        if info.layout != "comfy" or not _h3_header_loads(header):
+            return False
+        _remember(repo_id, filename, "minimax-h3", _VIDEO_VERDICTS)
+    try:
+        fam = get_video_backend().validate_load_request(
+            repo_id, gguf_filename = filename, model_kind = "single_file", planning = True
+        )
+    except ValueError:
+        return False
+    return fam.name in SAME_ARCH_VARIANTS.get(info.family, frozenset({info.family}))
+
+
+def _loads_as_image(repo_id: str, filename: str, info: Any) -> bool:
+    from .diffusion_content import SAME_ARCH_VARIANTS
     from .diffusion_families import IDEOGRAM_VERSIONS, detect_family_for_pick
 
-    info = _read_hub_header(repo_id, filename, hf_token, revision)
-    if info.role != ROLE_DIT or not info.family or info.page != PAGE_IMAGE:
-        return False
     whole = _dit_family(info)
     if whole:
         _remember(repo_id, filename, whole)
@@ -313,6 +389,9 @@ def cached_video_family(repo_id: Optional[str], filename: Optional[str]) -> Opti
     return _verdict(_key(str(repo_id), str(filename)), _VIDEO_VERDICTS)[1]
 
 
+_H3_LOAD_DTYPES = frozenset({"I8", "F8_E4M3", "F8_E5M2", "BF16", "F16", "F32"})
+
+
 def _has_block_scaled_fp8(header: dict) -> bool:
     """MXFP8 stores the same type as FP8, with a scale per block instead of one per row or tensor."""
     import math
@@ -323,10 +402,15 @@ def _has_block_scaled_fp8(header: dict) -> bool:
             scale = header.get(layer + ".weight_scale") or header.get(layer + ".scale_weight")
             if scale and (
                 scale["dtype"] in ("U8", "F8_E8M0")
-                or math.prod(scale["shape"]) not in (1, entry["shape"][0])
+                or math.prod(scale["shape"]) not in (1, *entry["shape"][:1])
             ):
                 return True
     return False
+
+
+def _h3_header_loads(header: dict) -> bool:
+    stored = {entry["dtype"] for name, entry in header.items() if name.endswith(".weight")}
+    return bool(stored) and stored <= _H3_LOAD_DTYPES and not _has_block_scaled_fp8(header)
 
 
 def _h3_denoiser_family(raw: bytes) -> Optional[str]:
@@ -343,12 +427,7 @@ def _h3_denoiser_family(raw: bytes) -> Optional[str]:
     info = classify_tensors({name: list(entry["shape"]) for name, entry in header.items()}, meta)
     if info.role != ROLE_DIT or info.family != "minimax-h3" or info.layout != "comfy":
         return None
-    # The quantization marks are tensor data, which is not read here; the stored types tell the same.
-    stored = {entry["dtype"] for name, entry in header.items() if name.endswith(".weight")}
-    loads = {"I8", "F8_E4M3", "F8_E5M2", "BF16", "F16", "F32"}
-    if not stored or not stored <= loads or _has_block_scaled_fp8(header):
-        return None
-    return info.family
+    return info.family if _h3_header_loads(header) else None
 
 
 def prefetch_video_pick(
