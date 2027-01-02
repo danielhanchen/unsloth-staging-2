@@ -136,7 +136,7 @@ class ToolTask:
                 self.ring_chars -= len(self.ring.popleft())
         if forward is not None:
             try:
-                forward(text)
+                forward(text.replace("\r", "\n"))
             except Exception:  # noqa: BLE001 - an observer must never kill the tool
                 logger.debug("background task forward raised", exc_info = True)
         elif self.state != "foreground":
@@ -779,7 +779,7 @@ def _wait_for(
                 chunk = "".join(reversed(picked))[-fresh:]
                 streamed += len(chunk)
                 try:
-                    output_callback(_ANSI_RE.sub("", chunk))
+                    output_callback(_ANSI_RE.sub("", chunk).replace("\r", "\n"))
                 except Exception:  # noqa: BLE001
                     pass
     return time.monotonic() - start
