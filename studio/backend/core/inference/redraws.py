@@ -8,7 +8,13 @@ _STYLE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
 _ERASE = re.compile(r"\x1b\[[02]?K")
 _WORD = re.compile(r"[^\W\d_]{4,}")
 _PROGRESS = re.compile(
-    r"\d\s*%|(?<![\d/])\d+/\d+(?![\d/])|\[\d+:\d\d|--:--|\d+:\d\d:\d\d\s+\d+:\d\d:\d\d"
+    r"\d\s*%"
+    r"|(?<![\d/.])\d+(?:\.\d+)?/\d+(?:\.\d+)?(?![\d/.])"
+    r"|\[\d+:\d\d|--:--|\d+:\d\d:\d\d\s+\d+:\d\d:\d\d"
+    r"|\d+(?:\.\d+)?\s*(?:it/s|s/it|[kMGTP]?i?[Bb](?:its?)?/s)\b"
+    r"|time=\d+:\d\d:\d\d"
+    r"|[█▓▒░━╸═]"
+    r"|[\|[][=#]{2,}[>=#]"
 )
 
 
@@ -20,11 +26,13 @@ def _redraws(new: str, old: str) -> bool:
     old_plain = _plain(old)
     if not old_plain.strip():
         return True
-    words = _WORD.findall(old_plain)
-    if not words and not _PROGRESS.search(old_plain):
+    if not _PROGRESS.search(old_plain):
         return False
     new_plain = _plain(new)
-    return not new_plain.strip() or _WORD.findall(new_plain) == words
+    if not new_plain.strip():
+        return True
+    words = _WORD.findall(old_plain)
+    return _WORD.findall(new_plain) == words and (bool(words) or bool(_PROGRESS.search(new_plain)))
 
 
 def settled(text: str) -> str:

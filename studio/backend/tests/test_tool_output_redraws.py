@@ -124,10 +124,18 @@ def test_nested_bars_and_lines_written_between():
         "2024/01/02,3\r2024/01/03,4\r",
         "first line\rsecond line\rthird line",
         "Loading weights 5%\rError: out of memory\n",
+        "region,day,revenue\rEurope,0,100\rEurope,1,101\rEurope,2,102\r",
+        "10/100\r0.4173\n",
     ],
 )
 def test_lines_that_differ_are_all_kept(text):
     assert settled(text).split() == text.split()
+
+
+def test_cr_delimited_records_without_progress_markers_are_not_discarded():
+    csv_cr = "region,day,revenue\r" + "".join(f"Europe,{i},{100 + i}\r" for i in range(200))
+    res = tools._without_redraws(csv_cr, None, None, (0, 0))
+    assert res == csv_cr.replace("\r", "\n") and "Each progress bar" not in res
 
 
 def test_text_without_redraws_is_the_same():
@@ -159,6 +167,13 @@ def test_ansi_codes_cursor_up_and_curl_meter_collapse():
     )
     rows = [line for line in settled(curl).splitlines() if line.strip()]
     assert len(rows) == 2 and "49 50.0M" in rows[1]
+    ffmpeg = "".join(
+        f"\rframe={i:4d} fps= 49 size= 1280kB time=00:00:{i:02d}.16 bitrate=1285.4kbits/s speed=1.64x"
+        for i in range(1, 50)
+    )
+    assert settled(ffmpeg).strip().startswith("frame=  49 ")
+    wget = "".join(f"\r[=====>   ] {i * 100} 12KB/s eta 0m {59 - i:02d}s" for i in range(1, 50))
+    assert settled(wget).strip().startswith("[=====>   ] 4900 ")
 
 
 def test_cleared_bar_and_split_crlf_boundary(workdir):
