@@ -61,5 +61,5 @@ def test_any_other_command_goes_on_in_the_saved_output(run, command):
 
 
 def test_a_file_with_progress_bars_goes_on_in_the_saved_output(run, tmp_path):
-    (tmp_path / "train.log").write_bytes(b"step 1\rstep 2\rstep 3\n" * 600)
-    assert tools._SPILL_DIR in _next(run("sed -n '1,500p' train.log"))
+    (tmp_path / "train.log").write_bytes(b"step 1\rstep 2\rstep 3\n" * 6000)
+    assert tools._SPILL_DIR in _next(run("sed -n '1,5000p' train.log"))
