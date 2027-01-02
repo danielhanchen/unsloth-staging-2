@@ -20,6 +20,8 @@ logger = get_logger(__name__)
 _installed = False
 _ORIGINAL_ENCODE = None
 _install_lock = threading.Lock()
+_waiting: dict = {}
+_waiting_lock = threading.RLock()
 
 
 def _token_for_url(path: str, token_per_repo_id: Optional[dict]) -> Any:
@@ -293,6 +295,15 @@ def _ffmpeg_on_path() -> bool:
 
 
 def ensure_audio_decoding() -> bool:
+    try:
+        return _ensure_audio_decoding()
+    finally:
+        with _waiting_lock:
+            if _waiting:
+                _unwrap_waiting()
+
+
+def _ensure_audio_decoding() -> bool:
     global _installed
     try:
         from datasets import config
@@ -329,7 +340,8 @@ def ensure_audio_decoding() -> bool:
     with _install_lock:
         if _installed:
             return True
-        _ORIGINAL_ENCODE = Audio.encode_example
+        encode = Audio.encode_example
+        _ORIGINAL_ENCODE = getattr(encode, "_original", encode)
         # Behind the same account check as the decoder it replaces.
         from utils.security.dataset_media import guard_decoder
 
@@ -338,3 +350,59 @@ def ensure_audio_decoding() -> bool:
         _installed = True
     logger.info("torchcodec is unusable; decoding dataset audio with soundfile and PyAV")
     return True
+
+
+def ensure_audio_decoding_at_first_use() -> None:
+    """ensure_audio_decoding, but only once a clip is read: torchcodec brings torch, which would stay in the server."""
+    try:
+        from datasets import config
+        from datasets.features import Audio, Video
+    except ImportError:
+        return
+    with _waiting_lock:
+        if _installed or "torch" in sys.modules or not hasattr(config, "TORCHCODEC_AVAILABLE"):
+            ensure_audio_decoding()
+            return
+        for feature in (Audio, Video):
+            for name in ("encode_example", "decode_example"):
+                if (feature, name) not in _waiting:
+                    method = getattr(feature, name)
+                    stand_in = _stand_in(method)
+                    _waiting[feature, name] = stand_in, method
+                    setattr(feature, name, stand_in)
+
+
+def _wraps(fn, target) -> bool:
+    seen = set()
+    while fn is not None and id(fn) not in seen:
+        if fn is target:
+            return True
+        seen.add(id(fn))
+        fn = getattr(fn, "__wrapped__", None)
+    return False
+
+
+def _stand_in(method):
+    @functools.wraps(method)
+    def first(self, *args, **kwargs):
+        with _waiting_lock:
+            if _waiting:
+                ensure_audio_decoding()
+        return first.use(self, *args, **kwargs)
+
+    first.use = method
+    first._original = method
+    return first
+
+
+def _unwrap_waiting() -> None:
+    for key, (stand_in, method) in _waiting.items():
+        now = getattr(*key)
+        if now is stand_in:
+            stand_in.use = method
+            setattr(*key, method)
+        elif _wraps(now, stand_in):
+            stand_in.use = method
+        else:
+            stand_in.use = now
+    _waiting.clear()

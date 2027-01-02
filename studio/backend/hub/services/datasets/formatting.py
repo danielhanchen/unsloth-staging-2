@@ -57,7 +57,7 @@ from hub.utils.paths import (
     resolve_dataset_path,
 )
 from hub.utils.hf_tokens import cached_read_refused, recording_a_request_token_fetch
-from utils.datasets.audio_decode import ensure_audio_decoding
+from utils.datasets.audio_decode import ensure_audio_decoding_at_first_use
 from utils.image_files import has_transparency
 from utils.paths.path_utils import drop_shadowed_appledouble_names, names_own_place
 from utils.upright import turn_upright
@@ -682,7 +682,7 @@ def load_preview_slice(
     from itertools import islice
 
     # An audio column decodes on the first preview row, so this precedes every tier.
-    ensure_audio_decoding()
+    ensure_audio_decoding_at_first_use()
 
     try:
         dataset_path = resolve_dataset_path(request.dataset_name)

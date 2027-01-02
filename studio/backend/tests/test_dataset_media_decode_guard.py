@@ -31,7 +31,7 @@ def _png(color) -> bytes:
 def guarded(monkeypatch, tmp_path):
     monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path / "studio"))
     monkeypatch.setattr(policy, "installation_is_multi_user", lambda: True)
-    monkeypatch.setattr(formatting, "ensure_audio_decoding", lambda: True)
+    monkeypatch.setattr(formatting, "ensure_audio_decoding_at_first_use", lambda: None)
     cache = tmp_path / "hub-cache"
     cache.mkdir()
     monkeypatch.setattr(hf_cache_settings, "active_hf_hub_cache", lambda: str(cache))
