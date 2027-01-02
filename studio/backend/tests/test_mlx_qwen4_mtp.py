@@ -460,7 +460,22 @@ def test_engine_mtp_load_peak_stays_near_the_plain_load(monkeypatch, wide_pack):
     ons = [load("auto") for _ in range(3)]
     assert {kind for _, kind in offs} == {None} and {kind for _, kind in ons} == {"mtp"}
     off, on = min(peak for peak, _ in offs), min(peak for peak, _ in ons)
-    assert on <= 1.25 * off, (ons, offs)
+    rows, state = [], {}
+    def mark(name, real):
+        def run(*a, **k):
+            state["before_" + name] = (mx.get_peak_memory(), mx.get_active_memory(), mx.get_cache_memory())
+            try: return real(*a, **k)
+            finally: state["after_" + name] = (mx.get_peak_memory(), mx.get_active_memory(), mx.get_cache_memory())
+        return run
+    monkeypatch.setattr(MI, "_mlx_warm_inference", mark("warm", MI._mlx_warm_inference))
+    monkeypatch.setattr(mlx_memory, "_drafter_sizing", mark("size", mlx_memory._drafter_sizing))
+    monkeypatch.setattr(MI.MLXInferenceBackend, "_warm_resident_batch", mark("batch", MI.MLXInferenceBackend._warm_resident_batch))
+    for turn in range(10):
+        for mode in ("off", "auto"):
+            state.clear(); base = mx.get_active_memory(); peak = load(mode)[0]
+            rows.append(f"ROW {turn} {mode} base {base/2**20:.1f} peak {peak/2**20:.1f} " + " ".join(f"{k}={'/'.join(format(x/2**20,'.1f') for x in v)}" for k, v in state.items()))
+    size = sum(f.stat().st_size for f in wide_pack.glob("*.safetensors")) / 2**20
+    pytest.fail(f"CKPT {size:.1f} MiB\n" + "\n".join(rows), pytrace = False)
 
 
 def test_mtp_quantization_entries_are_drafter_relative():
