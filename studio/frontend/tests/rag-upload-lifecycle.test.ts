@@ -304,6 +304,232 @@ test("an ended event stream keeps the file indexing until the job completes", as
   }
 });
 
+for (const late of ["event", "job answer"]) {
+  test(`a file the list has as finished is not shown as indexing again by a late ${late}`, async () => {
+    const progress = deferred<void>();
+    const end = deferred<void>();
+    let listed: RagDocument[] = [];
+    const running = { id: "job", documentId: "doc", status: "running", progress: 0.4 } as IndexJob;
+    let reads = 0;
+    let over = false;
+    const app = harness({
+      list: async () => listed,
+      events: async function* () {
+        if (late !== "event") return;
+        await progress.promise;
+        yield { type: "progress", progress: 0.4, stage: "captioning" };
+        await end.promise;
+        yield { type: "complete", num_chunks: 2 } as JobEvent;
+      },
+      getJob: async () => {
+        reads += 1;
+        if (reads === 2) await progress.promise;
+        return over ? { ...running, status: "completed", numChunks: 2 } : running;
+      },
+    });
+    try {
+      app.render();
+      await flush();
+      await app.render().upload([report()]);
+      await flush();
+      assert.equal(app.render().hasIndexing, true);
+      listed = [row({ id: "doc", status: "completed", numChunks: 2 })];
+      await app.render().refresh({ quiet: true });
+      assert.equal(app.render().documents[0]?.status, "completed");
+      progress.resolve();
+      await flush();
+      assert.equal(app.render().documents[0]?.status, "completed");
+      assert.equal(app.render().hasIndexing, false);
+      end.resolve();
+      await flush();
+      assert.equal(app.render().documents[0]?.status, "completed");
+    } finally {
+      over = true;
+      app.dispose();
+    }
+  });
+}
+
+test("a finished file that is read again shows its progress", async () => {
+  const end = deferred<void>();
+  const app = harness({
+    keepFailed: true,
+    scope: KB_SCOPE,
+    list: async () => [row({ id: "doc", status: "completed", numChunks: 4, unreadPages: [2] })],
+    events: async function* () {
+      yield { type: "progress", progress: 0.4, stage: "captioning" };
+      await end.promise;
+      yield { type: "complete", num_chunks: 5 } as JobEvent;
+    },
+    api: {
+      ...kbApi,
+      retryDocument: async () => ({ documentId: "doc", jobId: "job", filename: "scan.pdf" }),
+    },
+  });
+  try {
+    app.render();
+    await flush();
+    await app.render().retry("doc");
+    await flush();
+    const shown = app.render().documents[0] as RagDocument & { progress?: number };
+    assert.deepEqual([shown.status, shown.progress], ["running", 0.4]);
+    end.resolve();
+    await flush();
+    assert.equal(app.render().documents[0]?.numChunks, 5);
+  } finally {
+    app.dispose();
+  }
+});
+
+for (const finishList of ["before upload returns", "after job starts"]) {
+  test(`a completed list started before upload returns is not reopened (${finishList})`, async () => {
+    const uploadDone = deferred<{ documentId: string; jobId: string; filename: string }>();
+    const listDone = deferred<RagDocument[]>();
+    const progress = deferred<void>();
+    const end = deferred<void>();
+    let reads = 0;
+    const app = harness({
+      api: { uploadThreadDocument: () => uploadDone.promise },
+      list: async () => (++reads === 1 ? [] : listDone.promise),
+      events: async function* () {
+        await progress.promise;
+        yield { type: "progress", progress: 0.4, stage: "captioning" };
+        await end.promise;
+        yield { type: "complete", num_chunks: 2 } as JobEvent;
+      },
+    });
+    try {
+      app.render();
+      await flush();
+      const uploading = app.render().upload([report()]);
+      await flush();
+      const refreshing = app.render().refresh({ quiet: true });
+      const doneRow = [row({ id: "doc", status: "completed", numChunks: 2 })];
+      if (finishList === "before upload returns") {
+        listDone.resolve(doneRow);
+        await refreshing;
+      }
+      uploadDone.resolve({ documentId: "doc", jobId: "job", filename: "report.pdf" });
+      await uploading;
+      await flush();
+      if (finishList === "after job starts") {
+        listDone.resolve(doneRow);
+        await refreshing;
+      }
+      assert.equal(app.render().documents[0]?.status, "completed");
+      progress.resolve();
+      await flush();
+      assert.equal(app.render().documents[0]?.status, "completed");
+      assert.equal(app.render().hasIndexing, false);
+      end.resolve();
+      await flush();
+      assert.equal(app.render().documents[0]?.status, "completed");
+    } finally {
+      app.dispose();
+    }
+  });
+}
+
+test("a file the list has as failed is not shown as indexing again by a late event", async () => {
+  const progress = deferred<void>();
+  const end = deferred<void>();
+  let listed: RagDocument[] = [];
+  const app = harness({
+    keepFailed: true,
+    list: async () => listed,
+    events: async function* () {
+      await progress.promise;
+      yield { type: "progress", progress: 0.4, stage: "captioning" };
+      await end.promise;
+      yield { type: "error", error: "Invalid PDF" } as JobEvent;
+    },
+  });
+  try {
+    app.render();
+    await flush();
+    await app.render().upload([report()]);
+    await flush();
+    listed = [row({ id: "doc", status: "failed", error: "Invalid PDF" })];
+    await app.render().refresh({ quiet: true });
+    assert.equal(app.render().documents[0]?.status, "failed");
+    progress.resolve();
+    await flush();
+    assert.equal(app.render().documents[0]?.status, "failed");
+    assert.equal(app.render().hasIndexing, false);
+    end.resolve();
+    await flush();
+    assert.equal(app.render().documents[0]?.status, "failed");
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a slow running list snapshot cannot reopen a completed file", async () => {
+  const done = deferred<void>();
+  const stale = deferred<RagDocument[]>();
+  let reads = 0;
+  const app = harness({
+    events: async function* () {
+      await done.promise;
+      yield { type: "complete", num_chunks: 2 } as JobEvent;
+    },
+    list: async () => {
+      if (++reads === 1) return [];
+      if (reads === 2) return stale.promise;
+      return [row({ id: "doc", status: "completed", numChunks: 2 })];
+    },
+  });
+  try {
+    const hook = app.render();
+    await flush();
+    await hook.upload([report()]);
+    const pending = hook.refresh({ quiet: true });
+    done.resolve();
+    await flush();
+    assert.equal(app.render().documents[0]?.status, "completed");
+    stale.resolve([row({ id: "doc", status: "running", numChunks: 0 })]);
+    await pending;
+    assert.equal(app.render().documents[0]?.status, "completed");
+    assert.equal(app.render().documents[0]?.numChunks, 2);
+    assert.equal(app.render().hasIndexing, false);
+  } finally {
+    app.dispose();
+  }
+});
+
+test("a slow running list snapshot cannot bring back a cancelled upload", async () => {
+  const cancelled = deferred<void>();
+  const stale = deferred<RagDocument[]>();
+  let reads = 0;
+  const app = harness({
+    events: async function* () {
+      await cancelled.promise;
+      yield { type: "error", stage: "cancelled" } as JobEvent;
+    },
+    list: async () => {
+      if (++reads === 1) return [];
+      if (reads === 2) return stale.promise;
+      return [];
+    },
+  });
+  try {
+    const hook = app.render();
+    await flush();
+    await hook.upload([report()]);
+    const pending = hook.refresh({ quiet: true });
+    cancelled.resolve();
+    await flush();
+    assert.deepEqual(app.render().documents, []);
+    stale.resolve([row({ id: "doc", status: "running" })]);
+    await pending;
+    await flush();
+    assert.deepEqual(app.render().documents, []);
+    assert.equal(app.render().hasIndexing, false);
+  } finally {
+    app.dispose();
+  }
+});
+
 test("behind the first eight files being read, the list has the news and each file asks once", async () => {
   const running = { status: "running", progress: 0.2, stage: "parsing", error: null as string | null };
   const jobs = Array.from({ length: 30 }, () => ({ ...running }));
