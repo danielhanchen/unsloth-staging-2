@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified for Studio on 2026-12-23. The copyright above covers Unsloth's contributions only.
+
+package mimir:commands@4.0.0;
+
+/// Human Command identity is carried by the resource rather than a callback ID.
+interface command-handlers {
+    resource human-command { constructor(); }
+}
+
+interface human-commands {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    variant argument { none, optional(string) }
+
+
+    /// Admission only; this does not grant permission.
+    enum availability {
+        idle-only,
+        any,
+    }
+
+    /// Names are plugin-local; the host adds a namespace, needed only when ambiguous. Native names take priority.
+    record descriptor {
+        name: string,
+        description: string,
+        aliases: list<string>,
+        argument: argument,
+        availability: availability,
+        order: s32,
+    }
+
+    /// Retain to keep the command; drop stops admission but accepted calls finish.
+    resource registration {
+        /// Keep the name and aliases; releasing the replacement restores this one if retained.
+        replace: func(descriptor: descriptor) -> result<registration, string>;
+        /// Awaits accepted calls; cancelling the wait leaves cleanup running. A command cannot await its own closure.
+        close: async func(context: borrow<call-context>) -> result<_, string>;
+    }
+    add: func(descriptor: descriptor) -> result<registration, string>;
+}
+
+interface human-command-handler {
+    use mimir:plugin-core/plugin-runtime@3.0.0.{call-context};
+    use command-handlers.{human-command};
+    use mimir:input/types@2.0.0.{input, delivery};
+    record command-submission { input: input, delivery: delivery }
+    record command-request { name: string, tail: string }
+    variant command-outcome {
+        display(string),
+        /// The command already performed its UI or control effects.
+        handled,
+        submit(command-submission),
+    }
+    get-handler: func() -> human-command;
+    execute-command: async func(handler: borrow<human-command>, context: borrow<call-context>, request: command-request) -> result<command-outcome, string>;
+}
