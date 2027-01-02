@@ -19,7 +19,9 @@ _LEAST_CHARS = 60
 _SCAN_CHARS = 400_000
 _REQUEST_CHARS = 8000
 _MAX_ITEMS = 24
-_NUMBERED = re.compile(r"(?:\S*?[^\s:]:)?\d+[:-]|[ \t]*\d+\t")
+_NUMBERED = re.compile(
+    r"(?!\d{4}-\d{2}-\d{2}\b|\d{1,2}:\d{2}:\d{2}\b)(?:\S*?[^\s:]:)?\d+[:-]|[ \t]*\d+\t"
+)
 # src/red/load.py holds the words of red_load, not the name.
 _NAMED = re.compile(r"[^\W_]+(?:_+[^\W_]+)+")
 _ITEMS = re.compile(r"[,;\n،؛、，；。？！]|[.?!؟।](?=\s|$)|\b(?:and|or|then)\b", re.IGNORECASE)
@@ -55,13 +57,14 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
     """Per item, best first: (offset, heading, text) not wholly before begin that say more than the earlier ones."""
     request = _URL.sub(" ", request)[:_REQUEST_CHARS]
     terms_of = _Terms().of
-    asked = [terms_of(part) for part in _ITEMS.split(request)][:_MAX_ITEMS]
-    asked = [item for item in ([terms_of(request)] if len(asked) < 2 else asked) if item]
+    parts = _ITEMS.split(request)[:_MAX_ITEMS]
+    parts = [request] if len(parts) < 2 else parts
+    asked = [(terms, set(_NAMED.findall(part))) for part in parts if (terms := terms_of(part))]
     if not asked:
         return []
-    words = frozenset(term for item in asked for term in item)
-    named = set(_NAMED.findall(request)) - set(_NAMED.findall(text[:begin]))
-    pairs = {pair for item in asked for pair in zip(item, item[1:])}
+    words = frozenset(term for item, _ in asked for term in item)
+    seen_named = set(_NAMED.findall(text[:begin])) if any(n for _, n in asked) else set()
+    pairs = {pair for item, _ in asked for pair in zip(item, item[1:])}
     blocks = list(_blocks(text[: begin + _SCAN_CHARS]))
     leads = {lead for _, lead, _ in blocks}
     passages, seen = [], set()
@@ -80,8 +83,9 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
     usual = sum(length for _, length, _, _ in passages) / max(1, count) or 1
 
     columns = []
-    for item in asked:
+    for item, item_named in asked:
         terms, near = frozenset(item), frozenset(zip(item, item[1:]))
+        unseen = item_named - seen_named
         shown, further = 0.0, []
         for place, length, found, close in passages:
             flat = _K1 * (1 - _B + _B * length / usual)
@@ -97,7 +101,7 @@ def _best(text: str, begin: int, request: str) -> list[list[tuple[int, str, str]
             [
                 place
                 for score, place in nsmallest(16, further)
-                if -score > shown or not named.isdisjoint(_NAMED.findall(place[2]))
+                if -score > shown or (unseen and not unseen.isdisjoint(_NAMED.findall(place[2])))
             ]
         )
     return columns
@@ -168,76 +172,115 @@ def _label(lead: str, passage: str) -> str:
     return name if len(name) <= _NAME_CHARS else name[:_NAME_CHARS].rstrip() + "..."
 
 
-def _under(text: str, start: int, end: int, room: int) -> int:
+def _under(
+    text: str,
+    start: int,
+    end: int,
+    room: int,
+    limit: int | None = None,
+) -> int:
     """Where the lines indented under text[start:end] end: a function's body, the parts of a setting."""
+    cap = len(text) if limit is None else min(limit, len(text))
     first = text[start:end]
     indent = len(first) - len(first.lstrip())
     at = end
-    while at < len(text):
-        stop = text.find("\n", at + 1)
-        stop = len(text) if stop < 0 else stop
+    while at < cap and text[at] == "\n":
+        stop = text.find("\n", at + 1, cap)
+        if stop < 0:
+            if cap < len(text):
+                break
+            stop = cap
         line = text[at + 1 : stop]
-        if stop - start > room or (line.strip() and len(line) - len(line.lstrip()) <= indent):
+        stripped = line.lstrip()
+        own = len(line) - len(stripped)
+        if stop - start > room or (
+            stripped and (own < indent or (own == indent and not stripped.startswith(")")))
+        ):
             break
         at = stop
-        end = at if line.strip() else end
+        end = at if stripped else end
     return end
 
 
 def cut_block(text: str, cut: int, request: str, chars: int) -> int:
-    """Where the nearest block that text[:cut] breaks off and the request names starts, at most chars back, else cut."""
+    """Where the enclosing block that text[:cut] breaks off and the request names starts, at most chars back, else cut."""
     after = next((line for line in text[cut : cut + chars].split("\n") if line.strip()), "")
     indent = len(after) - len(after.lstrip())
+    if not indent:
+        return cut
+    clean = _URL.sub(" ", request)[:_REQUEST_CHARS]
     terms_of = _Terms().of
-    asked = set(terms_of(_URL.sub(" ", request)[:_REQUEST_CHARS])) if indent else ()
-    at = cut
-    while asked and indent and at > max(0, cut - chars):
+    asked = set(terms_of(clean))
+    named = set(_NAMED.findall(clean))
+    if not asked and not named:
+        return cut
+    at, best, best_score = cut, cut, 0
+    floor = max(0, cut - chars)
+    while indent and at > floor:
         start = text.rfind("\n", 0, at - 1) + 1
         line = text[start:at]
-        own = len(line) - len(line.lstrip())
-        if line.strip() and own < indent:
-            indent = own
-            if start >= cut - chars and not asked.isdisjoint(terms_of(line)):
-                return start
+        stripped = line.lstrip()
+        own = len(line) - len(stripped)
+        if stripped and own < indent:
+            if start >= cut - chars:
+                score = len(asked.intersection(terms_of(line)))
+                if named and not named.isdisjoint(_NAMED.findall(line)):
+                    score += 2
+                if score > best_score:
+                    best, best_score = start, score
+            indent = own + 1 if stripped.startswith(")") else own
         at = start
-    return cut
+    return best
 
 
 def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) -> str:
     """Lines of the hidden text, numbered from first, that hold a word or word pair of the request the shown text lacks."""
     if chars < _LEAST_CHARS or len(hidden) > _SCAN_CHARS:
         return ""
+    request = _URL.sub(" ", request)[:_REQUEST_CHARS]
+    has_named = bool(_NAMED.search(request))
     terms_of = _Terms().of
 
     def held(text: str) -> set:
         # Line by line, or the end of one and the start of the next read as a pair.
         lines = [terms_of(line) for line in text.split("\n")]
-        return {word for line in lines for word in line}.union(
-            _NAMED.findall(text),
-            (pair for line in lines for pair in zip(line, line[1:])),
+        out = {word for line in lines for word in line}.union(
+            pair for line in lines for pair in zip(line, line[1:])
         )
+        if has_named:
+            out.update(_NAMED.findall(text))
+        return out
 
-    request = _URL.sub(" ", request)[:_REQUEST_CHARS]
     new = held(request) - held(shown)
     if not new:
         return ""
 
-    def tells(text: str) -> bool:
-        return not new.isdisjoint(held(text))
+    hits_cache: dict[str, int] = {}
+
+    def hit_count(text: str) -> int:
+        count = hits_cache.get(text)
+        if count is None:
+            count = len(new & held(text))
+            hits_cache[text] = count
+        return count
 
     # Only ## and deeper: a single # is mostly a comment in code.
     columns = [
-        [place for place in column if tells(place[2])]
-        or [place for place in column if place[1].startswith("##") and tells(place[1])]
+        [place for place in column if hit_count(place[2])]
+        or [place for place in column if place[1].startswith("##") and hit_count(place[1])]
         for column in _best(hidden, 0, request)
     ]
     # What names the most of it goes first, with the lines under it; what stands in those needs no quote.
     most = []
     for column in columns:
-        named = [len(new & held(passage)) for _, _, passage in column]
+        if not column:
+            most.append([])
+            continue
+        named = [hit_count(passage) for _, _, passage in column]
+        top = max(named)
         best, end = [], 0
         for place, count in sorted(zip(column, named)):
-            if count == max(named) and place[0] >= end:
+            if count == top and place[0] >= end:
                 best.append(place)
                 end = _under(hidden, place[0], place[0] + len(place[2]), chars)
         most.append(sorted(best, key = column.index))
@@ -251,8 +294,12 @@ def hidden_lines(hidden: str, first: int, shown: str, request: str, chars: int) 
         left -= sum(len(quote) + 20 for _, quote in quotes)
         for at, quote in quotes:
             end = at + len(_headed(quote)[1])
-            if hidden.startswith(quote, at):
-                end = _under(hidden, at, end, len(quote) + left)
+            stop_at = min(
+                (a for a in chain(found, (q for q, _ in quotes)) if a > at),
+                default = len(hidden),
+            )
+            if hidden.startswith(quote, at) and end <= stop_at:
+                end = _under(hidden, at, end, len(quote) + left, stop_at)
                 left -= end - at - len(quote)
                 quote = hidden[at:end]
             found[at] = (end, quote)

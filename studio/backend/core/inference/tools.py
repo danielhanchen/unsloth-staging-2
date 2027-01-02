@@ -25567,6 +25567,9 @@ _SED_READ = re.compile(
 
 _OUTPUT_GAP = "\n... [output omitted] ...\n"
 _FAILURE_LINE = re.compile(r"^(?:fail(?:ed|ure)?|error|fatal|panic)\b", re.I | re.M | re.ASCII)
+_BROKEN_END_BLOCK = re.compile(
+    r"(?:[ \t]*\r?\n)*[ \t]+\S[^\n]*(?:\n(?:(?:[ \t]+\S[^\n]*|[ \t]*\r?)\n)*(?:[ \t]+\S[^\n]*\Z)?)?"
+)
 
 
 def _hidden_matches(hidden: str, first: int, shown: str, chars: int) -> str:
@@ -25676,7 +25679,7 @@ def _truncate(
         end = text[-(limit // 4) :]
         end = end[end.find("\n", 0, len(end) // 2) + 1 :]
         # The rest of a block whose first lines are hidden can name it, and does not show it.
-        rest = re.match(r"([ \t]+)\S.*\n(?:(?:\1.*|[ \t]*)\n)*", end)
+        rest = _BROKEN_END_BLOCK.match(end)
         full = end[rest.end() :] if rest else end
         room = limit - len(end) - len(_OUTPUT_GAP)
         intro = f"{_OUTPUT_GAP}Lines of it about the request:\n"
@@ -25689,9 +25692,11 @@ def _truncate(
             prefix, boundary = _head_whole_lines(text, room)
             found = about(prefix)
             # A block the cut goes through is quoted whole: its name alone looks like an answer.
-            whole = prefix[: _cut_block(text, len(prefix), limit // 8)]
-            if 0 < len(whole) < len(prefix) and (more := about(whole)) and more != found:
-                return whole, True, more
+            cut = _cut_block(text, len(prefix), limit // 8) if boundary else len(prefix)
+            if 0 < cut < len(prefix):
+                whole = prefix[:cut].removesuffix("\n")
+                if whole and (more := about(whole)) and more != found:
+                    return whole, True, more
             return prefix, boundary, found
 
         prefix, boundary, found = cut_at(room)
