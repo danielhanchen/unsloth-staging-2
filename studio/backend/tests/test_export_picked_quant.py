@@ -366,6 +366,7 @@ def test_tilde_and_mixed_separator_spellings_and_training_pick_the_quant(monkeyp
 
     out = _export("Brush.Q4_K_M.gguf", "Brush.Q8_0.gguf")
     monkeypatch.setenv("HOME", str(out.parent))
+    monkeypatch.setenv("USERPROFILE", str(out.parent))
     tilde_row = f"~/{out.name}/Brush.Q4_K_M.gguf"
     assert _opens(tilde_row, "Q8_0") == "Brush.Q8_0.gguf"
     est_path, _ = models_route._resolve_quant_gguf(tilde_row, "Q8_0", True)
