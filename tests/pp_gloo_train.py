@@ -214,6 +214,7 @@ if kind == "sft":
     from trl import SFTConfig as Config, SFTTrainer as Trainer
     data = sft
     common.setdefault("max_length", 128)
+    common.setdefault("loss_type", "nll")  # as the GPU loader sets it: TRL 1.7 to 1.14 have another default
 elif kind == "dpo":
     from trl import DPOConfig as Config, DPOTrainer as Trainer
     data = pairs

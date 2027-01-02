@@ -165,6 +165,27 @@ def test_a_loaded_model_trains_as_one_process(tmp_path, family, packing):
             shared.close(rank["grads"][step], want, 1e-3, f"gradients of step {step}")
 
 
+@pytest.mark.parametrize("rows", [{"padding_free": False}, {"packing": True, "max_length": 32}])
+@pytest.mark.parametrize("layout, world", [("pp=2,cp=2", 4), ("cp=2,fsdp=1", 2)])
+def test_a_loaded_gemma3_trains_in_stages_and_under_fsdp2(tmp_path, layout, world, rows):
+    """Each stage has a sliding and a full layer, and most rows are longer than the window of 8."""
+    stages = "pp=2" in layout
+    if stages and tuple(int(x) for x in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("pipeline parallel needs torch >= 2.10")
+    path, kinds = str(tmp_path / "model"), ["sliding_attention", "full_attention"] * 2
+    shared.checkpoint("gemma3_text", path, layer_types = kinds)
+    more = dict(trainer = "sft", eval = True, start = _start, args = rows)
+    plain = {"attn_implementation": "sdpa"}
+    [one] = shared.train(str(tmp_path), "one", path, load = plain, **more)
+    ranks = shared.train(
+        str(tmp_path), "ranks", path, layout, world, load = {"device_map": "cpu"}, **more
+    )
+    assert ("attention_mask" in one["seen"][0]) is not bool(rows.get("packing"))
+    assert all(rank["exchanges"] > 0 for rank in ranks)
+    for part in (ranks[0::2], ranks[1::2]) if stages else ([rank] for rank in ranks):
+        shared.same_training(part, one)
+
+
 OWN_LOSS = """
 from torch.nn import CrossEntropyLoss
 from transformers.modeling_outputs import CausalLMOutputWithPast
